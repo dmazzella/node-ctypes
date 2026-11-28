@@ -49,7 +49,11 @@ its own type it has no `__ctype_be__` / `__ctype_le__`, as in CPython, so it
 cannot be a field of a `BigEndianStructure` / `LittleEndianStructure` of the
 other byte order. It works in arguments (declared, untyped instances and
 variadic arguments, which are not promoted), results, callbacks, pointers,
-arrays and fields; calls that use it always go through libffi.
+arrays and fields; calls that use it always go through libffi. On macOS x86-64
+a union of a `long double` and an integer field, passed or returned by value,
+does not match the C compiler: libffi (also for CPython) follows the SysV ABI,
+which passes it in memory, while clang's Darwin ABI uses an integer and an SSE
+register. Pass such unions by reference there.
 
 As in CPython, a `c_void_p` value is an integer address (BigInt, or `null`
 for NULL); a JS string passed to a `c_void_p` parameter is a `wchar_t *`

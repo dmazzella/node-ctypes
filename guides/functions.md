@@ -106,7 +106,10 @@ the same registers. On Windows ARM64 a non-variadic function whose `argtypes`
 omit trailing parameters receives its `float`, `double` and floating-point
 structure arguments, while a variadic function such as `printf` does not
 receive floating-point arguments beyond `argtypes` (CPython has the same
-limitation there).
+limitation there). The mirror case holds on macOS ARM64, where variadic
+arguments go on the stack: there a non-variadic function whose `argtypes` omit
+trailing parameters does not receive them correctly (as in CPython): declare
+every fixed parameter.
 
 `restype` and `argtypes` of a function returned by `lib.func(name, restype,
 argtypes)` are read-only: assigning them throws `TypeError`. Use the library

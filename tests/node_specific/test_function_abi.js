@@ -774,26 +774,34 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
       assert.equal(lib.func("fixture_variadic_double_sum", c.c_double, [c.c_int32])(1, new c.c_double(2.5)), 2.5);
     });
 
-    it("passes floating-point extras to a non-variadic function as fixed arguments", async (t) => {
-      // The extra arguments of a non-variadic function after a declared prefix
-      // (an argtypes that omits trailing parameters) reach their parameters on
-      // every platform. On Windows they are fixed arguments, as in CPython.
-      const executor = new c.Executor();
-      t.after(() => executor.close());
-      const mixed = lib.func("fixture_inferred_mixed", c.c_double, [c.c_int32]);
-      const pair = lib.func("fixture_fixed_after_prefix", c.c_double, [c.c_int32]);
-      const prototype = c.CFUNCTYPE(c.c_double, c.c_int32)(["fixture_fixed_after_prefix", lib]);
-      for (let round = 0; round < 3; round++) {
-        assert.equal(mixed(7, new c.c_double(1.5), 3), 322);
-        assert.equal(await mixed.callAsync(-7, new c.c_double(2.5), 4), 418);
-        assert.equal(await mixed.callOn(executor, 1, new c.c_double(0.5), 2), 206);
-        for (const fn of [pair, prototype]) {
-          assert.equal(fn(2, new c.c_double(1.5), new FloatPair(1.5, 2.5), 3), 309.5);
-          assert.equal(await fn.callAsync(4, new c.c_double(0.25), new FloatPair(0.5, 1), 1), 103.5);
-          assert.equal(await fn.callOn(executor, 1, new c.c_double(-1), new FloatPair(2, 3), 0), 7);
+    it(
+      "passes floating-point extras to a non-variadic function as fixed arguments",
+      {
+        skip:
+          process.platform === "darwin" && process.arch === "arm64" && "as in CPython, POSIX prepares extra arguments with ffi_prep_cif_var, and Apple ARM64 passes variadic arguments on the stack, not in the registers a non-variadic function reads",
+      },
+      async (t) => {
+        // The extra arguments of a non-variadic function after a declared prefix
+        // (an argtypes that omits trailing parameters) reach their parameters
+        // where the variadic and fixed conventions agree (x86-64, Linux AArch64),
+        // and on Windows, where they are fixed arguments as in CPython.
+        const executor = new c.Executor();
+        t.after(() => executor.close());
+        const mixed = lib.func("fixture_inferred_mixed", c.c_double, [c.c_int32]);
+        const pair = lib.func("fixture_fixed_after_prefix", c.c_double, [c.c_int32]);
+        const prototype = c.CFUNCTYPE(c.c_double, c.c_int32)(["fixture_fixed_after_prefix", lib]);
+        for (let round = 0; round < 3; round++) {
+          assert.equal(mixed(7, new c.c_double(1.5), 3), 322);
+          assert.equal(await mixed.callAsync(-7, new c.c_double(2.5), 4), 418);
+          assert.equal(await mixed.callOn(executor, 1, new c.c_double(0.5), 2), 206);
+          for (const fn of [pair, prototype]) {
+            assert.equal(fn(2, new c.c_double(1.5), new FloatPair(1.5, 2.5), 3), 309.5);
+            assert.equal(await fn.callAsync(4, new c.c_double(0.25), new FloatPair(0.5, 1), 1), 103.5);
+            assert.equal(await fn.callOn(executor, 1, new c.c_double(-1), new FloatPair(2, 3), 0), 7);
+          }
         }
-      }
-    });
+      },
+    );
 
     it("passes structure extras of more layout sets than a function caches, alternating at the same positions", () => {
       const fn = lib.func("fixture_variadic_point_sum", c.c_int32, [c.c_int32]);

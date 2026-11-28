@@ -763,9 +763,11 @@ describe("Executor and the process lifetime", function () {
       ${SLEEP_SOURCE}
       const executor = new ctypes.Executor();
       await sleep.callOn(executor, ms(10));
-      parentPort.postMessage("ready");
       sleep.callOn(executor, ms(900));
       sleep.callOn(executor, ms(5000));
+      // "ready" only once the 900 ms call is running: a call still queued at
+      // terminate() is dropped, not joined.
+      setTimeout(() => parentPort.postMessage("ready"), 100);
     `;
     const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(source)}`), { execArgv: [] });
     const message = await new Promise((resolve, reject) => {
@@ -858,7 +860,8 @@ describe("Worker termination joins the running native call", function () {
       timeout,
       encoding: "utf8",
     });
-    assert.strictEqual(child.error, undefined, String(child.error));
+    // On a timeout the child's output shows the stage it reached.
+    assert.strictEqual(child.error, undefined, `${child.error}\nstdout:\n${child.stdout}\nstderr:\n${child.stderr}`);
     assert.strictEqual(child.status, 0, `exit ${child.status} signal ${child.signal}\n${child.stdout}\n${child.stderr}`);
     return child.stdout.trim().split(/\r?\n/);
   }
@@ -894,20 +897,27 @@ describe("Worker termination joins the running native call", function () {
         ${body.replaceAll("`", "\\`").replaceAll("${", "\\${")}
       \`;
       const shared = new SharedArrayBuffer(8);
+      const t0 = performance.now();
+      // Stages on stderr (stdout is compared): they show where a timed-out child stopped.
+      const stage = (name) => console.error(name + " " + Math.round(performance.now() - t0) + " ms");
       const worker = new Worker(new URL("data:text/javascript," + encodeURIComponent(workerSource)), { execArgv: [], workerData: shared });
       await new Promise((resolve, reject) => {
         worker.once("message", resolve);
         worker.once("error", reject);
       });
+      stage("ready");
       // Wait for the call under test to run, then let it reach its steady state.
       const startDeadline = Date.now() + 20000;
       while (Atomics.load(new Int32Array(shared), 1) === 0) {
         assert.ok(Date.now() < startDeadline, "the call under test never started");
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
+      stage("started");
       await new Promise((resolve) => setTimeout(resolve, ${waitMs}));
       const started = performance.now();
+      stage("terminate");
       const outcome = await Promise.race([worker.terminate().then(() => "terminated"), new Promise((resolve) => setTimeout(() => resolve("timeout"), ${limitMs}))]);
+      stage(outcome);
       console.log(outcome);
       console.log("done " + Atomics.load(new Int32Array(shared), 0));
       // The worker's memory and closures are gone: churn the heap to expose a use after free.
