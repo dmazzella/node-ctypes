@@ -3,7 +3,8 @@
   "compilerOptions": {
     "target": "ES2022",
     "lib": ["ES2022", "ESNext.Disposable"],
-    "strict": true
+    "strict": true,
+    "skipLibCheck": false
   },
   "include": ["typings.ts"]
 }

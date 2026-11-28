@@ -382,7 +382,7 @@ describe("TestHResultProtocols", function () {
           checked.push(value);
           return value;
         };
-        assert.throws(() => fn(-1), /HRESULT/);
+        assert.throws(() => fn(-1), { winerror: -1 });
         assert.deepEqual(checked, []);
         assert.equal(fn(7), 7);
       } finally {
@@ -394,7 +394,7 @@ describe("TestHResultProtocols", function () {
     const library = new c.CDLL(FIXTURE);
     try {
       const fn = c.CFUNCTYPE(c.HRESULT, c.c_int32)(["fixture_scalar_i32", library]);
-      assert.throws(() => fn(-1), /HRESULT/);
+      assert.throws(() => fn(-1), { winerror: -1 });
       assert.equal(fn(7), 7);
     } finally {
       library.close();

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { beforeEach, describe, it } from "node:test";
 import * as c from "node-ctypes";
-import { LIBC } from "../_support.js";
+import { LIBC, SKIP_WINDOWS_ARM64_VARIADIC_FP } from "../_support.js";
 
 const { ARRAY } = c;
 
@@ -119,25 +119,21 @@ describe("TestFunctionsAndCallbacks", function () {
     assert.notEqual(c.cast(nothing, c.c_void_p).value, 0n);
   });
 
-  it(
-    "test_variadic_functions",
-    { skip: process.platform !== "win32" ? "Windows only - different sprintf behavior on Unix" : process.arch === "arm64" && "CPython on Windows does not use ffi_prep_cif_var: variadic doubles go in the wrong registers on ARM64" },
-    function () {
-      const sprintf = libc.sprintf;
-      sprintf.argtypes = [c.c_char_p, c.c_char_p];
-      sprintf.restype = c.c_int32;
-      const buffer = c.create_string_buffer(256);
-      for (const [format_string, values, expected] of [
-        ["Hello %s!", ["World"], "Hello World!"],
-        ["Number: %d, String: %s", [42, "test"], "Number: 42, String: test"],
-        ["%d + %d = %d", [10, 20, 30], "10 + 20 = 30"],
-        ["Pi is approximately %.2f", [new c.c_double(3.14159)], "Pi is approximately 3.14"],
-      ]) {
-        assert.equal(sprintf(buffer, format_string, ...values), expected.length);
-        assert.equal(buffer.value, expected);
-      }
-    },
-  );
+  it("test_variadic_functions", { skip: process.platform !== "win32" ? "Windows only - different sprintf behavior on Unix" : SKIP_WINDOWS_ARM64_VARIADIC_FP }, function () {
+    const sprintf = libc.sprintf;
+    sprintf.argtypes = [c.c_char_p, c.c_char_p];
+    sprintf.restype = c.c_int32;
+    const buffer = c.create_string_buffer(256);
+    for (const [format_string, values, expected] of [
+      ["Hello %s!", [Buffer.from("World\0")], "Hello World!"],
+      ["Number: %d, String: %s", [42, Buffer.from("test\0")], "Number: 42, String: test"],
+      ["%d + %d = %d", [10, 20, 30], "10 + 20 = 30"],
+      ["Pi is approximately %.2f", [new c.c_double(3.14159)], "Pi is approximately 3.14"],
+    ]) {
+      assert.equal(sprintf(buffer, format_string, ...values), expected.length);
+      assert.equal(buffer.value, expected);
+    }
+  });
 
   it("test_pointer_returns", function () {
     const malloc = libc.malloc;

@@ -18,6 +18,8 @@
     "bench:koffi": "node benchmarks/benchmark_koffi.js",
     "bench:ffi": "node --experimental-ffi benchmarks/benchmark_node_ffi.js",
     "bench:charts": "node benchmarks/charts.js",
+    "bench:js-paths": "node benchmarks/benchmark_js_paths.js",
+    "bench:js-paths:ab": "node benchmarks/ab_js_paths.js",
     "bench:python": "python benchmarks/benchmark_python.py"
   },
   "dependencies": {

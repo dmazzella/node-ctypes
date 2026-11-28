@@ -30,10 +30,20 @@ enum class CType : int32_t {
   CTYPES_UNION = 21,   // union composta (come CPython Union)
   CTYPES_ARRAY = 22,   // array a dimensione fissa (come CPython c_int * 5)
   CTYPES_CHAR = 23,    // `char` come carattere (Python c_char → bytes di 1 byte)
+  // `long double` del C (Python c_longdouble): 8 byte dove coincide con double
+  // (Windows, macOS ARM64), 80 bit x87 in 12/16 byte (x86), IEEE binary128 in
+  // 16 byte (Linux AArch64). In JS è un number: la conversione arrotonda a
+  // double, come il float di Python. Escluso da ogni percorso diretto o a
+  // registri (IsNumericCType è falso): le sue firme passano sempre da libffi.
+  CTYPES_LONGDOUBLE = 24,
 
   // Sentinel per validazione
-  CTYPES_COUNT = 24
+  CTYPES_COUNT = 25
 };
+
+// Uno slot di argomento (ARG_SLOT_SIZE) e lo slot di ritorno (ReturnValue)
+// contengono un long double su ogni piattaforma.
+static_assert(sizeof(long double) <= 16 && alignof(long double) <= 16);
 
 // Verifica se un valore int32 è un CType valido
 [[nodiscard]] constexpr bool IsValidCType(int32_t value) noexcept {
@@ -87,6 +97,8 @@ enum class CType : int32_t {
       return sizeof(long);
     case CType::CTYPES_ULONG:
       return sizeof(unsigned long);
+    case CType::CTYPES_LONGDOUBLE:
+      return sizeof(long double);
     default:
       return 0;
   }
@@ -120,8 +132,20 @@ enum class CType : int32_t {
     case CType::CTYPES_SIZE_T:
     case CType::CTYPES_SSIZE_T:
       return sizeof(void*);
+    case CType::CTYPES_LONGDOUBLE:
+      return alignof(long double);
     default:
       return 1;
+  }
+}
+
+// Scrive un long double: nel formato x87 (64 bit di mantissa) i byte oltre i
+// 10 del valore sono riempimento, azzerati così che il contenuto della memoria
+// sia determinato (memcpy di un long double locale li lascerebbe indefiniti).
+inline void StoreLongDouble(void* destination, long double value) noexcept {
+  std::memcpy(destination, &value, sizeof(value));
+  if constexpr (std::numeric_limits<long double>::digits == 64 && sizeof(long double) > 10) {
+    std::memset(static_cast<std::byte*>(destination) + 10, 0, sizeof(long double) - 10);
   }
 }
 
@@ -135,6 +159,21 @@ inline void StoreReturnValue(void* destination, T value) noexcept {
     std::memcpy(destination, &widened, sizeof(widened));
   } else {
     std::memcpy(destination, &value, sizeof(value));
+  }
+}
+
+// Inverso di StoreReturnValue, per ogni lettore di uno slot di ritorno: un
+// intero più stretto della parola ABI si legge dalla parola intera e si
+// tronca, perché libffi (ffi_arg) e gli invoker lo scrivono esteso. In
+// big-endian il valore sta negli ultimi byte della parola; in little-endian la
+// conversione coincide con la lettura dei primi byte (stesso codice generato).
+template <typename T>
+  requires std::is_trivially_copyable_v<T>
+[[nodiscard]] inline T LoadReturnValue(const void* slot) noexcept {
+  if constexpr (std::is_integral_v<T> && sizeof(T) < sizeof(AbiWord)) {
+    return static_cast<T>(LoadAs<AbiWord>(slot));
+  } else {
+    return LoadAs<T>(slot);
   }
 }
 
@@ -220,6 +259,55 @@ inline void StoreNarrowIntegerValue(CType type, const void* source, void* destin
   }
 }
 
+// Inverso di StoreNarrowIntegerValue: i CTypeSize(type) byte del valore di uno
+// slot di ritorno intero stretto, letto con LoadReturnValue (ritorni come Buffer).
+inline void LoadNarrowIntegerValue(CType type, const void* slot, void* destination) noexcept {
+  const auto store = [destination]<typename T>(T value) { std::memcpy(destination, &value, sizeof(T)); };
+  switch (type) {
+    case CType::CTYPES_INT8:
+      store(LoadReturnValue<int8_t>(slot));
+      break;
+    case CType::CTYPES_UINT8:
+    case CType::CTYPES_BOOL:
+      store(LoadReturnValue<uint8_t>(slot));
+      break;
+    case CType::CTYPES_INT16:
+      store(LoadReturnValue<int16_t>(slot));
+      break;
+    case CType::CTYPES_UINT16:
+      store(LoadReturnValue<uint16_t>(slot));
+      break;
+    case CType::CTYPES_INT32:
+      store(LoadReturnValue<int32_t>(slot));
+      break;
+    case CType::CTYPES_UINT32:
+      store(LoadReturnValue<uint32_t>(slot));
+      break;
+    case CType::CTYPES_CHAR:
+      store(LoadReturnValue<char>(slot));
+      break;
+    case CType::CTYPES_WCHAR:
+      store(LoadReturnValue<wchar_t>(slot));
+      break;
+    case CType::CTYPES_LONG:
+      store(LoadReturnValue<long>(slot));
+      break;
+    case CType::CTYPES_ULONG:
+      store(LoadReturnValue<unsigned long>(slot));
+      break;
+    case CType::CTYPES_SIZE_T:
+      store(LoadReturnValue<size_t>(slot));
+      break;
+    case CType::CTYPES_SSIZE_T:
+      store(LoadReturnValue<ssize_t>(slot));
+      break;
+    default:
+      break;
+  }
+}
+
+// Numeri dei percorsi veloci (direct, frame, ingressi): CTYPES_LONGDOUBLE è
+// escluso apposta, perché quei percorsi usano parole o slot da 8 byte.
 [[nodiscard]] constexpr bool IsNumericCType(CType type) noexcept {
   switch (type) {
     case CType::CTYPES_INT8:
@@ -247,7 +335,8 @@ inline void StoreNarrowIntegerValue(CType type, const void* source, void* destin
          IsNumericCType(type);
 }
 
-// Dispatch centralizzato CType scalare -> tipo C++ corrispondente.
+// Dispatch centralizzato CType scalare -> tipo C++ corrispondente (senza long
+// double: gli invoker diretti che lo usano non hanno un caso per lui).
 template <typename Fn, typename Fallback>
 [[nodiscard]] constexpr decltype(auto) VisitScalarCType(CType type, Fn&& fn, Fallback&& fallback) {
   switch (type) {
@@ -304,9 +393,29 @@ template <typename Fn, typename Fallback>
 // NOTA: Solo per tipi primitivi. STRUCT/UNION/ARRAY usano StructInfo/ArrayInfo
 [[nodiscard]] Napi::Value CToJS(Napi::Env env, const void* buffer, CType type);
 
+// Byte di memoria JS: un Buffer, ogni TypedArray, un DataView o un
+// ArrayBuffer. std::nullopt per gli altri valori. Il DataView è provato prima
+// di Buffer: per Node-API ogni ArrayBufferView è un "buffer", ma
+// napi_get_buffer_info rifiuta un DataView.
+[[nodiscard]] std::optional<std::span<uint8_t>> MemoryBytes(const Napi::Value& value);
+
+// Memoria di lunghezza zero (vista o ArrayBuffer) che non è memoria: staccata
+// (transfer(), transfer list) o fuori dai limiti di un ArrayBuffer
+// ridimensionabile ristretto. Entrambe riportano byteLength 0 come una vista
+// vuota valida; da chiamare solo per byteLength 0.
+[[nodiscard]] bool IsUnusableEmptyMemory(const Napi::Value& value);
+// TypeError se IsUnusableEmptyMemory(value).
+void ThrowIfUnusableEmptyMemory(const Napi::Value& value);
+inline constexpr const char* kUnusableMemoryMessage =
+  "memory of a detached or out-of-bounds ArrayBuffer cannot be used";
+
 // Nome del tipo di un valore JS nei messaggi d'errore ("string", "null",
 // "Buffer", nome del costruttore per gli altri oggetti).
 [[nodiscard]] std::string JSTypeName(const Napi::Value& value);
+// Nome Python del tipo di un valore nei messaggi che CPython scrive con
+// type(value).__name__ (NoneType, bool, int, float, str, bytes, list, dict;
+// per gli altri oggetti il nome del costruttore, come JSTypeName).
+[[nodiscard]] std::string PythonTypeName(const Napi::Value& value);
 
 // Converte un `double` in un intero esatto di tipo T senza UB se `d` è intero
 // e rientra nell'intervallo rappresentabile di T; false per NaN, infiniti,

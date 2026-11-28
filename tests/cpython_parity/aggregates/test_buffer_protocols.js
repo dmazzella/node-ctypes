@@ -38,7 +38,9 @@ describe("TestPythonParity", function () {
       }
       sizeof(B);
     }, /bit fields not allowed for type c_float/);
-    assert.strictEqual(ARRAY(c_char, 8).create("héllo").value, "héllo");
+    const a = ARRAY(c_char, 8)();
+    a.value = Buffer.from("héllo");
+    assert.strictEqual(a.value, "héllo");
   });
 
   it("test_from_buffer_offset", function () {
@@ -49,9 +51,11 @@ describe("TestPythonParity", function () {
       ];
     }
     const buf = Buffer.alloc(16);
-    assert.throws(() => P.from_buffer(buf, -4), { name: "RangeError", message: /offset cannot be negative/ });
-    assert.throws(() => P.from_buffer_copy(buf, -1), { name: "RangeError", message: /offset cannot be negative/ });
-    assert.throws(() => P.from_buffer(buf, 12), { name: "RangeError", message: /Buffer size too small \(16 instead of at least 20 bytes\)/ });
+    assert.throws(() => P.from_buffer(buf, -4), { name: "RangeError", message: /^offset cannot be negative$/ });
+    assert.throws(() => P.from_buffer_copy(buf, -1), { name: "RangeError", message: /^offset cannot be negative$/ });
+    assert.throws(() => P.from_buffer(buf, 12), { name: "RangeError", message: /^Buffer size too small \(16 instead of at least 20 bytes\)$/ });
+    assert.throws(() => P.from_buffer(5), { name: "TypeError", message: /^memoryview: a bytes-like object is required, not 'int'$/ });
+    assert.throws(() => c_int.from_buffer_copy(5), { name: "TypeError", message: /^a bytes-like object is required, not 'int'$/ });
     assert.strictEqual(P.from_buffer(ARRAY(c_int, 4)(1, 2, 3, 4), 4).x, 2);
   });
 

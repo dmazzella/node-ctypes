@@ -172,6 +172,20 @@ class TestPythonParity(unittest.TestCase):
 
         self.assertFalse(Node().next)
 
+    def test_structure_from_param(self):
+        class Pair(Structure):
+            _fields_ = [("a", c_int), ("b", c_int)]
+
+        p = Pair(3, 4)
+
+        class Adapter:
+            _as_parameter_ = p
+
+        self.assertIs(Pair.from_param(p), p)
+        self.assertIs(Pair.from_param(Adapter()), p)
+        with self.assertRaisesRegex(TypeError, r"^expected Pair instance instead of "):
+            Pair.from_param(123)
+
     def test_pointer_contents_instance(self):
         class POINT(Structure):
             _fields_ = [("x", c_int), ("y", c_int)]

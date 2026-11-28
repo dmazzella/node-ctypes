@@ -32,6 +32,22 @@ class TestWindowsAPI(unittest.TestCase):
         c.set_last_error(5)
         self.assertEqual(c.get_last_error(), 5)
 
+    def test_last_error_is_a_signed_c_int(self):
+        old = c.set_last_error(-2147024891)
+        try:
+            self.assertEqual(c.get_last_error(), -2147024891)
+            self.assertEqual(c.set_last_error(-(2**31)), -2147024891)
+            for value in (0x80070005, 2**31, -(2**31) - 1, 2**64):
+                with self.assertRaisesRegex(OverflowError, "^Python int too large to convert to C long$"):
+                    c.set_last_error(value)
+            self.assertEqual(c.get_last_error(), -(2**31))
+            with self.assertRaisesRegex(TypeError, "^'float' object cannot be interpreted as an integer$"):
+                c.set_last_error(1.5)
+            with self.assertRaisesRegex(TypeError, "^'NoneType' object cannot be interpreted as an integer$"):
+                c.set_last_error(None)
+        finally:
+            c.set_last_error(old)
+
     def test_native_get_set_last_error(self):
         set_error = self.kernel32.SetLastError
         set_error.argtypes = [c.c_uint32]
@@ -218,6 +234,58 @@ class TestWindowsAPI(unittest.TestCase):
             del GetModuleHandleW.errcheck
 
 @unittest.skipUnless(sys.platform == 'win32', "Windows only")
+class TestSystemLastError(unittest.TestCase):
+    def setUp(self):
+        k = c.WinDLL("kernel32")
+        self.set_error = k.SetLastError
+        self.set_error.argtypes = [c.c_uint32]
+        self.set_error.restype = None
+        self.close_handle = k.CloseHandle
+        self.close_handle.argtypes = [c.c_void_p]
+        self.close_handle.restype = c.c_int
+
+    def tearDown(self):
+        c.set_last_error(0)
+
+    def test_getlasterror_reads_system_value(self):
+        c.set_last_error(5)
+        self.set_error(87)
+        self.assertEqual(c.GetLastError(), 87)
+        self.assertEqual(c.get_last_error(), 5)
+
+    def test_winerror_default_uses_system_last_error(self):
+        c.set_last_error(87)
+        self.set_error(5)
+        e = c.WinError()
+        self.assertEqual(e.winerror, 5)
+        self.assertEqual(e.strerror, c.FormatError(5))
+        self.assertEqual(c.get_last_error(), 87)
+
+    def test_formaterror_default_uses_system_last_error(self):
+        c.set_last_error(5)
+        self.set_error(0)
+        self.assertEqual(c.FormatError(), c.FormatError(0))
+
+    def test_failed_call_sets_system_last_error(self):
+        self.close_handle(0x1234)
+        self.assertEqual(c.WinError().winerror, 6)
+        self.close_handle(0x1234)
+        self.assertEqual(c.GetLastError(), 6)
+
+    def test_high_bit_system_last_error_is_signed(self):
+        self.set_error(0x80070005)
+        self.assertEqual(c.GetLastError(), -0x7FF8FFFB)
+        self.set_error(0x80070005)
+        e = c.WinError()
+        self.assertEqual(e.winerror, -0x7FF8FFFB)
+        self.assertEqual(e.errno, 13)  # EACCES: FACILITY_WIN32 HRESULT of ERROR_ACCESS_DENIED
+        self.assertEqual(e.strerror, c.FormatError(5))
+        self.assertTrue(str(e).startswith("[WinError -2147024891] "))
+        self.set_error(0x80070005)
+        self.assertEqual(c.FormatError(), c.FormatError(-0x7FF8FFFB))
+
+
+@unittest.skipUnless(sys.platform == 'win32', "Windows only")
 class TestWinError(unittest.TestCase):
     def test_fields(self):
         err = c.WinError(2)
@@ -227,6 +295,43 @@ class TestWinError(unittest.TestCase):
         self.assertTrue(str(err).startswith("[WinError 2] "))
         self.assertEqual(c.WinError(5).errno, 13)
         self.assertEqual(c.WinError(87, "bad").strerror, "bad")
+
+    def test_formaterror_strips_trailing_whitespace(self):
+        for code in (5, 87, 334, 360, 445):
+            message = c.FormatError(code)
+            self.assertEqual(message, message.rstrip())
+            self.assertEqual(c.WinError(code).strerror, message)
+
+    def test_formaterror_unknown_code_has_no_description(self):
+        self.assertEqual(c.FormatError(0x12345), "<no description>")
+
+    def test_error_code_must_fit_c_long(self):
+        for code in (0x8000500D, -(2**31) - 1, 2**40):
+            with self.assertRaisesRegex(OverflowError, "^Python int too large to convert to C long$"):
+                c.WinError(code)
+            with self.assertRaisesRegex(OverflowError, "^Python int too large to convert to C long$"):
+                c.WinError(code, "x")
+            with self.assertRaisesRegex(OverflowError, "^Python int too large to convert to C long$"):
+                c.FormatError(code)
+        self.assertEqual(c.WinError(-0x7FFFAFF3).winerror, -0x7FFFAFF3)
+        self.assertEqual(c.WinError(2**31 - 1).winerror, 2**31 - 1)
+        with self.assertRaisesRegex(TypeError, "^'float' object cannot be interpreted as an integer$"):
+            c.FormatError(1.5)
+
+    def test_zero_code_formats_the_system_last_error(self):
+        set_error = c.WinDLL("kernel32.dll").SetLastError
+        set_error.argtypes = [c.c_uint32]
+        set_error.restype = None
+        set_error(5)
+        self.assertEqual(c.FormatError(0), c.FormatError(5))
+        set_error(5)
+        error = c.WinError(0)
+        self.assertEqual(error.winerror, 0)
+        self.assertEqual(error.strerror, c.FormatError(5))
+        with self.assertRaisesRegex(TypeError, "^'NoneType' object cannot be interpreted as an integer$"):
+            c.FormatError(None)
+        self.assertIsNone(c.WinError(5).filename)
+        self.assertIsNone(c.WinError(5).filename2)
 
 
 if __name__ == '__main__':

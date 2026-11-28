@@ -43,4 +43,4 @@ Connections are signed and sealed (`LDAP_OPT_SIGN`, `LDAP_OPT_ENCRYPT`) after th
 
 ## node-ctypes features used
 
-`Structure` with `c_wchar_p` fields (`LDAPModW`, `SEC_WINNT_AUTH_IDENTITY_W`) · arrays of `c_wchar_p` and of `POINTER(LDAPModW)` · `POINTER(POINTER(LDAP_BERVAL))` results indexed like Python (`vals[i].contents`) · `from_address()` · `memmove` from an address · `byref()` output parameters · option values passed as a pointer-sized integer (`LDAP_OPT_ON`)
+`Structure` with `c_wchar_p` fields (`LDAPModW`, `SEC_WINNT_AUTH_IDENTITY_W`) · arrays of `c_wchar_p` and of `POINTER(LDAPModW)` · `POINTER(POINTER(LDAP_BERVAL))` results indexed like Python (`vals[i].contents`) · `cast(address, POINTER(LDAP_BERVAL))` for the paging cookie · `memmove` from an address · `byref()` output parameters · option values passed as a pointer-sized integer (`LDAP_OPT_ON`)

@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <cstdlib>
 
+#include "addon.h"
 #include "napi_fast.h"
 
 namespace ctypes {
@@ -38,7 +39,7 @@ uint64_t IntegerBits(const Napi::Value& value) {
       return value.As<Napi::Boolean>().Value() ? 1 : 0;
     }
     throw Napi::TypeError::New(value.Env(),
-                               std::format("'{}' object cannot be interpreted as an integer", JSTypeName(value)));
+                               std::format("'{}' object cannot be interpreted as an integer", PythonTypeName(value)));
   }
   return IntegerBitsFromNumber(value, d);
 }
@@ -87,9 +88,8 @@ std::string JSTypeName(const Napi::Value& value) {
     default:
       break;
   }
-  if (value.IsBuffer()) {
-    return "Buffer";
-  }
+  // Anche per le viste (Buffer, TypedArray, DataView) il nome del costruttore:
+  // IsBuffer() è vero per ogni vista.
   Napi::Value ctor = value.As<Napi::Object>().Get("constructor");
   if (ctor.IsFunction()) {
     Napi::Value name = ctor.As<Napi::Object>().Get("name");
@@ -98,6 +98,41 @@ std::string JSTypeName(const Napi::Value& value) {
     }
   }
   return "object";
+}
+
+std::string PythonTypeName(const Napi::Value& value) {
+  switch (value.Type()) {
+    case napi_undefined:
+    case napi_null:
+      return "NoneType";
+    case napi_boolean:
+      return "bool";
+    case napi_number: {
+      const double number = value.As<Napi::Number>().DoubleValue();
+      return std::isfinite(number) && number == std::trunc(number) ? "int" : "float";
+    }
+    case napi_string:
+      return "str";
+    case napi_bigint:
+      return "int";
+    case napi_object:
+      break;
+    default:
+      return JSTypeName(value);
+  }
+  // Come parameterTypeName (lib/core/parameters.js): Array -> list, ogni
+  // Uint8Array (anche Buffer) -> bytes, oggetto semplice -> dict.
+  if (value.IsArray()) {
+    return "list";
+  }
+  if (value.IsTypedArray() && value.As<Napi::TypedArray>().TypedArrayType() == napi_uint8_array) {
+    return "bytes";
+  }
+  const Napi::Value ctor = value.As<Napi::Object>().Get("constructor");
+  if (ctor.IsUndefined() || ctor.StrictEquals(value.Env().Global().Get("Object"))) {
+    return "dict";
+  }
+  return JSTypeName(value);
 }
 
 double RealFromJS(const Napi::Value& value) {
@@ -116,7 +151,7 @@ double RealFromJS(const Napi::Value& value) {
       if (lossless) {
         return static_cast<double>(unsigned_value);
       }
-      // Integer-only decimal digits do not depend on the locale's decimal separator.
+      // Le sole cifre decimali di un intero non dipendono dal separatore decimale del locale.
       const std::string digits = value.ToString().Utf8Value();
       char* end = nullptr;
       const int saved_errno = errno;
@@ -133,7 +168,7 @@ double RealFromJS(const Napi::Value& value) {
       return result;
     }
     default:
-      throw Napi::TypeError::New(value.Env(), std::format("must be real number, not {}", JSTypeName(value)));
+      throw Napi::TypeError::New(value.Env(), std::format("must be real number, not {}", PythonTypeName(value)));
   }
 }
 
@@ -173,12 +208,21 @@ uint8_t CharFromJS(const Napi::Value& value) {
     case napi_number: {
       const double d = value.As<Napi::Number>().DoubleValue();
       if (!std::isfinite(d) || std::trunc(d) != d) {
-        throw Napi::TypeError::New(env, std::format("{}, not number", kCharExpected));
+        throw Napi::TypeError::New(env, std::format("{}, not float", kCharExpected));
       }
       if (d < 0 || d > 0xff) {
         throw Napi::TypeError::New(env, "integer not in range(256)");
       }
       return static_cast<uint8_t>(d);
+    }
+    case napi_bigint: {
+      // Un int di Python come BigInt: 0..255 è quel byte.
+      bool lossless = false;
+      const uint64_t n = value.As<Napi::BigInt>().Uint64Value(&lossless);
+      if (!lossless || n > 0xff) {
+        throw Napi::TypeError::New(env, "integer not in range(256)");
+      }
+      return static_cast<uint8_t>(n);
     }
     case napi_boolean:
       return value.As<Napi::Boolean>().Value() ? 1 : 0;
@@ -188,7 +232,7 @@ uint8_t CharFromJS(const Napi::Value& value) {
         if (ta.TypedArrayType() == napi_uint8_array) {
           if (ta.ElementLength() != 1) {
             throw Napi::TypeError::New(
-              env, std::format("{}, not {} of length {}", kCharExpected, JSTypeName(value), ta.ElementLength()));
+              env, std::format("{}, not {} of length {}", kCharExpected, PythonTypeName(value), ta.ElementLength()));
           }
           return static_cast<const uint8_t*>(ta.ArrayBuffer().Data())[ta.ByteOffset()];
         }
@@ -197,7 +241,7 @@ uint8_t CharFromJS(const Napi::Value& value) {
     default:
       break;
   }
-  throw Napi::TypeError::New(env, std::format("{}, not {}", kCharExpected, JSTypeName(value)));
+  throw Napi::TypeError::New(env, std::format("{}, not {}", kCharExpected, PythonTypeName(value)));
 }
 
 wchar_t WcharFromJS(const Napi::Value& value) {
@@ -210,7 +254,12 @@ wchar_t WcharFromJS(const Napi::Value& value) {
       cp = str[0];
     } else if (str.size() == 2 && IsHighSurrogate(str[0]) && IsLowSurrogate(str[1])) {
       cp = 0x10000 + ((static_cast<uint32_t>(str[0]) - 0xD800) << 10) + (static_cast<uint32_t>(str[1]) - 0xDC00);
-      length = cp < kWcharLimit ? 1 : 2;
+      // Un solo carattere oltre il BMP dove wchar_t è a 16 bit: il messaggio di CPython.
+      if (cp >= kWcharLimit) {
+        throw Napi::TypeError::New(
+          env, std::format("the string '\\U{:08x}' cannot be converted to a single wchar_t character", cp));
+      }
+      length = 1;
     }
     if (length != 1) {
       throw Napi::TypeError::New(env, std::format("{}, not a string of length {}", kWcharExpected, length));
@@ -224,7 +273,7 @@ wchar_t WcharFromJS(const Napi::Value& value) {
     }
     throw Napi::TypeError::New(env, std::format("wchar_t code point not in range({:#x})", kWcharLimit));
   }
-  throw Napi::TypeError::New(env, std::format("{}, not instance of {}", kWcharExpected, JSTypeName(value)));
+  throw Napi::TypeError::New(env, std::format("{}, not instance of {}", kWcharExpected, PythonTypeName(value)));
 }
 
 size_t Utf16ToWide(std::u16string_view in, std::span<wchar_t> out) {
@@ -290,6 +339,77 @@ int StoreInto(std::span<uint8_t> out, const T& value) {
 
 }  // namespace
 
+bool IsUnusableEmptyMemory(const Napi::Value& value) {
+  if (value.IsArrayBuffer()) {
+    return value.As<Napi::ArrayBuffer>().IsDetached();
+  }
+  const Napi::Env env = value.Env();
+  CTypesAddon* const addon = env.GetInstanceData<CTypesAddon>();
+  const Napi::FunctionReference* validate = nullptr;
+  if (value.IsTypedArray()) {
+    if (value.As<Napi::TypedArray>().ArrayBuffer().IsDetached()) {
+      return true;
+    }
+    validate = addon != nullptr ? &addon->typed_array_at : nullptr;
+  } else if (value.IsDataView()) {
+    if (value.As<Napi::DataView>().ArrayBuffer().IsDetached()) {
+      return true;
+    }
+    validate = addon != nullptr ? &addon->data_view_byte_length : nullptr;
+  } else {
+    return false;
+  }
+  // Fuori dai limiti: il JS lo vede solo con un TypeError (ValidateTypedArray
+  // di %TypedArray%.prototype.at, il getter DataView.prototype.byteLength);
+  // Node-API riporta solo byteLength 0.
+  if (validate == nullptr || validate->IsEmpty()) {
+    return false;
+  }
+  try {
+    validate->Call(value, {Napi::Number::New(env, 0)});
+    return false;
+  } catch (const Napi::Error&) {
+    return true;
+  }
+}
+
+void ThrowIfUnusableEmptyMemory(const Napi::Value& value) {
+  if (IsUnusableEmptyMemory(value)) [[unlikely]] {
+    throw Napi::TypeError::New(value.Env(), kUnusableMemoryMessage);
+  }
+}
+
+std::optional<std::span<uint8_t>> MemoryBytes(const Napi::Value& value) {
+  if (size_t length = 0; void* data = napi_fast::TryViewData(value, &length)) [[likely]] {
+    return std::span(static_cast<uint8_t*>(data), length);
+  }
+  if (!value.IsObject()) {
+    return std::nullopt;
+  }
+  // Qui arrivano anche le viste vuote (TryViewData): una vista staccata o
+  // fuori dai limiti non ha byte propri, e il suo indirizzo (NULL o la base
+  // dell'ArrayBuffer) non va passato al codice nativo.
+  const auto bytes = [&value](uint8_t* base, size_t offset, size_t length) {
+    if (length == 0) {
+      ThrowIfUnusableEmptyMemory(value);
+    }
+    return std::span(base + offset, length);
+  };
+  if (value.IsDataView()) {
+    const auto view = value.As<Napi::DataView>();
+    return bytes(static_cast<uint8_t*>(view.ArrayBuffer().Data()), view.ByteOffset(), view.ByteLength());
+  }
+  if (value.IsTypedArray()) {
+    const auto view = value.As<Napi::TypedArray>();
+    return bytes(static_cast<uint8_t*>(view.ArrayBuffer().Data()), view.ByteOffset(), view.ByteLength());
+  }
+  if (value.IsArrayBuffer()) {
+    auto buffer = value.As<Napi::ArrayBuffer>();
+    return bytes(static_cast<uint8_t*>(buffer.Data()), 0, buffer.ByteLength());
+  }
+  return std::nullopt;
+}
+
 int JSToC(Napi::Value value, CType type, std::span<uint8_t> out) {
   switch (type) {
     case CType::CTYPES_VOID:
@@ -350,15 +470,22 @@ int JSToC(Napi::Value value, CType type, std::span<uint8_t> out) {
       return StoreInto(out, val);
     }
 
+    case CType::CTYPES_LONGDOUBLE: {
+      const long double val = RealFromJS(value);
+      if (out.size() < sizeof(val)) {
+        return -1;
+      }
+      StoreLongDouble(out.data(), val);
+      return static_cast<int>(sizeof(val));
+    }
+
     case CType::CTYPES_POINTER: {
       void* ptr = nullptr;
 
       if (value.IsNull() || value.IsUndefined()) {
         ptr = nullptr;
-      } else if (value.IsBuffer()) {
-        ptr = value.As<Napi::Buffer<uint8_t>>().Data();
-      } else if (value.IsArrayBuffer()) {
-        ptr = value.As<Napi::ArrayBuffer>().Data();
+      } else if (const std::optional<std::span<uint8_t>> bytes = MemoryBytes(value)) {
+        ptr = bytes->data();
       } else if (value.IsBigInt()) {
         bool lossless;
         uint64_t addr = value.As<Napi::BigInt>().Uint64Value(&lossless);
@@ -368,15 +495,9 @@ int JSToC(Napi::Value value, CType type, std::span<uint8_t> out) {
       } else if (value.IsNumber()) {
         ptr = reinterpret_cast<void*>(
           static_cast<uintptr_t>(IntegerBitsFromDouble(value, value.As<Napi::Number>().DoubleValue())));
-      } else if (value.IsTypedArray()) {
-        const auto view = value.As<Napi::TypedArray>();
-        ptr = static_cast<uint8_t*>(view.ArrayBuffer().Data()) + view.ByteOffset();
-      } else if (value.IsDataView()) {
-        const auto view = value.As<Napi::DataView>();
-        ptr = static_cast<uint8_t*>(view.ArrayBuffer().Data()) + view.ByteOffset();
       } else {
         throw Napi::TypeError::New(
-          value.Env(), std::format("'{}' object cannot be interpreted as ctypes.c_void_p", JSTypeName(value)));
+          value.Env(), std::format("'{}' object cannot be interpreted as ctypes.c_void_p", PythonTypeName(value)));
       }
 
       return StoreInto(out, ptr);
@@ -387,13 +508,22 @@ int JSToC(Napi::Value value, CType type, std::span<uint8_t> out) {
 
       if (value.IsNull() || value.IsUndefined()) {
         str = nullptr;
-      } else if (value.IsBuffer()) {
-        str = reinterpret_cast<const char*>(value.As<Napi::Buffer<uint8_t>>().Data());
+      } else if (const std::optional<std::span<uint8_t>> bytes = MemoryBytes(value)) {
+        str = reinterpret_cast<const char*>(bytes->data());
+      } else if (value.IsBigInt()) {
+        bool lossless;
+        str = reinterpret_cast<const char*>(value.As<Napi::BigInt>().Uint64Value(&lossless));
+      } else if (value.IsNumber()) {
+        str = reinterpret_cast<const char*>(
+          static_cast<uintptr_t>(IntegerBitsFromDouble(value, value.As<Napi::Number>().DoubleValue())));
       } else if (value.IsString()) {
         // NOTA: IsString NON è gestito qui per evitare memory leak.
         // Il chiamante (FFIFunction::Call) deve gestire le stringhe
         // separatamente usando string_storage.
         return -1;
+      } else {
+        throw Napi::TypeError::New(
+          value.Env(), std::format("'{}' object cannot be interpreted as ctypes.c_char_p", PythonTypeName(value)));
       }
 
       return StoreInto(out, str);
@@ -404,10 +534,23 @@ int JSToC(Napi::Value value, CType type, std::span<uint8_t> out) {
 
       if (value.IsNull() || value.IsUndefined()) {
         str = nullptr;
-      } else if (value.IsBuffer()) {
-        str = reinterpret_cast<const wchar_t*>(value.As<Napi::Buffer<uint8_t>>().Data());
+      } else if (const std::optional<std::span<uint8_t>> bytes = MemoryBytes(value)) {
+        str = reinterpret_cast<const wchar_t*>(bytes->data());
+      } else if (value.IsBigInt()) {
+        bool lossless;
+        str = reinterpret_cast<const wchar_t*>(value.As<Napi::BigInt>().Uint64Value(&lossless));
+      } else if (value.IsNumber()) {
+        str = reinterpret_cast<const wchar_t*>(
+          static_cast<uintptr_t>(IntegerBitsFromDouble(value, value.As<Napi::Number>().DoubleValue())));
+      } else if (value.IsString()) {
+        // NOTA: IsString NON è gestito qui per evitare memory leak.
+        // Il chiamante (FFIFunction::Call) deve gestire le stringhe
+        // separatamente usando string_storage.
+        return -1;
+      } else {
+        throw Napi::TypeError::New(
+          value.Env(), std::format("'{}' object cannot be interpreted as ctypes.c_wchar_p", PythonTypeName(value)));
       }
-      // IsString gestito in FFIFunction::Call
 
       return StoreInto(out, str);
     }
@@ -418,7 +561,11 @@ int JSToC(Napi::Value value, CType type, std::span<uint8_t> out) {
     }
 
     case CType::CTYPES_BOOL: {
-      uint8_t val = value.ToBoolean().Value() ? 1 : 0;
+      // Verità di Python: NaN è vero (ToBoolean di JS lo considera falso).
+      double number;
+      const bool truth =
+        napi_fast::TryDouble(value, number) ? number != 0 || std::isnan(number) : value.ToBoolean().Value();
+      const uint8_t val = truth ? 1 : 0;
       return StoreInto(out, val);
     }
 
@@ -489,6 +636,10 @@ Napi::Value CToJS(Napi::Env env, const void* buffer, CType type) {
 
     case CType::CTYPES_DOUBLE:
       return Napi::Number::New(env, LoadAs<double>(buffer));
+
+    // Come CPython (PyFloat_FromDouble): arrotondato a double, ±inf oltre il suo range.
+    case CType::CTYPES_LONGDOUBLE:
+      return Napi::Number::New(env, static_cast<double>(LoadAs<long double>(buffer)));
 
     case CType::CTYPES_POINTER: {
       void* const ptr = LoadAs<void*>(buffer);
@@ -567,6 +718,7 @@ Napi::Object CreateCType(Napi::Env env) {
   obj.Set("SSIZE_T", static_cast<int32_t>(CType::CTYPES_SSIZE_T));
   obj.Set("LONG", static_cast<int32_t>(CType::CTYPES_LONG));
   obj.Set("ULONG", static_cast<int32_t>(CType::CTYPES_ULONG));
+  obj.Set("LONGDOUBLE", static_cast<int32_t>(CType::CTYPES_LONGDOUBLE));
 
   // Tipi composti
   obj.Set("STRUCT", static_cast<int32_t>(CType::CTYPES_STRUCT));

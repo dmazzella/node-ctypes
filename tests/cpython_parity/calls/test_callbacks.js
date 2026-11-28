@@ -158,4 +158,124 @@ describe("TestCallbacks", function () {
       cb.release();
     }
   });
+
+  it("test_pointer_result_types_are_rejected", function () {
+    for (const restype of [c.POINTER(c.c_int32), c.CFUNCTYPE(c.c_int32)]) {
+      assert.throws(() => c.CFUNCTYPE(restype)(() => null), { name: "TypeError", message: "invalid result type for callback function" });
+    }
+  });
+
+  it("test_char_p_result_rejects_char_array", function () {
+    const lib = new c.CDLL(FIXTURE);
+    const f = lib.fixture_callback_string;
+    f.argtypes = [c.c_void_p, c.c_char_p];
+    f.restype = c.c_void_p;
+    const CB = c.CFUNCTYPE(c.c_char_p, c.c_char_p);
+    // The conversion error is reported as unraisable and C never receives the
+    // array address; the C result itself is unspecified.
+    const errors = [];
+    const cb = CB(() => c.create_string_buffer("A"));
+    cb.setErrorHandler((message) => errors.push(message));
+    try {
+      f(cb, "in");
+      assert.deepEqual(errors, ["bytes or integer address expected instead of c_char_Array_2 instance"]);
+    } finally {
+      cb.release();
+    }
+  });
+
+  // Callback result conversion errors are unraisable: collect their messages.
+  function collectResultErrors(makers) {
+    const errors = [];
+    const callbacks = [];
+    try {
+      const results = makers.map((make) => make((callback) => (callbacks.push(callback), callback.setErrorHandler((message) => errors.push(message)), callback))());
+      return [results, errors];
+    } finally {
+      for (const callback of callbacks) callback.release();
+    }
+  }
+
+  it("test_simple_results_convert_c_data_as_other_objects", function () {
+    const direct = (restype, result) => (track) => track(c.CFUNCTYPE(restype)(() => result));
+    const [results, errors] = collectResultErrors([
+      direct(c.c_int32, new c.c_int32(3)),
+      direct(c.c_double, new c.c_int32(3)),
+      direct(c.c_char, new c.c_char("a")),
+      direct(c.c_char, 300),
+      direct(c.c_bool, new c.c_int32(2)),
+      direct(c.c_bool, new c.c_int32(0)),
+      direct(c.c_char, 65n),
+    ]);
+    assert.deepEqual(results.slice(4), [true, false, "A"]);
+    assert.equal(errors.length, 4);
+    assert.match(errors[0], /^'c_[a-z0-9]+' object cannot be interpreted as an integer$/);
+    assert.match(errors[1], /^must be real number, not c_[a-z0-9]+$/);
+    assert.deepEqual(errors.slice(2), ["one character bytes, bytearray, or an integer in range(256) expected, not ctypes.c_char", "integer not in range(256)"]);
+  });
+
+  it("test_wchar_result_rejects_numbers", function () {
+    const direct = (result) => (track) => track(c.CFUNCTYPE(c.c_wchar)(() => result));
+    const [results, errors] = collectResultErrors([direct(65), direct(1.5), direct("Z")]);
+    assert.equal(results[2], "Z");
+    assert.deepEqual(errors, ["a unicode character expected, not instance of int", "a unicode character expected, not instance of float"]);
+  });
+
+  it("test_pointer_results_take_integer_addresses", function () {
+    const value = new c.c_int32(5);
+    const addressOf = (restype, result) => (track) => {
+      const callback = track(c.CFUNCTYPE(restype)(() => result));
+      return () => c.CFUNCTYPE(c.c_void_p)(c.cast(callback, c.c_void_p).value)();
+    };
+    const [results, errors] = collectResultErrors([
+      addressOf(c.c_char_p, true),
+      addressOf(c.c_char_p, false),
+      addressOf(c.c_wchar_p, true),
+      addressOf(c.c_void_p, true),
+      addressOf(c.c_char_p, c.byref(value)),
+      addressOf(c.c_wchar_p, c.byref(value)),
+      addressOf(c.c_char_p, {}),
+      addressOf(c.c_void_p, 1.5),
+    ]);
+    assert.deepEqual(results.slice(0, 4), [1n, null, 1n, 1n]);
+    assert.deepEqual(errors, [
+      "bytes or integer address expected instead of _ctypes.CArgObject instance",
+      "unicode string or integer address expected instead of _ctypes.CArgObject instance",
+      "bytes or integer address expected instead of dict instance",
+      "cannot be converted to pointer",
+    ]);
+  });
+
+  it("test_function_pointer_arguments_are_prototype_instances", function () {
+    const G = c.CFUNCTYPE(c.c_int);
+    const g = G(() => 9);
+    const P = c.CFUNCTYPE(c.c_int, G);
+    const seen = [];
+    const p = P((h) => (seen.push([h instanceof G, h.constructor === G, h()]), 1));
+    try {
+      assert.ok(g instanceof G);
+      assert.equal(g.constructor, G);
+      assert.equal(G.name, "CFunctionType");
+      assert.equal(c.ARRAY(G, 2).name, "CFunctionType_Array_2");
+      assert.ok(!(g instanceof P));
+      assert.equal(p(g), 1);
+      assert.deepEqual(seen, [[true, true, 9]]);
+    } finally {
+      p.release();
+      g.release();
+    }
+  });
+
+  it("test_prototype_from_library", function () {
+    const lib = new c.CDLL(FIXTURE);
+    const P = c.CFUNCTYPE(c.c_int32, c.c_int32);
+    assert.equal(P.in_dll(lib, "fixture_global_function")(7), 8);
+    assert.equal(P(["fixture_scalar_i32", lib])(7), 7);
+    assert.throws(() => P(["fixture_no_such_export", lib]), {
+      name: "AttributeError",
+      message: process.platform === "win32" ? "function 'fixture_no_such_export' not found" : /fixture_no_such_export/,
+    });
+    assert.throws(() => c.CFUNCTYPE(5, null), { name: "TypeError", message: "item 1 in _argtypes_ has no from_param method" });
+    assert.throws(() => c.CFUNCTYPE("x"), { name: "TypeError", message: "_restype_ must be a type, a callable, or None" });
+  });
 });

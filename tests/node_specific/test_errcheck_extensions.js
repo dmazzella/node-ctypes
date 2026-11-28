@@ -55,7 +55,7 @@ describe("errcheck (Python ctypes compatible)", function () {
       const strlen = libc.func("strlen", ctypes.c_size_t, [ctypes.c_char_p]);
 
       strlen.errcheck = function (result, func, args) {
-        // Raddoppia il risultato
+        // Double the result
         return result * 2n;
       };
 
@@ -73,10 +73,10 @@ describe("errcheck (Python ctypes compatible)", function () {
         return result;
       };
 
-      // Questa dovrebbe passare
+      // This one should pass
       assert.strictEqual(strlen("hello"), 5n);
 
-      // Questa dovrebbe lanciare
+      // This one should throw
       assert.throws(() => {
         strlen("this is a very long string");
       }, /String too long!/);
@@ -91,10 +91,10 @@ describe("errcheck (Python ctypes compatible)", function () {
 
       assert.strictEqual(strlen("hi"), 4n); // 2 * 2
 
-      // Rimuovi errcheck
+      // Remove errcheck
       strlen.errcheck = null;
 
-      assert.strictEqual(strlen("hi"), 2n); // Valore originale
+      assert.strictEqual(strlen("hi"), 2n); // Original value
     });
   });
 
@@ -102,7 +102,7 @@ describe("errcheck (Python ctypes compatible)", function () {
     it("should check errno and throw on -1", function () {
       const open = libc.func("open", ctypes.c_int32, [ctypes.c_char_p, ctypes.c_int32]);
 
-      // Pattern standard: controlla -1 e lancia con errno
+      // Standard pattern: check for -1 and throw with errno
       open.errcheck = function (result, func, args) {
         if (result === -1) {
           const errno = ctypes.get_errno();
@@ -113,7 +113,7 @@ describe("errcheck (Python ctypes compatible)", function () {
         return result;
       };
 
-      // File che non esiste dovrebbe lanciare
+      // A file that does not exist should throw
       assert.throws(
         () => {
           open("/path/that/does/not/exist/test.txt", 0);
@@ -127,15 +127,15 @@ describe("errcheck (Python ctypes compatible)", function () {
 
   describe("errcheck with WinError (Windows pattern)", { skip: process.platform !== "win32" }, function () {
     it("should check GetLastError and throw on failure", function () {
-      // Python ctypes parity: GetLastError() legge lo slot privato, aggiornato
-      // solo dalle FFI call su lib con use_last_error: true.
+      // Python ctypes parity: with use_last_error the call's error goes to the
+      // private slot (get_last_error()); the system value is restored after it.
       const kernel32 = new ctypes.WinDLL("kernel32.dll", { use_last_error: true });
       const DeleteFileW = kernel32.func("DeleteFileW", ctypes.c_bool, [ctypes.c_wchar_p]);
 
-      // Pattern Windows: controlla FALSE e usa GetLastError
+      // Windows pattern: check FALSE and read the call's last error
       DeleteFileW.errcheck = function (result, func, args) {
         if (!result) {
-          const winerror = ctypes.GetLastError();
+          const winerror = ctypes.get_last_error();
           if (winerror !== 0) {
             throw ctypes.WinError(winerror);
           }
@@ -143,7 +143,7 @@ describe("errcheck (Python ctypes compatible)", function () {
         return result;
       };
 
-      // File che non esiste dovrebbe lanciare
+      // A file that does not exist should throw
       assert.throws(
         () => {
           DeleteFileW("Z:\\file_that_does_not_exist.txt");
@@ -161,7 +161,7 @@ describe("errcheck (Python ctypes compatible)", function () {
     it("should validate pointer returns", function () {
       const malloc = libc.func("malloc", ctypes.c_void_p, [ctypes.c_size_t]);
 
-      // Valida che malloc non ritorni NULL
+      // Check that malloc does not return NULL
       malloc.errcheck = function (result, func, args) {
         if (result === 0n) {
           throw new Error(`malloc(${args[0]}) returned NULL - out of memory`);
@@ -169,7 +169,7 @@ describe("errcheck (Python ctypes compatible)", function () {
         return result;
       };
 
-      // Allocazione normale dovrebbe funzionare
+      // A normal allocation should work
       const ptr = malloc(100);
       assert.notStrictEqual(ptr, 0n);
 
@@ -198,7 +198,7 @@ describe("errcheck (Python ctypes compatible)", function () {
 
       assert.strictEqual(actualResult, 42);
       assert.strictEqual(capturedResult, 42);
-      assert.strictEqual(capturedFunc, abs); // Python: la funzione stessa
+      assert.strictEqual(capturedFunc, abs); // Python: the function itself
       assert(Array.isArray(capturedArgs));
       assert.strictEqual(capturedArgs.length, 1);
       assert.strictEqual(capturedArgs[0], -42);
@@ -226,21 +226,21 @@ describe("errcheck (Python ctypes compatible)", function () {
     it("should allow changing errcheck multiple times", function () {
       const strlen = libc.func("strlen", ctypes.c_size_t, [ctypes.c_char_p]);
 
-      // Prima errcheck
+      // First errcheck
       strlen.errcheck = function (result) {
         return result + 1n;
       };
       assert.strictEqual(strlen("hi"), 3n); // 2 + 1
 
-      // Cambia errcheck
+      // Change errcheck
       strlen.errcheck = function (result) {
         return result * 3n;
       };
       assert.strictEqual(strlen("hi"), 6n); // 2 * 3
 
-      // Rimuovi
+      // Remove
       strlen.errcheck = null;
-      assert.strictEqual(strlen("hi"), 2n); // Originale
+      assert.strictEqual(strlen("hi"), 2n); // Original
     });
   });
 
@@ -277,7 +277,7 @@ describe("errcheck (Python ctypes compatible)", function () {
 
       sprintf.errcheck = function (result, func, args) {
         callCount++;
-        // sprintf ritorna il numero di caratteri scritti
+        // sprintf returns the number of characters written
         if (result < 0) {
           throw new Error("sprintf failed");
         }
@@ -301,7 +301,7 @@ describe("errcheck (Python ctypes compatible)", function () {
 
       _snprintf.errcheck = function (result, func, args) {
         callCount++;
-        // _snprintf ritorna il numero di caratteri scritti
+        // _snprintf returns the number of characters written
         if (result < 0) {
           throw new Error("_snprintf failed");
         }
@@ -329,7 +329,7 @@ describe("errcheck (Python ctypes compatible)", function () {
 
       const testFunc = libc.func("abs", ctypes.c_int32, [ctypes.c_int32]);
 
-      // Stesso pattern in JavaScript
+      // Same pattern in JavaScript
       testFunc.errcheck = function (result, func, args) {
         if (result === 0) {
           const err = new Error("Test error");
@@ -339,10 +339,10 @@ describe("errcheck (Python ctypes compatible)", function () {
         return result;
       };
 
-      // Non dovrebbe lanciare
+      // Should not throw
       assert.strictEqual(testFunc(-5), 5);
 
-      // Dovrebbe lanciare
+      // Should throw
       assert.throws(
         () => {
           testFunc(0);
@@ -369,7 +369,7 @@ describe("OleDLL + HRESULT", { skip: process.platform !== "win32" }, function ()
     assert.throws(
       () => CLSIDFromString("NOT A GUID", buf),
       (err) => {
-        assert.match(err.message, /HRESULT 0x/);
+        assert.match(err.message, /^\[WinError -\d+\] /);
         assert.strictEqual(typeof err.winerror, "number");
         return true;
       },
@@ -408,7 +408,7 @@ describe("use_last_error", { skip: process.platform !== "win32" }, function () {
     const h = LoadLibraryW("C:/NoSuchFile_ABCXYZ_test.dll");
     assert.strictEqual(h, null);
     const err = k32.get_last_error();
-    // 126 = ERROR_MOD_NOT_FOUND, 3 = PATH_NOT_FOUND — entrambi accettabili
+    // 126 = ERROR_MOD_NOT_FOUND, 3 = PATH_NOT_FOUND — both acceptable
     assert.ok(err === 126 || err === 3, `unexpected error code: ${err}`);
   });
 

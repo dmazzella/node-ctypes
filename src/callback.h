@@ -38,14 +38,18 @@ void InvokeCallbackOnJsThread(Napi::Env env,
                               void** args,
                               void* ret,
                               const char* default_error,
-                              const char* warning_type,
-                              bool warn_on_conversion_error);
+                              const char* warning_type);
 
 // ========================================================================
 // Callback - Solo main thread, veloce, zero overhead
 // ========================================================================
 
-struct CallbackData : CallbackBaseData {};
+struct CallbackData : CallbackBaseData {
+  // CFUNCTYPE(..., use_errno / use_last_error): il trampolino scambia errno /
+  // GetLastError() con gli slot privati attorno alla funzione JS, come CPython.
+  bool use_errno = false;
+  bool use_last_error = false;
+};
 
 void DispatchCallback(CallbackData* data, void* ret, void** args);
 
@@ -62,7 +66,8 @@ class Callback : public Napi::ObjectWrap<Callback> {
   Napi::Value GetLastError(const Napi::CallbackInfo& info);
 
  private:
-  void ReleaseResources();
+  // Libera closure (subito se nessun callback JS è in esecuzione, from_js) e riferimenti.
+  void ReleaseResources(bool from_js);
   std::unique_ptr<CallbackData> data_;
 };
 
@@ -119,10 +124,17 @@ void CallThreadSafeCallback(Napi::Env env,
 using ThreadSafeCallbackFunction =
   Napi::TypedThreadSafeFunction<ThreadSafeCallbackData, PendingCallback, CallThreadSafeCallback>;
 
-struct ThreadSafeCallbackState : ThreadSafeCallbackData {
+// final: distrutta per tipo esatto (std::destroy_at), senza distruttore virtuale.
+struct ThreadSafeCallbackState final : ThreadSafeCallbackData, EnvClosingListener {
   ThreadSafeCallbackFunction tsfn;
   // TSFN assente o finalizzata: non va rilasciata.
   bool tsfn_finalized = true;
+  // Environment in chiusura (sotto pending_mutex): le invocazioni da altri
+  // thread restituiscono zero invece di attendere il thread JS.
+  bool env_closing = false;
+
+  // Thread JS: completa con zero le invocazioni in attesa e rifiuta le successive.
+  void OnEnvClosing() noexcept override;
 };
 
 void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** args);
@@ -144,8 +156,10 @@ class ThreadSafeCallback : public Napi::ObjectWrap<ThreadSafeCallback> {
   Napi::Value Drain(const Napi::CallbackInfo& info);
 
  private:
-  // Libera closure e riferimenti e rilascia la TSFN: release() o GC del wrapper.
-  void ReleaseResources();
+  // Libera closure e riferimenti e rilascia la TSFN: release() (from_js) o GC
+  // del wrapper. Con release() la closure resta finché un callback JS è in
+  // esecuzione o un'invocazione è attiva (active_calls): la libera il GC.
+  void ReleaseResources(bool from_js);
 
   // Condiviso con il finalizzatore della TSFN: le chiamate già in coda usano i
   // dati anche dopo il GC del wrapper.

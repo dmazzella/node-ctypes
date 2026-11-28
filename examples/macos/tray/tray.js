@@ -18,7 +18,7 @@
 // images tinted with the menu's text color; the colors follow the light / dark
 // appearance and AppKit draws at the screen's backing scale (Retina).
 
-import { CDLL, CFUNCTYPE, Structure, c_bool, c_char_p, c_double, c_int8, c_long, c_uint16, c_ulong, c_void, c_void_p } from "node-ctypes";
+import { CDLL, CFUNCTYPE, Structure, c_bool, c_char_p, c_double, c_int8, c_long, c_uint16, c_ulong, c_void, c_void_p, sizeof } from "node-ctypes";
 
 // ─── Objective-C types and constants ────────────────────────────────
 
@@ -142,9 +142,12 @@ const cls = (name) => libobjc.objc_getClass(name);
 /**
  * objc_msgSend cast to a method's prototype: (receiver, selector, ...args).
  * Python: CFUNCTYPE(restype, c_void_p, c_void_p, ...)(("objc_msgSend", libobjc)).
+ * On Intel, structures larger than 16 bytes (NSRect) are returned through
+ * objc_msgSend_stret.
  */
 function msgSend(restype, ...argtypes) {
-  const fn = CFUNCTYPE(restype, id, SEL, ...argtypes)(["objc_msgSend", libobjc]);
+  const stret = process.arch === "x64" && restype?.prototype instanceof Structure && sizeof(restype) > 16;
+  const fn = CFUNCTYPE(restype, id, SEL, ...argtypes)([stret ? "objc_msgSend_stret" : "objc_msgSend", libobjc]);
   return (receiver, selector, ...args) => fn(receiver, sel(selector), ...args);
 }
 

@@ -5,6 +5,7 @@ Tests array creation, indexing, iteration, in structs, in functions
 
 import unittest
 from ctypes import addressof, alignment, c_int8, c_int32, c_uint8, c_double, c_float, c_char, sizeof, Structure, Union
+from ctypes import Array, POINTER, byref, c_int, c_long, c_uint, c_ulong, c_wchar, create_string_buffer, create_unicode_buffer, pointer
 
 class TestArrays(unittest.TestCase):
     def test_array_creation(self):
@@ -193,6 +194,15 @@ class TestArrays(unittest.TestCase):
             total += arr[i]
         self.assertEqual(total, 150)
 
+    def test_too_many_initializers_and_out_of_range_index(self):
+        Int3 = c_int32 * 3
+        with self.assertRaisesRegex(IndexError, r"^invalid index$"):
+            Int3(1, 2, 3, 4)
+        a = Int3(1, 2, 3)
+        with self.assertRaisesRegex(IndexError, r"^invalid index$"):
+            a[5] = 99
+        self.assertEqual(list(a), [1, 2, 3])
+
     def test_arrays_of_aggregates(self):
         class P(Structure):
             _fields_ = [("x", c_int32), ("y", c_int8)]
@@ -219,6 +229,125 @@ class TestArrays(unittest.TestCase):
         b = (U * 2)()
         b[1].i = 3
         self.assertEqual(b[1].i, 3)
+
+    def test_initializer_values_checked_before_count(self):
+        with self.assertRaisesRegex(TypeError, r"^'float' object cannot be interpreted as an integer$"):
+            (c_uint8 * 2)(float("-inf"), 1, 2)
+        with self.assertRaisesRegex(IndexError, r"^invalid index$"):
+            (c_uint8 * 2)(1, 2, 3)
+
+    def test_zero_size_element_slices(self):
+        class E(Structure):
+            _fields_ = []
+
+        part = (E * 3)()[0:2]
+        self.assertEqual(len(part), 2)
+        self.assertTrue(all(isinstance(e, E) for e in part))
+
+    def test_char_array_value_and_raw_reject_c_data(self):
+        a = (c_char * 4)()
+        for value, name in (((c_int32 * 2)(1, 2), r"c_\w+_Array_2"), (create_string_buffer(2), "c_char_Array_2"), (byref(c_int32(1)), "_ctypes.CArgObject")):
+            with self.assertRaisesRegex(TypeError, r"^bytes expected instead of %s instance$" % name):
+                a.value = value
+        with self.assertRaisesRegex(TypeError, r"^a bytes-like object is required, not 'str'$"):
+            a.raw = "ab"
+        with self.assertRaisesRegex(TypeError, r"^a bytes-like object is required, not '_ctypes.CArgObject'$"):
+            a.raw = byref(c_int32(1))
+        a.raw = (c_uint8 * 2)(0x61, 0x62)
+        self.assertEqual(a.raw, b"ab\x00\x00")
+
+    def test_char_array_elements_accept_string_buffers(self):
+        A = (c_char * 4) * 2
+        a = A(create_string_buffer(b"zz", 4))
+        a[1] = create_string_buffer(b"yy", 4)
+        self.assertEqual([a[0].value, a[1].value], [b"zz", b"yy"])
+        with self.assertRaisesRegex(TypeError, r"^incompatible types, c_char_Array_5 instance instead of c_char_Array_4 instance$"):
+            a[0] = create_string_buffer(b"zz", 5)
+        w = ((c_wchar * 3) * 2)()
+        w[1] = create_unicode_buffer("ab", 3)
+        self.assertEqual(w[1].value, "ab")
+
+        class S(Structure):
+            _fields_ = [("g", (c_char * 4) * 2)]
+
+        s = S()
+        s.g = (create_string_buffer(b"pq", 4),)
+        self.assertEqual([s.g[0].value, s.g[1].value], [b"pq", b""])
+
+    def test_platform_alias_array_and_pointer_types(self):
+        if c_long is not c_int:
+            self.skipTest("c_long is not c_int on this platform")
+
+        class S(Structure):
+            _fields_ = [("pp", POINTER(POINTER(c_long))), ("pa", POINTER(c_long) * 2), ("parr", POINTER(c_ulong * 4))]
+
+        s = S()
+        s.pp = pointer(pointer(c_int(1)))
+        s.pa = (POINTER(c_int) * 2)(pointer(c_int(2)))
+        s.parr = pointer((c_uint * 4)(3))
+        self.assertEqual([s.pp.contents.contents.value, s.pa[0].contents.value, s.parr.contents[0]], [1, 2, 3])
+        arr = (c_int * 3)(4)
+        self.assertIs((c_long * 3).from_param(arr), arr)
+
+    def test_array_subclass_is_its_own_type(self):
+        class T(Array):
+            _type_ = c_int
+            _length_ = 3
+
+        class U(T):
+            pass
+
+        class V(Array):
+            _type_ = c_int
+            _length_ = 3
+
+        A3 = c_int * 3
+
+        class S(Structure):
+            _fields_ = [("t", T), ("a", A3)]
+
+        s = S()
+        s.t = T(1, 2, 3)
+        s.t = U(4, 5, 6)
+        self.assertEqual(list(s.t), [4, 5, 6])
+        with self.assertRaisesRegex(TypeError, r"incompatible types, c_(int|int32|long)_Array_3 instance instead of T instance"):
+            s.t = A3(1, 2, 3)
+        with self.assertRaisesRegex(TypeError, r"incompatible types, V instance instead of T instance"):
+            s.t = V(1, 2, 3)
+        with self.assertRaisesRegex(TypeError, r"incompatible types, T instance instead of c_(int|int32|long)_Array_3 instance"):
+            s.a = T(1, 2, 3)
+
+        u = U(1, 2, 3)
+        self.assertIs(T.from_param(u), u)
+        with self.assertRaisesRegex(TypeError, r"expected T instance instead of c_(int|int32|long)_Array_3"):
+            T.from_param(A3(1, 2, 3))
+        with self.assertRaisesRegex(TypeError, r"expected U instance instead of T"):
+            U.from_param(T(1, 2, 3))
+        with self.assertRaisesRegex(TypeError, r"expected c_(int|int32|long)_Array_3 instance instead of T"):
+            A3.from_param(T(1, 2, 3))
+
+        p = pointer(T(1, 2, 3))
+        p[0] = U(7, 8, 9)
+        self.assertEqual(p[0][0], 7)
+        with self.assertRaises(TypeError):
+            p[0] = A3(1, 2, 3)
+        items = (T * 2)()
+        items[1] = U(1, 2, 3)
+        self.assertEqual(items[1][2], 3)
+        with self.assertRaises(TypeError):
+            items[0] = A3(1, 2, 3)
+        with self.assertRaises(TypeError):
+            (A3 * 2)()[0] = T(1, 2, 3)
+
+    def test_from_buffer_checks(self):
+        with self.assertRaisesRegex(ValueError, r"Buffer size too small \(4 instead of at least 8 bytes\)"):
+            (c_int32 * 2).from_buffer(bytearray(4))
+        with self.assertRaisesRegex(ValueError, "offset cannot be negative"):
+            (c_int32 * 2).from_buffer_copy(bytes(8), -1)
+        with self.assertRaisesRegex(ValueError, r"Buffer size too small \(2 instead of at least 7 bytes\)"):
+            (c_int32 * 1).from_buffer(bytearray(2), 3)
+        self.assertEqual(list((c_uint8 * 2).from_buffer_copy(bytes([1, 2, 3]), True)), [2, 3])
+        self.assertEqual(list((c_uint8 * 2).from_buffer(bytearray([1, 2, 3]), True)), [2, 3])
 
 if __name__ == '__main__':
     unittest.main()

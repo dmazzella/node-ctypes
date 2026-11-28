@@ -15,7 +15,7 @@ try {
   if (SetProcessDPIAware()) {
     console.log("DPI Awareness: Enabled (System DPI Aware)");
   } else {
-    // Probabilmente già impostato, oppure fallito - verifichiamo con IsProcessDPIAware
+    // Probably already set, or it failed - check with IsProcessDPIAware
     try {
       const IsProcessDPIAware = user32.func("IsProcessDPIAware", c_bool, []);
       if (IsProcessDPIAware()) {
@@ -83,9 +83,9 @@ console.log("Bonus: Playing system beep...");
 const kernel32 = new WinDLL("kernel32.dll");
 const Beep = kernel32.func("Beep", c_bool, [c_uint32, c_uint32]);
 // Beep(frequency_hz, duration_ms)
-Beep(800, 200); // 800 Hz per 200ms
-Beep(1000, 200); // 1000 Hz per 200ms
-Beep(1200, 300); // 1200 Hz per 300ms
+Beep(800, 200); // 800 Hz for 200ms
+Beep(1000, 200); // 1000 Hz for 200ms
+Beep(1200, 300); // 1200 Hz for 300ms
 console.log("Beep completed!\n");
 
 console.log("SetLastError / GetLastError test:");
@@ -101,7 +101,7 @@ SetLastError(0xdeadbeef);
 console.log("\nAll tests completed.");
 
 // ============================================================================
-// Test aggiuntivi (adattati da test.js per Windows)
+// Additional tests (adapted from test.js for Windows)
 // ============================================================================
 
 // Test: sizeof
@@ -112,7 +112,7 @@ console.log("  sizeof(c_void_p):", c_void_p.size);
 console.log("  sizeof(c_double):", c_double.size);
 console.log("  ✓ sizeof works\n");
 
-// Test: Funzioni dalla CRT (msvcrt.dll)
+// Test: CRT functions (msvcrt.dll)
 console.log("Test: Loading msvcrt.dll (C Runtime)");
 let msvcrt;
 try {
@@ -123,7 +123,7 @@ try {
   console.log("  ✗ Failed to load msvcrt:", e.message, "\n");
 }
 
-// Test: Chiama abs()
+// Test: call abs()
 if (msvcrt) {
   console.log("Test: Calling abs() from msvcrt");
   try {
@@ -138,7 +138,7 @@ if (msvcrt) {
   }
 }
 
-// Test: Chiama strlen()
+// Test: call strlen()
 if (msvcrt) {
   console.log("Test: Calling strlen() from msvcrt");
   try {
@@ -154,7 +154,7 @@ if (msvcrt) {
   }
 }
 
-// Test: Chiama sqrt()
+// Test: call sqrt()
 if (msvcrt) {
   console.log("Test: Calling sqrt() from msvcrt");
   try {
@@ -176,12 +176,12 @@ try {
   const buf = ctypes.create_string_buffer(16);
   console.log("  Allocated 16 bytes");
 
-  // Scrivi un int32
+  // Write an int32
   ctypes.writeValue(buf, c_int32, 12345, 0);
   const readInt = ctypes.readValue(buf, c_int32, 0);
   console.log("  Wrote int32 12345, read back:", readInt);
 
-  // Scrivi un double
+  // Write a double
   ctypes.writeValue(buf, c_double, 3.14159, 8);
   const readDouble = ctypes.readValue(buf, c_double, 8);
   console.log("  Wrote double 3.14159, read back:", readDouble);
@@ -229,7 +229,7 @@ try {
   console.log("  ✗ Struct helper failed:", e.message, "\n");
 }
 
-// Test: GetTickCount (funzione Windows semplice)
+// Test: GetTickCount (simple Windows function)
 console.log("Test: GetTickCount() - Windows uptime");
 try {
   const GetTickCount = kernel32.func("GetTickCount", c_uint32, []);
@@ -246,7 +246,7 @@ console.log("Test: GetComputerNameA() - Computer name");
 try {
   const GetComputerNameA = kernel32.func("GetComputerNameA", c_bool, [c_void_p, c_void_p]);
 
-  // Alloca buffer per il nome e la size
+  // Allocate buffers for the name and the size
   const bufSize = 256;
   const nameBuf = ctypes.create_string_buffer(bufSize);
   const sizeBuf = ctypes.create_string_buffer(4);
@@ -269,10 +269,10 @@ try {
 // Test: Callbacks
 // ============================================================================
 
-// Test: Callback semplice per test
+// Test: simple callback
 console.log("Test: Simple callback creation and release");
 try {
-  // Crea una callback semplice
+  // Create a simple callback
   const simpleFn = (x, y) => {
     return x + y;
   };
@@ -290,31 +290,31 @@ try {
   console.log("  ✗ Simple callback failed:", e.message, "\n");
 }
 
-// Test: qsort con callback
+// Test: qsort with a callback
 console.log("Test: qsort() with callback");
 if (msvcrt) {
   try {
     const qsort = msvcrt.func("qsort", c_void, [
       c_void_p, // base - array
-      c_size_t, // num - numero elementi
-      c_size_t, // size - dimensione elemento
-      c_void_p, // compare - funzione callback
+      c_size_t, // num - number of elements
+      c_size_t, // size - element size
+      c_void_p, // compare - callback function
     ]);
 
-    // Array di int32 da ordinare
+    // Array of int32 to sort
     const arr = [5, 2, 8, 1, 9, 3, 7];
     console.log("  Array originale:", arr);
 
-    // Alloca memoria per l'array
+    // Allocate memory for the array
     const bufSize = arr.length * 4; // 4 bytes per int32
     const arrBuf = ctypes.create_string_buffer(bufSize);
 
-    // Copia i valori nel buffer
+    // Copy the values into the buffer
     for (let i = 0; i < arr.length; i++) {
       ctypes.writeValue(arrBuf, c_int32, arr[i], i * 4);
     }
 
-    // Crea la callback di comparazione
+    // Create the comparison callback
     // int compare(const void* a, const void* b)
     let compareCallCount = 0;
     const compareFn = (aPtr, bPtr) => {
@@ -322,7 +322,7 @@ if (msvcrt) {
         compareCallCount++;
         const a = ctypes.readValue(aPtr, c_int32, 0);
         const b = ctypes.readValue(bPtr, c_int32, 0);
-        return a - b; // Ordine crescente
+        return a - b; // Ascending order
       } catch (e) {
         console.log("  Error in compare callback:", e.message);
         return 0;
@@ -332,10 +332,10 @@ if (msvcrt) {
     const compareCallback = ctypes.callback(compareFn, c_int32, [c_void_p, c_void_p]);
     console.log("  Created compare callback");
 
-    // Chiama qsort
+    // Call qsort
     qsort(arrBuf, arr.length, 4, compareCallback.pointer);
 
-    // Leggi l'array ordinato
+    // Read the sorted array
     const sorted = [];
     for (let i = 0; i < arr.length; i++) {
       sorted.push(ctypes.readValue(arrBuf, c_int32, i * 4));
@@ -344,7 +344,7 @@ if (msvcrt) {
     console.log("  Array ordinato:", sorted);
     console.log("  Callback chiamata:", compareCallCount, "volte");
 
-    // Verifica che l'array sia ordinato
+    // Check that the array is sorted
     const isCorrect = sorted.every((val, i) => i === 0 || val >= sorted[i - 1]);
     if (isCorrect && compareCallCount > 0) {
       console.log("  ✓ qsort() with callback works\n");
@@ -359,7 +359,7 @@ if (msvcrt) {
 }
 
 // ============================================================================
-// Test: EnumWindows - Conta finestre aperte
+// Test: EnumWindows - count open windows
 // ============================================================================
 
 console.log("Test: EnumWindows() - Count open windows");
@@ -373,7 +373,7 @@ try {
   const enumProc = (hwnd, lParam) => {
     windowCount++;
 
-    // Ottieni il titolo della finestra
+    // Get the window title
     const titleBuf = ctypes.create_string_buffer(256);
     const len = GetWindowTextA(hwnd, titleBuf, 256);
 
@@ -382,7 +382,7 @@ try {
       console.log(`  Window ${windowCount}: ${title}`);
     }
 
-    return 1; // TRUE - continua enumerazione
+    return 1; // TRUE - continue the enumeration
   };
 
   const enumCallback = ctypes.callback(enumProc, c_int32, [
@@ -408,7 +408,7 @@ try {
 }
 
 // ============================================================================
-// Test: Callback con debug dettagliato
+// Test: callback with detailed debugging
 // ============================================================================
 
 console.log("Test: qsort() with detailed debugging");
@@ -436,7 +436,7 @@ if (msvcrt) {
     const compareFn = (aPtr, bPtr) => {
       callCount++;
       if (callCount <= 3) {
-        // Mostra solo le prime 3 chiamate per non riempire l'output
+        // Show only the first 3 calls to keep the output short
         console.log(`  Compare call #${callCount}:`);
         console.log("    aPtr:", aPtr, "(type:", typeof aPtr + ")");
         console.log("    bPtr:", bPtr, "(type:", typeof bPtr + ")");
@@ -476,7 +476,7 @@ if (msvcrt) {
 }
 
 // ============================================================================
-// Test: Callback da Thread Esterno
+// Test: callback from an external thread
 // ============================================================================
 
 console.log("Test: Callback from external thread (CreateThread)");
@@ -494,7 +494,7 @@ try {
     return 0; // Success
   };
 
-  // Usa threadSafeCallback per callback da thread esterni!
+  // Use threadSafeCallback for callbacks from external threads!
   const ThreadProc = ctypes.threadSafeCallback(threadProcFn, c_uint32, [c_void_p]);
 
   console.log("  Callback created:", "0x" + ThreadProc.pointer.toString(16));
@@ -509,13 +509,13 @@ try {
     c_void_p, // lpThreadId
   ]);
 
-  // Alloca parametro
+  // Allocate the parameter
   const param = ctypes.create_string_buffer(4);
   ctypes.writeValue(param, c_uint32, 12345);
 
   console.log("  Parameter:", ctypes.readValue(param, c_uint32));
 
-  // Crea thread
+  // Create the thread
   const threadHandle = CreateThread(
     null, // lpThreadAttributes
     0n, // dwStackSize (0 = default)
@@ -530,16 +530,19 @@ try {
   // WaitForSingleObject
   const WaitForSingleObject = kernel32.func("WaitForSingleObject", c_uint32, [c_void_p, c_uint32]);
 
-  // Aspetta il thread C (max 5 secondi)
+  // Wait for the C thread (max 5 seconds). The wait must be asynchronous: the
+  // thread calls a threadSafeCallback, which runs on the JavaScript thread. A
+  // synchronous WaitForSingleObject would block that thread and the callback
+  // could never run (deadlock until the timeout).
   console.log("  Waiting for thread...");
-  const waitResult = WaitForSingleObject(threadHandle, 5000);
+  const waitResult = await WaitForSingleObject.callAsync(threadHandle, 5000);
   console.log("  Thread completed, wait result:", waitResult);
 
   // CloseHandle
   const CloseHandle = kernel32.func("CloseHandle", c_int32, [c_void_p]);
   CloseHandle(threadHandle);
 
-  // Aspetta che l'event loop processi la callback
+  // Wait for the event loop to process the callback
   setTimeout(() => {
     console.log("\n  Thread callback results:");
     console.log("    Callbacks received:", threadCallbacks.length);
@@ -554,7 +557,7 @@ try {
     ThreadProc.release();
 
     // ========================================================================
-    // Test Avanzati
+    // Advanced tests
     // ========================================================================
 
     console.log("=== Advanced Tests ===\n");
@@ -707,7 +710,7 @@ try {
         { left: 20, top: 20, right: 300, bottom: 250 },
       ];
 
-      // Scrivi primi 3 RECT
+      // Write the first 3 RECTs
       for (let i = 0; i < 3; i++) {
         const baseOffset = i * RECT.size;
         ctypes.writeValue(rectArrayBuf, c_int32, rects[i].left, baseOffset + 0);
@@ -716,7 +719,7 @@ try {
         ctypes.writeValue(rectArrayBuf, c_int32, rects[i].bottom, baseOffset + 12);
       }
 
-      // Leggi e verifica
+      // Read and check
       console.log("  RECT array (first 3):");
       let allCorrect = true;
       for (let i = 0; i < 3; i++) {
@@ -834,7 +837,7 @@ try {
     // - External-thread callbacks (CreateThread): ThreadSafeFunction (safe)
     // The system automatically detects the calling thread and uses the appropriate mechanism.
 
-    // Cleanup finale
+    // Final cleanup
     if (msvcrt) {
       msvcrt.close();
     }
@@ -846,7 +849,7 @@ try {
 } catch (e) {
   console.log("  ✗ External thread test failed:", e.message, "\n");
 
-  // Cleanup in caso di errore
+  // Cleanup on error
   if (msvcrt) {
     msvcrt.close();
   }

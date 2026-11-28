@@ -57,7 +57,7 @@ class StructInfo {
     CType type;
     size_t offset;                            // offset in bytes dall'inizio della struct
     size_t size;                              // dimensione del campo
-    std::shared_ptr<StructInfo> struct_type;  // per nested structs
+    std::shared_ptr<StructInfo> struct_type;  // per le strutture annidate
     std::shared_ptr<ArrayInfo> array_type;    // per array fields
     bool is_anonymous;                        // se true, i suoi campi sono accessibili direttamente
   };

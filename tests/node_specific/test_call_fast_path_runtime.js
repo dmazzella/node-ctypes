@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it, before, after } from "node:test";
 import * as ctypes from "node-ctypes";
+import { SKIP_WINDOWS_ARM64_VARIADIC_FP } from "../cpython_parity/_support.js";
 
 const platform = os.platform();
 const LIBC = platform === "win32" ? "msvcrt.dll" : platform === "darwin" ? "libc.dylib" : "libc.so.6";
@@ -171,6 +172,38 @@ describe("CDLL.func conversion entry-point regressions", function () {
       assert.throws(() => address(5), /argument 1/);
       assert.strictEqual(address(null), 0n);
     });
+
+    it("c_char_p: Buffers, strings and null alternate on one binding with Buffers passed in place, also with errcheck and extra arguments", function () {
+      const lengths = fixture.func("fixture_string_lengths_nullable", ctypes.c_size_t, [ctypes.c_char_p, ctypes.c_char_p]);
+      const ab = Buffer.from("ab\0");
+      for (let round = 0; round < 3; round++) {
+        assert.strictEqual(lengths("abc", "de"), 6n);
+        assert.strictEqual(lengths(ab, "de"), 5n);
+        assert.strictEqual(lengths("abc", ab), 6n);
+        assert.strictEqual(lengths(ab, null), 2n);
+        assert.strictEqual(lengths(ab, ctypes.create_string_buffer("xyz")), 6n);
+        assert.strictEqual(lengths(ab, "de", 7), 5n);
+        assert.throws(() => lengths("abc", new ctypes.c_int32(1)), /argument 2/);
+      }
+      lengths.errcheck = (result) => result + 100n;
+      assert.strictEqual(lengths(ab, "de"), 105n);
+      assert.strictEqual(lengths("abc", "de"), 106n);
+      lengths.errcheck = null;
+      assert.strictEqual(lengths(ab, "de"), 5n);
+
+      const strtok = fixture.func("my_strtok", ctypes.c_char_p, [ctypes.c_char_p, ctypes.c_char_p]);
+      const text = Buffer.from("a,b\0");
+      assert.strictEqual(strtok(text, Buffer.from(",\0")), "a");
+      assert.deepStrictEqual([...text], [0x61, 0, 0x62, 0]);
+      // A converted result (here a pointer) takes the same path.
+      const strtokPointer = fixture.func("my_strtok", ctypes.POINTER(ctypes.c_char), [ctypes.c_char_p, ctypes.c_char_p]);
+      const other = Buffer.from("c;d\0");
+      for (const delim of [";", Buffer.from(";\0"), ";"]) {
+        other[1] = 0x3b;
+        assert.strictEqual(ctypes.cast(strtokPointer(other, delim), ctypes.c_void_p).value, BigInt(ctypes.addressof(other)));
+        assert.deepStrictEqual([...other], [0x63, 0, 0x64, 0]);
+      }
+    });
   });
 
   describe("strings that overflow the inline buffer", function () {
@@ -221,6 +254,29 @@ describe("CDLL.func conversion entry-point regressions", function () {
         assert.strictEqual(strcmp(text, text), 0);
         assert.ok(strcmp(`${text}a`, `${text}b`) < 0);
       }
+    });
+
+    it("c_wchar_p strings around the inline buffer capacity, after c_char_p strings in the same call", { skip: !fixtureAvailable && "native fixture not built" }, function () {
+      const lengths = fixture.func("fixture_mixed_string_lengths", ctypes.c_size_t, [ctypes.c_char_p, ctypes.c_wchar_p, ctypes.c_char_p]);
+      const units = 512 / ctypes.sizeof(ctypes.c_wchar);
+      for (const first of ["", "a", "abc"]) {
+        for (const n of [0, 1, 2, units - 4, units - 3, units - 2, units - 1, units, units + 1, 2 * units, 3000]) {
+          assert.strictEqual(lengths(first, "w".repeat(n), "z"), BigInt(first.length + n + 1), `${first.length} + ${n}`);
+        }
+      }
+      // A non-BMP character is one wchar_t where wchar_t is 4 bytes, a surrogate pair where it is 2.
+      const pair = ctypes.sizeof(ctypes.c_wchar) === 2 ? 2 : 1;
+      for (const n of [1, units / 2 - 2, units / 2 - 1, units / 2, units - 1, units]) {
+        assert.strictEqual(lengths("a", "\u{1f600}".repeat(n) + "x", "b"), BigInt(3 + pair * n), `non-BMP x ${n}`);
+      }
+      const address = fixture.func("fixture_address", ctypes.c_size_t, [ctypes.c_wchar_p]);
+      assert.strictEqual(address(null), 0n);
+      assert.strictEqual(address(undefined), 0n);
+      assert.notStrictEqual(address("x"), 0n);
+      // A result pointing into the argument is read after the call.
+      const wcschr = libc.func("wcschr", ctypes.c_wchar_p, [ctypes.c_wchar_p, ctypes.c_wchar]);
+      assert.strictEqual(wcschr("hello", "l"), "llo");
+      assert.strictEqual(wcschr("x".repeat(600) + "yz", "y"), "yz");
     });
 
     it("reuses the same function after argument conversion fails", function () {
@@ -352,7 +408,8 @@ describe("CDLL.func conversion entry-point regressions", function () {
       assert.strictEqual(echoBool(0), false);
       assert.strictEqual(echoBool("nonempty"), true);
       assert.strictEqual(echoBool(new ctypes.c_bool(false)), false);
-      assert.strictEqual(echoBool({ _as_parameter_: false }), false);
+      // CPython: c_bool takes the truth value of the object, not its _as_parameter_.
+      assert.strictEqual(echoBool({ _as_parameter_: false }), true);
 
       const mixed = fixture.func("fixture_exact_mixed", ctypes.c_double, [ctypes.c_int32, ctypes.c_double, ctypes.c_float, ctypes.c_int32]);
       assert.strictEqual(mixed(-7, 1.5, 2.25, 8), 10.75);
@@ -392,7 +449,7 @@ describe("CDLL.func conversion entry-point regressions", function () {
       }
       assert.strictEqual(mixed(-7, 1.5, 2.25, 8), 10.75);
       assert.throws(() => mixed(1, 2n ** 1024n, 1.0, 1), /argument 2/);
-      assert.throws(() => mixed(1, 1.0), /Expected 4 arguments, got 2/);
+      assert.throws(() => mixed(1, 1.0), { name: "TypeError", message: /^this function takes at least 4 arguments \(2 given\)$/ });
 
       const stack32 = fixture.func("fixture_abi_i32_32", ctypes.c_int32, Array(32).fill(ctypes.c_int32));
       const vals32 = Array.from({ length: 32 }, (_, i) => i + 1);
@@ -469,7 +526,8 @@ describe("CDLL.func conversion entry-point regressions", function () {
         const preDetachedAb = new ArrayBuffer(8);
         const preDetachedView = new Uint8Array(preDetachedAb);
         preDetachedAb.transfer();
-        assert.strictEqual(memsetFn(preDetachedView, 0, 0), null);
+        // A detached view is not memory: a TypeError, not NULL.
+        assert.throws(() => memsetFn(preDetachedView, 0, 0), { name: "ArgumentError", message: /detached or out-of-bounds/ });
         assert.throws(() => memsetFn(target, 1.5, 4), /argument 2/);
         assert.throws(() => memsetFn(target, 1, 4.5), /argument 3/);
         assert.throws(() => memsetFn(1.5, 1, 4), /cannot be interpreted as ctypes.c_void_p/);
@@ -519,15 +577,20 @@ describe("CDLL.func conversion entry-point regressions", function () {
       assert.strictEqual(await vsum.callAsync(null, 35, ...many35), 630);
 
       // Inferred MRU hit followed by extra-argument type change (int <-> double)
+      // As in CPython, a float beyond argtypes needs an explicit c_double.
+      const d = (value) => new ctypes.c_double(value);
       const infMixed = fixture.func("fixture_inferred_mixed", ctypes.c_double, []);
-      assert.strictEqual(infMixed(7, 1.5, 3), 322);
-      assert.strictEqual(infMixed(7, 1.5, 3), 322); // MRU TryExtraFrameCall hit
+      assert.strictEqual(infMixed(7, d(1.5), 3), 322);
+      assert.strictEqual(infMixed(7, d(1.5), 3), 322); // MRU TryExtraFrameCall hit
+      assert.throws(() => infMixed(7, 1.5, 3), /argument 2: TypeError: Don't know how to convert parameter 2/);
       const vdbl = fixture.func("fixture_variadic_double_sum", ctypes.c_double, [ctypes.c_int32]);
-      assert.strictEqual(vdbl(2, 1.5, 2.5), 4);
-      assert.strictEqual(vdbl(2, 1.5, 2.5), 4); // MRU hit
-      assert.strictEqual(vdbl(2, 1.5, 2.25), 3.75); // MRU hit with different double value
-      assert.strictEqual(vdbl(3, 0.5, 1.5, 2.5), 4.5); // arity change miss -> re-prepares cache
-      assert.throws(() => vdbl(1.5, 0.5, 1.5), /argument 1/);
+      if (!SKIP_WINDOWS_ARM64_VARIADIC_FP) {
+        assert.strictEqual(vdbl(2, d(1.5), d(2.5)), 4);
+        assert.strictEqual(vdbl(2, d(1.5), d(2.5)), 4); // MRU hit
+        assert.strictEqual(vdbl(2, d(1.5), d(2.25)), 3.75); // MRU hit with different double value
+        assert.strictEqual(vdbl(3, d(0.5), d(1.5), d(2.5)), 4.5); // arity change miss -> re-prepares cache
+      }
+      assert.throws(() => vdbl(1.5, d(0.5), d(1.5)), /argument 1/);
 
       // ScalarFrameEntry: mixed numeric types (BigInt, boolean, _as_parameter_, float error, errcheck)
       const narrow8 = [ctypes.c_int8, ctypes.c_uint8, ctypes.c_int16, ctypes.c_uint16, ctypes.c_int8, ctypes.c_uint8, ctypes.c_int16, ctypes.c_uint16];

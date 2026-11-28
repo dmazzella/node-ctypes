@@ -8,7 +8,8 @@ import unittest
 from ctypes import (
     Structure, Union, c_int32, c_uint32, c_uint16, c_int16, c_int64,
     addressof, string_at, sizeof, c_uint8, c_float, c_double,
-    c_void_p, POINTER, pointer,
+    c_void_p, POINTER, pointer, CFUNCTYPE,
+    c_char, c_char_p, c_wchar, c_wchar_p, c_bool,
     c_int8, c_int,
     BigEndianStructure, LittleEndianStructure, BigEndianUnion, LittleEndianUnion,
 )
@@ -464,6 +465,23 @@ class TestBigEndianStructure(unittest.TestCase):
         raw = string_at(addressof(b), sizeof(b))
         self.assertEqual(raw[0], 0xAB)
         self.assertEqual(raw[1], 0xCD)
+
+    def test_rejects_field_types_without_byte_order(self):
+        F = CFUNCTYPE(c_int32)
+        for field_type in [c_wchar, c_void_p, c_char_p, c_wchar_p, POINTER(c_int32), F, c_wchar * 2, POINTER(c_int32) * 2]:
+            for base in [BigEndianStructure, BigEndianUnion]:
+                with self.assertRaisesRegex(TypeError, "This type does not support other endian"):
+                    class B(base):
+                        _fields_ = [("a", field_type)]
+                    sizeof(B)
+
+    def test_accepts_single_byte_float_array_and_structure_fields(self):
+        class Inner(Structure):
+            _fields_ = [("q", c_int32)]
+        for field_type, size in [(c_char, 1), (c_bool, 1), (c_uint8, 1), (c_float, 4), (c_double, 8), (c_int32 * 2, 8), (c_char * 4, 4), (Inner, 4)]:
+            class B(BigEndianStructure):
+                _fields_ = [("a", field_type)]
+            self.assertEqual(sizeof(B), size)
 
 
 class TestLittleEndianStructure(unittest.TestCase):

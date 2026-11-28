@@ -13,7 +13,7 @@ describe("Node functional aggregate return binding", function () {
     const DivTDef = struct({ quot: c_int, rem: c_int });
     const div = libc.func("div", DivTDef, [c_int, c_int]);
     const r = div(25, 4);
-    // Result via structDef path — è un buffer wrapper con .quot/.rem
+    // Result via the structDef path — a buffer wrapper with .quot/.rem
     assert.strictEqual(DivTDef.get(r, "quot"), 6);
     assert.strictEqual(DivTDef.get(r, "rem"), 1);
   });

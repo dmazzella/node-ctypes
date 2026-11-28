@@ -55,6 +55,12 @@ Napi::Error ArgumentErrorFor(Napi::Env env, size_t index, const Napi::Error& cau
   return Napi::TypeError::New(env, message);
 }
 
+void ThrowEmbeddedNull(Napi::Env env) {
+  Napi::Error error = Napi::Error::New(env, "embedded null character");
+  error.Set("name", Napi::String::New(env, "ValueError"));
+  throw error;
+}
+
 // Valori che non sono number (boolean, BigInt, errori): fuori dal percorso caldo.
 CTYPES_NOINLINE double DoubleArgSlow(const Napi::Value& val) {
   return RealFromJS(val);
@@ -72,62 +78,25 @@ Napi::Value FFIFunction::CheckArgument(Napi::Env env, size_t index, CType type, 
   }
   // Il valore è nei primi byte dello slot (StoreArgument: parola estesa in
   // little-endian, il valore stesso altrimenti).
-  const auto load = [&slot]<typename T>(std::type_identity<T>) {
-    T value;
-    memcpy(&value, slot.data(), sizeof(T));
-    return value;
-  };
-  const auto integer = [&]<typename T>(std::type_identity<T> tag) -> Napi::Value {
-    const T value = load(tag);
-    if constexpr (sizeof(T) == sizeof(int64_t)) {
-      if constexpr (std::is_signed_v<T>) {
-        return Napi::BigInt::New(env, static_cast<int64_t>(value));
+  return VisitScalarCType(
+    type,
+    [&]<typename T>() -> Napi::Value {
+      if constexpr (std::same_as<T, bool>) {
+        return Napi::Boolean::New(env, LoadAs<uint8_t>(slot.data()) != 0);
+      } else if constexpr (std::same_as<T, char>) {
+        // Il byte come intero in range(256), accettato da c_char.
+        return Napi::Number::New(env, LoadAs<uint8_t>(slot.data()));
+      } else if constexpr (std::is_integral_v<T> && sizeof(T) == sizeof(int64_t)) {
+        if constexpr (std::is_signed_v<T>) {
+          return Napi::BigInt::New(env, static_cast<int64_t>(LoadAs<T>(slot.data())));
+        } else {
+          return Napi::BigInt::New(env, static_cast<uint64_t>(LoadAs<T>(slot.data())));
+        }
       } else {
-        return Napi::BigInt::New(env, static_cast<uint64_t>(value));
+        return Napi::Number::New(env, static_cast<double>(LoadAs<T>(slot.data())));
       }
-    } else {
-      return Napi::Number::New(env, static_cast<double>(value));
-    }
-  };
-  switch (type) {
-    case CType::CTYPES_INT8:
-      return integer(std::type_identity<int8_t>{});
-    case CType::CTYPES_UINT8:
-      return integer(std::type_identity<uint8_t>{});
-    case CType::CTYPES_INT16:
-      return integer(std::type_identity<int16_t>{});
-    case CType::CTYPES_UINT16:
-      return integer(std::type_identity<uint16_t>{});
-    case CType::CTYPES_INT32:
-      return integer(std::type_identity<int32_t>{});
-    case CType::CTYPES_UINT32:
-      return integer(std::type_identity<uint32_t>{});
-    case CType::CTYPES_INT64:
-      return integer(std::type_identity<int64_t>{});
-    case CType::CTYPES_UINT64:
-      return integer(std::type_identity<uint64_t>{});
-    case CType::CTYPES_SSIZE_T:
-      return integer(std::type_identity<ssize_t>{});
-    case CType::CTYPES_SIZE_T:
-      return integer(std::type_identity<size_t>{});
-    case CType::CTYPES_LONG:
-      return integer(std::type_identity<long>{});
-    case CType::CTYPES_ULONG:
-      return integer(std::type_identity<unsigned long>{});
-    case CType::CTYPES_FLOAT:
-      return Napi::Number::New(env, load(std::type_identity<float>{}));
-    case CType::CTYPES_DOUBLE:
-      return Napi::Number::New(env, load(std::type_identity<double>{}));
-    case CType::CTYPES_BOOL:
-      return Napi::Boolean::New(env, load(std::type_identity<uint8_t>{}) != 0);
-    case CType::CTYPES_CHAR:
-      // Il byte come intero in range(256), accettato da c_char.
-      return Napi::Number::New(env, load(std::type_identity<uint8_t>{}));
-    case CType::CTYPES_WCHAR:
-      return Napi::Number::New(env, static_cast<double>(load(std::type_identity<wchar_t>{})));
-    default:
-      return val;
-  }
+    },
+    [&] { return val; });
 }
 
 namespace {
@@ -179,60 +148,105 @@ std::optional<VariadicValue> SimpleCDataArgument(const Napi::Value& val) {
 
 }  // namespace
 
-VariadicValue FFIFunction::InferVariadic(const Napi::Value& val) {
+namespace {
+
+// Python ConvParam: un int che non sta né in long né in unsigned long del C.
+[[noreturn]] void ThrowIntTooLong(const Napi::Value& val, size_t arg_index) {
+  Napi::Error cause = Napi::RangeError::New(val.Env(), "int too long to convert");
+  cause.Value().Set("name", "OverflowError");
+  throw ArgumentErrorFor(val.Env(), arg_index, cause);
+}
+
+[[noreturn]] void ThrowCannotConvert(const Napi::Value& val, size_t arg_index) {
+  throw ArgumentErrorFor(
+    val.Env(), arg_index,
+    Napi::TypeError::New(val.Env(), std::format("Don't know how to convert parameter {}", arg_index + 1)));
+}
+
+}  // namespace
+
+VariadicValue FFIFunction::InferVariadic(const Napi::Value& val, size_t arg_index) {
   // Un number (il caso comune) con una sola chiamata a V8, senza napi_typeof.
   if (double number; napi_fast::TryDouble(val, number)) {
-    return {VariadicNumberType(number), val};
+    const CType type = VariadicNumberType(number);
+    if (type == CType::CTYPES_VOID) [[unlikely]] {
+      // Python: un float non ha conversione implicita, un int oltre long /
+      // unsigned long è OverflowError.
+      if (std::isfinite(number) && number == std::trunc(number)) {
+        ThrowIntTooLong(val, arg_index);
+      }
+      ThrowCannotConvert(val, arg_index);
+    }
+    return {type, val};
   }
   if (val.IsObject() && !val.IsBuffer()) {
     if (std::optional<VariadicValue> instance = SimpleCDataArgument(val)) {
       return *instance;
     }
   }
-  return {InferTypeFromJS(val), val};
+  return {InferTypeFromJS(val, arg_index), val};
 }
 
-// Tipo C di un number variadico: intero in int32 → INT32 (il caso comune di
-// sprintf("%d", …)), intero esatto oltre int32 (entro 2^53) → INT64, così che
-// per esempio 5_000_000_000 con %lld non arrivi come double; il resto DOUBLE.
-// Il range è verificato prima di qualunque cast (NaN o fuori range è UB).
+// Tipo C di un number senza argtypes (variadico o senza argtypes), come
+// ConvParam di CPython per un int: un intero entro il range di long o di
+// unsigned long del C passa come int (i 32 bit bassi). Gli altri number
+// (frazionari, NaN, infiniti, interi fuori range) non hanno conversione:
+// CTYPES_VOID, e InferVariadic solleva l'errore di Python. Il range è
+// verificato prima di qualunque cast (NaN o fuori range è UB).
 CType FFIFunction::VariadicNumberType(double d) {
-  if (d >= -2147483648.0 && d <= 2147483647.0 && d == std::trunc(d)) {
+  constexpr double kLongMin = static_cast<double>(std::numeric_limits<long>::min());
+  constexpr double kUnsignedLongEnd = -2.0 * kLongMin;
+  if (d >= kLongMin && d < kUnsignedLongEnd && d == std::trunc(d)) [[likely]] {
     return CType::CTYPES_INT32;
   }
-  if (d == std::trunc(d) && std::isfinite(d) && d >= -9007199254740992.0 && d <= 9007199254740992.0) {
-    return CType::CTYPES_INT64;
-  }
-  return CType::CTYPES_DOUBLE;
+  return CType::CTYPES_VOID;
 }
 
 // ============================================================================
-// InferTypeFromJS - Shared by Call() and CallAsync() for variadic inference
+// InferTypeFromJS - Condivisa da Call() e CallAsync() per dedurre i tipi variadici
 // ============================================================================
 
-CType FFIFunction::InferTypeFromJS(const Napi::Value& val) {
+CType FFIFunction::InferTypeFromJS(const Napi::Value& val, size_t arg_index) {
   // Una sola napi_typeof (IsString/IsNumber/IsBigInt/... ne fanno una ciascuna).
   switch (val.Type()) {
     case napi_string:
-      return CType::CTYPES_STRING;
+      // ConvParam di CPython: una str senza argtypes è sempre un wchar_t*
+      // (UTF-16 su Windows, UTF-32 altrove); un char* richiede bytes (Buffer).
+      return CType::CTYPES_WSTRING;
     case napi_number:
-      return VariadicNumberType(val.As<Napi::Number>().DoubleValue());
-    case napi_bigint:
-      return CType::CTYPES_INT64;
+      return InferVariadic(val, arg_index).type;
+    case napi_bigint: {
+      // Come un int di Python: un C int se sta in long o in unsigned long.
+      const Napi::BigInt big = val.As<Napi::BigInt>();
+      bool lossless = false;
+      const int64_t value = big.Int64Value(&lossless);
+      const bool fits_long =
+        lossless && value >= std::numeric_limits<long>::min() && value <= std::numeric_limits<long>::max();
+      const uint64_t unsigned_value = big.Uint64Value(&lossless);
+      const bool fits_unsigned_long = lossless && unsigned_value <= std::numeric_limits<unsigned long>::max();
+      if (!fits_long && !fits_unsigned_long) {
+        ThrowIntTooLong(val, arg_index);
+      }
+      return CType::CTYPES_INT32;
+    }
+    case napi_boolean:
+      return CType::CTYPES_INT32;
     case napi_object:
       // Memoria (Buffer, TypedArray, DataView, ArrayBuffer): il suo indirizzo.
-      return val.IsTypedArray() || val.IsDataView() || val.IsArrayBuffer() ? CType::CTYPES_POINTER
-                                                                           : CType::CTYPES_INT32;
+      if (val.IsTypedArray() || val.IsDataView() || val.IsArrayBuffer()) {
+        return CType::CTYPES_POINTER;
+      }
+      ThrowCannotConvert(val, arg_index);
     case napi_null:
     case napi_undefined:
       return CType::CTYPES_POINTER;
     default:
-      return CType::CTYPES_INT32;  // fallback
+      ThrowCannotConvert(val, arg_index);
   }
 }
 
 // ============================================================================
-// ConvertReturn - Static, shared by ConvertReturnValue() and CallWorker::OnOK()
+// ConvertReturn - Statica, condivisa da FinalizeCall(), SimpleCall() e PreparedCall::Complete()
 // ============================================================================
 
 Napi::Value FFIFunction::ConvertReturn(Napi::Env env,
@@ -243,47 +257,23 @@ Napi::Value FFIFunction::ConvertReturn(Napi::Env env,
                                        bool struct_as_buffer,
                                        bool scalar_as_buffer) {
   if (scalar_as_buffer) {
-    return Napi::Buffer<uint8_t>::Copy(env, static_cast<const uint8_t*>(return_data), CTypeSize(type));
+    // I byte del valore C: un intero stretto è esteso nello slot (LoadReturnValue).
+    const size_t size = CTypeSize(type);
+    Napi::Buffer<uint8_t> bytes = Napi::Buffer<uint8_t>::New(env, size);
+    if (ReturnStorageSize(type) > size) {
+      LoadNarrowIntegerValue(type, return_data, bytes.Data());
+    } else {
+      std::memcpy(bytes.Data(), return_data, size);
+    }
+    return bytes;
   }
-  // Tipi primitivi: i byte del valore restituito (ReturnValue).
+  // Scalari e puntatori: ReturnScalar, la stessa conversione del percorso
+  // diretto (ogni tipo letto dallo slot ReturnValue con LoadReturnValue).
   const void* rv = return_data;
 
   switch (type) {
-    case CType::CTYPES_VOID:
-      return env.Undefined();
-
-    case CType::CTYPES_INT32:
-      return napi_fast::Int32(env, LoadAs<int32_t>(rv));
-
-    case CType::CTYPES_UINT32:
-      return napi_fast::Uint32(env, LoadAs<uint32_t>(rv));
-
-    case CType::CTYPES_INT64:
-      return Napi::BigInt::New(env, LoadAs<int64_t>(rv));
-
-    case CType::CTYPES_UINT64:
-    case CType::CTYPES_SIZE_T:
-      return Napi::BigInt::New(env, LoadAs<uint64_t>(rv));
-
-    case CType::CTYPES_DOUBLE:
-      return Napi::Number::New(env, LoadAs<double>(rv));
-
-    case CType::CTYPES_FLOAT:
-      return Napi::Number::New(env, static_cast<double>(LoadAs<float>(rv)));
-
-    case CType::CTYPES_BOOL:
-      return Napi::Boolean::New(env, LoadAs<uint8_t>(rv) != 0);
-
-    case CType::CTYPES_POINTER: {
-      void* const ptr = LoadAs<void*>(rv);
-      if (ptr == nullptr) {
-        return env.Null();
-      }
-      return Napi::BigInt::New(env, reinterpret_cast<uint64_t>(ptr));
-    }
-
     case CType::CTYPES_STRING: {
-      const char* const str = LoadAs<const char*>(rv);
+      const char* const str = LoadReturnValue<const char*>(rv);
       if (str == nullptr) {
         return env.Null();
       }
@@ -291,33 +281,15 @@ Napi::Value FFIFunction::ConvertReturn(Napi::Env env,
     }
 
     case CType::CTYPES_WSTRING: {
-      const wchar_t* const str = LoadAs<const wchar_t*>(rv);
+      const wchar_t* const str = LoadReturnValue<const wchar_t*>(rv);
       if (str == nullptr) {
         return env.Null();
       }
       return WideToJS(env, std::wstring_view(str));
     }
 
-    case CType::CTYPES_LONG:
-      return Napi::BigInt::New(env, LoadAs<int64_t>(rv));
-
-    case CType::CTYPES_ULONG:
-      return Napi::BigInt::New(env, LoadAs<uint64_t>(rv));
-
-    case CType::CTYPES_INT8:
-      return napi_fast::Int32(env, LoadAs<int8_t>(rv));
-
-    case CType::CTYPES_UINT8:
-      return napi_fast::Uint32(env, LoadAs<uint8_t>(rv));
-
-    case CType::CTYPES_INT16:
-      return napi_fast::Int32(env, LoadAs<int16_t>(rv));
-
-    case CType::CTYPES_UINT16:
-      return napi_fast::Uint32(env, LoadAs<uint16_t>(rv));
-
     case CType::CTYPES_STRUCT: {
-      // return_data points to the actual struct buffer (may be larger than ReturnValue)
+      // return_data punta ai byte della struttura (anche oltre ReturnValue)
       if (struct_info && struct_as_buffer) {
         return Napi::Buffer<uint8_t>::Copy(env, static_cast<const uint8_t*>(return_data), struct_info->GetSize());
       }
@@ -328,7 +300,7 @@ Napi::Value FFIFunction::ConvertReturn(Napi::Env env,
     }
 
     case CType::CTYPES_ARRAY: {
-      // return_data points to the actual array buffer (may be larger than ReturnValue)
+      // return_data punta ai byte dell'array (anche oltre ReturnValue)
       if (array_info) {
         return array_info->ArrayToJS(env, return_data);
       }
@@ -336,16 +308,17 @@ Napi::Value FFIFunction::ConvertReturn(Napi::Env env,
     }
 
     default:
-      return CToJS(env, return_data, type);
+      return ReturnScalar(env, type, rv);
   }
 }
 
 // ============================================================================
-// MarshalStructArg - Shared by Call() and CallAsync()
-// Returns false on error (JS exception already thrown)
+// MarshalStructArg - Condivisa da Call() e CallAsync()
+// Un errore di conversione è lanciato come Napi::Error C++, che il chiamante
+// avvolge in ArgumentError "argument N: ...".
 // ============================================================================
 
-bool FFIFunction::MarshalStructArg(Napi::Env env,
+void FFIFunction::MarshalStructArg(Napi::Env env,
                                    const Napi::Value& val,
                                    size_t arg_index,
                                    const std::shared_ptr<StructInfo>& struct_info,
@@ -353,10 +326,11 @@ bool FFIFunction::MarshalStructArg(Napi::Env env,
                                    void** arg_value_ptr,
                                    std::vector<std::vector<uint8_t>>& large_buffers,
                                    std::vector<size_t>* large_indices,
-                                   std::vector<Napi::ObjectReference>* owners) {
+                                   std::vector<Napi::ObjectReference>* owners,
+                                   std::vector<Napi::ObjectReference>* copied) {
   size_t struct_size = struct_info->GetSize();
 
-  // Use overflow buffer if struct > slot size
+  // Buffer di overflow se la struttura supera lo slot
   uint8_t* dest = slot;
   size_t dest_size = ARG_SLOT_SIZE;
   if (struct_size > ARG_SLOT_SIZE) {
@@ -369,53 +343,51 @@ bool FFIFunction::MarshalStructArg(Napi::Env env,
     }
   }
 
-  if (val.IsBuffer()) {
-    Napi::Buffer<uint8_t> buf = val.As<Napi::Buffer<uint8_t>>();
-    if (buf.Length() >= struct_size) {
-      memcpy(dest, buf.Data(), struct_size);
-    } else {
-      Napi::TypeError::New(env, std::format("Buffer too small for struct at argument {}", arg_index))
-        .ThrowAsJavaScriptException();
-      return false;
+  // Memoria JS (Buffer, TypedArray, DataView): i byte dell'aggregato.
+  if (const std::optional<std::span<uint8_t>> bytes =
+        val.IsObject() && !val.IsArrayBuffer() ? MemoryBytes(val) : std::nullopt) {
+    if (bytes->size() < struct_size) {
+      throw Napi::TypeError::New(env, "Buffer too small for struct");
     }
+    memcpy(dest, bytes->data(), struct_size);
   } else if (val.IsObject()) {
     Napi::Object obj = val.As<Napi::Object>();
     // Single Get() invece di Has()+Get() — se la chiave manca Get() ritorna
-    // undefined, che non è un Buffer, quindi il check IsBuffer copre tutto.
+    // undefined, che non è memoria, quindi il check copre tutto.
     Napi::Value buf_prop = obj.Get("_buffer");
-    if (buf_prop.IsBuffer()) {
-      if (owners) {
-        owners->push_back(Napi::Persistent(buf_prop.As<Napi::Object>()));
+    if (const std::optional<std::span<uint8_t>> own_bytes =
+          buf_prop.IsObject() && !buf_prop.IsArrayBuffer() ? MemoryBytes(buf_prop) : std::nullopt) {
+      // I byte sono copiati: la memoria resta viva (i suoi puntatori possono
+      // riferirsi ad altra memoria JS) ma non è controllata dopo la chiamata.
+      if (copied) {
+        copied->push_back(Napi::Persistent(buf_prop.As<Napi::Object>()));
       }
-      Napi::Buffer<uint8_t> buf = buf_prop.As<Napi::Buffer<uint8_t>>();
-      if (buf.Length() >= struct_size) {
-        memcpy(dest, buf.Data(), struct_size);
-      } else {
-        Napi::TypeError::New(env, std::format("Internal buffer too small for struct at argument {}", arg_index))
-          .ThrowAsJavaScriptException();
-        return false;
+      if (own_bytes->size() < struct_size) {
+        throw Napi::TypeError::New(env, "Internal buffer too small for struct");
       }
+      memcpy(dest, own_bytes->data(), struct_size);
     } else {
       if (!struct_info->JSToStruct(env, obj, std::span(dest, dest_size), owners)) {
-        Napi::Error::New(env, std::format("Failed to convert JS object to struct at argument {}", arg_index))
-          .ThrowAsJavaScriptException();
-        return false;
+        if (env.IsExceptionPending()) {
+          throw env.GetAndClearPendingException();
+        }
+        throw Napi::TypeError::New(env, "Failed to convert JS object to struct");
       }
     }
   } else {
-    Napi::TypeError::New(env, std::format("Argument {} must be object or buffer for struct type", arg_index))
-      .ThrowAsJavaScriptException();
-    return false;
+    // Python: "expected P instance instead of int".
+    throw Napi::TypeError::New(env, std::format("expected {} instance instead of {}",
+                                                struct_info->IsUnion() ? "union" : "structure", PythonTypeName(val)));
   }
-  return true;
 }
 
 // ============================================================================
-// MarshalArrayArg - Shared by Call() and CallAsync()
-// Returns false on error (JS exception already thrown)
+// MarshalArrayArg - Condivisa da Call() e CallAsync()
+// Un errore di conversione è lanciato come Napi::Error C++, che il chiamante
+// avvolge in ArgumentError "argument N: ...".
 // ============================================================================
 
-bool FFIFunction::MarshalArrayArg(Napi::Env env,
+void FFIFunction::MarshalArrayArg(Napi::Env env,
                                   const Napi::Value& val,
                                   size_t arg_index,
                                   const std::shared_ptr<ArrayInfo>& array_info,
@@ -426,7 +398,7 @@ bool FFIFunction::MarshalArrayArg(Napi::Env env,
                                   std::vector<Napi::ObjectReference>* owners) {
   size_t array_size = array_info->GetSize();
 
-  // Use overflow buffer if array > slot size
+  // Buffer di overflow se l'array supera lo slot
   uint8_t* dest = slot;
   size_t dest_size = ARG_SLOT_SIZE;
   if (array_size > ARG_SLOT_SIZE) {
@@ -439,23 +411,20 @@ bool FFIFunction::MarshalArrayArg(Napi::Env env,
     }
   }
 
-  if (val.IsBuffer()) {
-    Napi::Buffer<uint8_t> buf = val.As<Napi::Buffer<uint8_t>>();
-    if (buf.Length() >= array_size) {
-      memcpy(dest, buf.Data(), array_size);
-    } else {
-      Napi::TypeError::New(env, std::format("Buffer too small for array at argument {}", arg_index))
-        .ThrowAsJavaScriptException();
-      return false;
+  if (const std::optional<std::span<uint8_t>> bytes =
+        val.IsObject() && !val.IsArrayBuffer() ? MemoryBytes(val) : std::nullopt) {
+    if (bytes->size() < array_size) {
+      throw Napi::TypeError::New(env, "Buffer too small for array");
     }
+    memcpy(dest, bytes->data(), array_size);
   } else {
     if (!array_info->JSToArray(env, val, std::span(dest, dest_size), owners)) {
-      Napi::Error::New(env, std::format("Failed to convert JS value to array at argument {}", arg_index))
-        .ThrowAsJavaScriptException();
-      return false;
+      if (env.IsExceptionPending()) {
+        throw env.GetAndClearPendingException();
+      }
+      throw Napi::TypeError::New(env, "Failed to convert JS value to array");
     }
   }
-  return true;
 }
 
 }  // namespace ctypes

@@ -1,7 +1,8 @@
 #pragma once
 
-// Exact scalar signatures only. Pointer pointees/qualifiers are not represented
-// by CType, so their register-class compatibility is not enough for a C++ call.
+// Solo firme scalari esatte. Il tipo puntato e i qualificatori di un puntatore
+// non sono rappresentati da CType: la sola compatibilità di classe di registro
+// non basta per una chiamata C++.
 #include "types.h"
 
 namespace ctypes::direct {
@@ -48,8 +49,13 @@ void Invoke(void* fn, void** args, void* ret) {
   InvokeImpl<R, A...>(fn, args, ret, std::index_sequence_for<A...>{});
 }
 
+// c_bool come uint8_t (stessa ABI): un byte diverso da 0/1 restituito dalla
+// funzione C non è un bool C++ valido.
 template <typename Factory>
 constexpr Invoker VisitScalar(CType type, Factory make) {
+  if (type == CType::CTYPES_BOOL) {
+    return make.template operator()<uint8_t>();
+  }
   return VisitScalarCType(type, make, []() -> Invoker { return nullptr; });
 }
 

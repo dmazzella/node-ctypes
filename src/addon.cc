@@ -2,9 +2,14 @@
 
 #include <ffi.h>
 
+#ifdef _MSC_VER
+#include <delayimp.h>
+#endif
+
 #include "array.h"
 #include "callback.h"
 #include "executor.h"
+#include "foreign_fault.h"
 #include "function.h"
 #include "library.h"
 #include "struct.h"
@@ -18,7 +23,7 @@ Napi::Object CreateVersionObject(Napi::Env env) {
   version.Set("major", Napi::Number::New(env, CTYPES_MAJOR_VERSION));
   version.Set("minor", Napi::Number::New(env, CTYPES_MINOR_VERSION));
   version.Set("patch", Napi::Number::New(env, CTYPES_PATCH_VERSION));
-  // The libffi node-ctypes is built with (ffi_get_version, libffi 3.5+).
+  // La libffi con cui node-ctypes è compilato (ffi_get_version, libffi 3.5+).
   version.Set("libffi", Napi::String::New(env, ffi_get_version()));
   version.Set("toString", Napi::Function::New(env, [](const Napi::CallbackInfo& info) -> Napi::Value {
                 return Napi::String::New(info.Env(), std::format("{}.{}.{}", CTYPES_MAJOR_VERSION, CTYPES_MINOR_VERSION,
@@ -29,22 +34,19 @@ Napi::Object CreateVersionObject(Napi::Env env) {
 
 namespace {
 
-// Electron (V8 memory cage) rifiuta i Buffer su memoria non allocata da V8:
-// napi_create_external_buffer restituisce napi_no_external_buffers_allowed.
-// Si prova una volta all'avvio, invece di riconoscere il runtime dal nome.
-bool ExternalBuffersAllowed(napi_env env) {
-  static uint8_t probe = 0;
-  napi_value result;
-  napi_status status = napi_create_external_buffer(env, sizeof(probe), &probe, nullptr, nullptr, &result);
-  if (status == napi_ok) {
-    return true;
+// Electron (V8 memory cage) rifiuta i Buffer su memoria non allocata da V8.
+// Si prova una volta all'avvio tramite node-addon-api invece di riconoscere il runtime dal nome.
+// Ogni environment (thread principale, worker) usa un proprio byte, liberato
+// dal finalizer del Buffer di prova; se il Buffer non viene creato resta qui.
+bool ExternalBuffersAllowed(Napi::Env env) {
+  auto probe = std::make_unique<uint8_t>(0);
+  try {
+    Napi::Buffer<uint8_t>::New(env, probe.get(), sizeof(uint8_t), [](Napi::Env, uint8_t* data) { delete data; });
+  } catch (const Napi::Error&) {
+    return false;
   }
-  bool pending = false;
-  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
-    napi_value ignored;
-    napi_get_and_clear_last_exception(env, &ignored);
-  }
-  return false;
+  static_cast<void>(probe.release());
+  return true;
 }
 
 }  // namespace
@@ -56,10 +58,39 @@ std::unique_ptr<Napi::FunctionReference> PersistentClass(Napi::Env env) {
 }
 
 CTypesAddon::CTypesAddon(Napi::Env env, Napi::Object exports) {
+#ifdef _MSC_VER
+  // cmake-js collega node.exe in delay-load: ogni funzione Node-API è risolta
+  // alla prima chiamata, e la risoluzione sovrascrive GetLastError() (126). Una
+  // funzione usata per la prima volta dopo una chiamata C (napi_create_int32
+  // per il risultato) cambierebbe così il valore che il codice legge con
+  // GetLastError(). Risolve subito tutte le importazioni (il nome è confrontato
+  // senza ignorare le maiuscole: il linker lo registra come "node.exe").
+  if (FAILED(__HrLoadAllImportsForDll("node.exe"))) {
+    static_cast<void>(__HrLoadAllImportsForDll("NODE.EXE"));
+  }
+#endif
   Napi::Object owners = env.Global().Get("WeakMap").As<Napi::Function>().New({});
   errcheck_owners = Napi::Persistent(owners);
   errcheck_owner_set = Napi::Persistent(owners.Get("set").As<Napi::Function>());
   errcheck_owner_delete = Napi::Persistent(owners.Get("delete").As<Napi::Function>());
+  {
+    const Napi::Object global = env.Global();
+    const Napi::Value at = global.Get("Uint8Array").As<Napi::Function>().Get("prototype").As<Napi::Object>().Get("at");
+    if (at.IsFunction()) {
+      typed_array_at = Napi::Persistent(at.As<Napi::Function>());
+    }
+    const Napi::Value descriptor =
+      global.Get("Object")
+        .As<Napi::Object>()
+        .Get("getOwnPropertyDescriptor")
+        .As<Napi::Function>()
+        .Call({global.Get("DataView").As<Napi::Function>().Get("prototype"), Napi::String::New(env, "byteLength")});
+    if (descriptor.IsObject()) {
+      if (const Napi::Value getter = descriptor.As<Napi::Object>().Get("get"); getter.IsFunction()) {
+        data_view_byte_length = Napi::Persistent(getter.As<Napi::Function>());
+      }
+    }
+  }
   if (const napi_node_version* node = Napi::VersionManagement::GetNodeVersion(env)) {
     napi_fast::buffer_info_checks_type = node->major > 20 || (node->major == 20 && node->minor >= 12);
   }
@@ -72,6 +103,29 @@ CTypesAddon::CTypesAddon(Napi::Env env, Napi::Object exports) {
   StructTypeConstructor = PersistentClass<StructType>(env);
   ArrayTypeConstructor = PersistentClass<ArrayType>(env);
   ExecutorConstructor = PersistentClass<Executor>(env);
+
+  // process.exit() nel thread principale ferma e attende i worker prima di
+  // qualunque cleanup hook di questo environment: il thread di un Executor del
+  // worker fermo in un threadSafeCallback di questo environment non tornerebbe
+  // mai, e l'uscita si bloccherebbe. L'evento 'exit' precede quell'attesa: da lì
+  // i callback thread-safe di questo environment restituiscono subito zero.
+  try {
+    const Napi::Value process = env.Global().Get("process");
+    const Napi::Value on = process.IsObject() ? process.As<Napi::Object>().Get("on") : env.Undefined();
+    if (on.IsFunction()) {
+      const Napi::Function listener = Napi::Function::New(
+        env,
+        [](const Napi::CallbackInfo& info) {
+          if (auto* addon = info.Env().GetInstanceData<CTypesAddon>()) {
+            addon->NotifyEnvClosing();
+          }
+        },
+        "notifyEnvClosing");
+      on.As<Napi::Function>().Call(process, {Napi::String::New(env, "exit"), listener});
+    }
+  } catch (const Napi::Error&) {
+    // Senza `process` (o con un process.on che fallisce) l'uscita resta senza questa protezione.
+  }
 
   // Definisci l'addon con tutte le esportazioni
   DefineAddon(exports, {
@@ -93,21 +147,24 @@ CTypesAddon::CTypesAddon(Napi::Env env, Napi::Object exports) {
                          InstanceMethod("readValue", &CTypesAddon::ReadValue),
                          InstanceMethod("writeValue", &CTypesAddon::WriteValue),
                          InstanceMethod("sizeof", &CTypesAddon::SizeOf),
+                         InstanceMethod("alignof", &CTypesAddon::AlignOf),
                          InstanceMethod("cstring", &CTypesAddon::CreateCString),
                          InstanceMethod("readCString", &CTypesAddon::ReadCString),
                          InstanceMethod("readWString", &CTypesAddon::ReadWString),
                          InstanceMethod("ptrToBuffer", &CTypesAddon::PtrToBuffer),
                          InstanceMethod("addressOf", &CTypesAddon::AddressOf),
                          InstanceMethod("memmove", &CTypesAddon::Memmove),
+                         InstanceMethod("memset", &CTypesAddon::Memset),
                          InstanceMethod("readMemory", &CTypesAddon::ReadMemory),
                          InstanceMethod("writeMemory", &CTypesAddon::WriteMemory),
                          InstanceMethod("dyldSharedCacheContains", &CTypesAddon::DyldSharedCacheContains),
-                         // Slot module-level last-error / errno (parity Python ctypes)
+                         // Slot di modulo last-error / errno (parity Python ctypes)
                          InstanceMethod("getCapturedLastError", &CTypesAddon::GetCapturedLastError),
                          InstanceMethod("setCapturedLastError", &CTypesAddon::SetCapturedLastError),
                          InstanceMethod("getCapturedErrno", &CTypesAddon::GetCapturedErrno),
                          InstanceMethod("setCapturedErrno", &CTypesAddon::SetCapturedErrno),
                          InstanceMethod("setArgumentError", &CTypesAddon::SetArgumentError),
+                         InstanceMethod("setEntryExtrasConverter", &CTypesAddon::SetEntryExtrasConverter),
                          InstanceMethod("checkArgument", &CTypesAddon::CheckArgument),
 
                          // CType enum - single source of truth per i tipi
@@ -131,7 +188,65 @@ CTypesAddon::CTypesAddon(Napi::Env env, Napi::Object exports) {
 
 CTypesAddon::~CTypesAddon() {}
 
-// ========== Helper functions ==========
+namespace {
+
+// Offset o dimensione in byte: un number finito, intero, non negativo e
+// rappresentabile esattamente (al più 2^53 - 1), entro size_t. std::nullopt
+// per NaN, infiniti, frazionari, negativi o fuori range (nessun troncamento).
+[[nodiscard]] std::optional<size_t> ByteCount(const Napi::Value& value) {
+  const double number = value.As<Napi::Number>().DoubleValue();
+  if (!(number >= 0) || number != std::trunc(number) || number > 9007199254740991.0 ||
+      number > static_cast<double>(SIZE_MAX)) {
+    return std::nullopt;
+  }
+  return static_cast<size_t>(number);
+}
+
+// Offset opzionale di readValue / writeValue (argomento non number: 0).
+[[nodiscard]] size_t ValueOffset(const Napi::CallbackInfo& info, size_t index) {
+  if (info.Length() <= index || !info[index].IsNumber()) {
+    return 0;
+  }
+  const std::optional<size_t> offset = ByteCount(info[index]);
+  if (!offset) {
+    throw Napi::RangeError::New(info.Env(), "Offset must be a non-negative integer");
+  }
+  return *offset;
+}
+
+// `size` byte da `offset` stanno in un Buffer di `buffer_size` byte (senza
+// overflow di offset + size).
+[[nodiscard]] constexpr bool FitsInBuffer(size_t offset, size_t size, size_t buffer_size) noexcept {
+  return offset <= buffer_size && size <= buffer_size - offset;
+}
+
+// Puntatore di readValue / writeValue: Buffer, BigInt (senza perdita di
+// precisione) o number. Gli altri valori lanciano TypeError.
+[[nodiscard]] void* ValuePointer(Napi::Env env, const Napi::Value& value) {
+  if (value.IsBuffer()) {
+    const auto buffer = value.As<Napi::Buffer<uint8_t>>();
+    if (buffer.Length() == 0) {
+      ThrowIfUnusableEmptyMemory(value);
+    }
+    return buffer.Data();
+  }
+  if (value.IsBigInt()) {
+    bool lossless;
+    const uint64_t addr = value.As<Napi::BigInt>().Uint64Value(&lossless);
+    if (!lossless) {
+      throw Napi::TypeError::New(env, "BigInt conversion to pointer lost precision");
+    }
+    return reinterpret_cast<void*>(addr);
+  }
+  if (value.IsNumber()) {
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(value.ToNumber().Int64Value()));
+  }
+  throw Napi::TypeError::New(env, "Invalid pointer type");
+}
+
+}  // namespace
+
+// ========== Funzioni helper ==========
 
 Napi::Value CTypesAddon::LoadLibrary(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
@@ -144,8 +259,8 @@ Napi::Value CTypesAddon::LoadLibrary(const Napi::CallbackInfo& info) {
   return LibraryConstructor->New({info[0]});
 }
 
-// macOS 11+: system libraries and frameworks live only in the dyld shared
-// cache, not on disk (Python ctypes.macholib.dyld uses the same function).
+// macOS 11+: librerie e framework di sistema esistono solo nella shared cache
+// di dyld, non su disco (Python ctypes.macholib.dyld usa la stessa funzione).
 Napi::Value CTypesAddon::DyldSharedCacheContains(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
 #ifdef __APPLE__
@@ -169,17 +284,16 @@ Napi::Value CTypesAddon::Alloc(const Napi::CallbackInfo& info) {
     return env.Undefined();
   }
 
-  int64_t size_raw = info[0].ToNumber().Int64Value();
+  const std::optional<size_t> size = ByteCount(info[0]);
 
-  // Validate: must be positive and within reasonable bounds
-  if (size_raw <= 0 || size_raw > static_cast<int64_t>(SIZE_MAX / 2)) {
-    Napi::RangeError::New(env, "Invalid buffer size: must be positive and within reasonable limits")
+  // Intero positivo entro limiti ragionevoli.
+  if (!size || *size == 0 || *size > SIZE_MAX / 2) {
+    Napi::RangeError::New(env, "Invalid buffer size: must be a positive integer within reasonable limits")
       .ThrowAsJavaScriptException();
     return env.Undefined();
   }
 
-  size_t size = static_cast<size_t>(size_raw);
-  return Napi::Buffer<uint8_t>::New(env, size);
+  return Napi::Buffer<uint8_t>::New(env, *size);
 }
 
 Napi::Value CTypesAddon::ReadValue(const Napi::CallbackInfo& info) {
@@ -190,28 +304,9 @@ Napi::Value CTypesAddon::ReadValue(const Napi::CallbackInfo& info) {
     return env.Undefined();
   }
 
-  void* ptr = nullptr;
-  size_t offset = 0;
+  void* const ptr = ValuePointer(env, info[0]);
 
-  // Parse pointer
-  if (info[0].IsBuffer()) {
-    ptr = info[0].As<Napi::Buffer<uint8_t>>().Data();
-  } else if (info[0].IsBigInt()) {
-    bool lossless;
-    uint64_t addr = info[0].As<Napi::BigInt>().Uint64Value(&lossless);
-    if (!lossless) {
-      Napi::TypeError::New(env, "BigInt conversion to pointer lost precision").ThrowAsJavaScriptException();
-      return env.Undefined();
-    }
-    ptr = reinterpret_cast<void*>(addr);
-  } else if (info[0].IsNumber()) {
-    ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(info[0].ToNumber().Int64Value()));
-  } else {
-    Napi::TypeError::New(env, "Invalid pointer type").ThrowAsJavaScriptException();
-    return env.Undefined();
-  }
-
-  // Parse type - solo numeri (CType enum values)
+  // Tipo: solo numeri (valori dell'enum CType)
   if (!info[1].IsNumber()) {
     Napi::TypeError::New(env, "Type must be a CType enum value (number)").ThrowAsJavaScriptException();
     return env.Undefined();
@@ -219,25 +314,18 @@ Napi::Value CTypesAddon::ReadValue(const Napi::CallbackInfo& info) {
 
   const CType ctype = CTypeFromJS(info[1]);
 
-  // Parse offset
-  if (info.Length() > 2 && info[2].IsNumber()) {
-    int64_t offset_raw = info[2].ToNumber().Int64Value();
-    if (offset_raw < 0) {
-      Napi::RangeError::New(env, "Offset must be non-negative").ThrowAsJavaScriptException();
-      return env.Undefined();
-    }
-    offset = static_cast<size_t>(offset_raw);
-  }
+  // Offset (intero non negativo)
+  const size_t offset = ValueOffset(info, 2);
 
   if (!ptr) {
     return env.Null();
   }
 
-  // Additional validation: check if we can safely add offset
+  // Lettura entro i limiti del Buffer (offset + dimensione senza overflow).
   if (info[0].IsBuffer()) {
     size_t buffer_size = info[0].As<Napi::Buffer<uint8_t>>().Length();
     size_t type_size = CTypeSize(ctype);
-    if (offset + type_size > buffer_size) {
+    if (!FitsInBuffer(offset, type_size, buffer_size)) {
       Napi::RangeError::New(env, "Read would exceed buffer bounds").ThrowAsJavaScriptException();
       return env.Undefined();
     }
@@ -255,28 +343,9 @@ Napi::Value CTypesAddon::WriteValue(const Napi::CallbackInfo& info) {
     return env.Undefined();
   }
 
-  void* ptr = nullptr;
-  size_t offset = 0;
+  void* const ptr = ValuePointer(env, info[0]);
 
-  // Parse pointer
-  if (info[0].IsBuffer()) {
-    ptr = info[0].As<Napi::Buffer<uint8_t>>().Data();
-  } else if (info[0].IsBigInt()) {
-    bool lossless;
-    uint64_t addr = info[0].As<Napi::BigInt>().Uint64Value(&lossless);
-    if (!lossless) {
-      Napi::TypeError::New(env, "BigInt conversion to pointer lost precision").ThrowAsJavaScriptException();
-      return env.Undefined();
-    }
-    ptr = reinterpret_cast<void*>(addr);
-  } else if (info[0].IsNumber()) {
-    ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(info[0].ToNumber().Int64Value()));
-  } else {
-    Napi::TypeError::New(env, "Invalid pointer type").ThrowAsJavaScriptException();
-    return env.Undefined();
-  }
-
-  // Parse type - solo numeri (CType enum values)
+  // Tipo: solo numeri (valori dell'enum CType)
   if (!info[1].IsNumber()) {
     Napi::TypeError::New(env, "Type must be a CType enum value (number)").ThrowAsJavaScriptException();
     return env.Undefined();
@@ -284,15 +353,8 @@ Napi::Value CTypesAddon::WriteValue(const Napi::CallbackInfo& info) {
 
   const CType ctype = CTypeFromJS(info[1]);
 
-  // Parse offset
-  if (info.Length() > 3 && info[3].IsNumber()) {
-    int64_t offset_raw = info[3].ToNumber().Int64Value();
-    if (offset_raw < 0) {
-      Napi::RangeError::New(env, "Offset must be non-negative").ThrowAsJavaScriptException();
-      return env.Undefined();
-    }
-    offset = static_cast<size_t>(offset_raw);
-  }
+  // Offset (intero non negativo)
+  const size_t offset = ValueOffset(info, 3);
 
   if (!ptr) {
     Napi::Error::New(env, "Cannot write to null pointer").ThrowAsJavaScriptException();
@@ -301,10 +363,10 @@ Napi::Value CTypesAddon::WriteValue(const Napi::CallbackInfo& info) {
 
   size_t type_size = CTypeSize(ctype);
 
-  // Additional validation for buffer writes
+  // Scrittura entro i limiti del Buffer (offset + dimensione senza overflow).
   if (info[0].IsBuffer()) {
     size_t buffer_size = info[0].As<Napi::Buffer<uint8_t>>().Length();
-    if (offset + type_size > buffer_size) {
+    if (!FitsInBuffer(offset, type_size, buffer_size)) {
       Napi::RangeError::New(env, "Write would exceed buffer bounds").ThrowAsJavaScriptException();
       return env.Undefined();
     }
@@ -334,6 +396,16 @@ Napi::Value CTypesAddon::SizeOf(const Napi::CallbackInfo& info) {
   return Napi::Number::New(env, static_cast<double>(CTypeSize(ctype)));
 }
 
+// Allineamento C di un tipo primitivo (alignof): differisce da min(sizeof,
+// sizeof(void*)) solo per long double sulle piattaforme a 64 bit dove è a 16 byte.
+Napi::Value CTypesAddon::AlignOf(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsNumber()) {
+    throw Napi::TypeError::New(env, "CType enum value (number) required");
+  }
+  return Napi::Number::New(env, static_cast<double>(CTypeAlignment(CTypeFromJS(info[0]))));
+}
+
 Napi::Value CTypesAddon::CreateCString(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
 
@@ -357,12 +429,15 @@ namespace {
 // Sorgente di string_at / wstring_at: Buffer (letto entro la sua lunghezza) o
 // indirizzo. Il layer JS risolve istanze, array e puntatori; null/undefined
 // danno NULL, qualsiasi altro valore lancia (ritorna false).
-bool StringSource(const Napi::Value& value, const uint8_t*& ptr, size_t& limit_bytes) {
+[[nodiscard]] bool StringSource(const Napi::Value& value, const uint8_t*& ptr, size_t& limit_bytes) {
   ptr = nullptr;
   limit_bytes = SIZE_MAX;
   if (value.IsBuffer()) {
     Napi::Buffer<uint8_t> buf = value.As<Napi::Buffer<uint8_t>>();
     limit_bytes = buf.Length();
+    if (limit_bytes == 0) {
+      ThrowIfUnusableEmptyMemory(value);
+    }
     ptr = buf.Data();
     return true;
   }
@@ -385,20 +460,62 @@ bool StringSource(const Napi::Value& value, const uint8_t*& ptr, size_t& limit_b
 // Python string_at / wstring_at: con `size` si leggono esattamente `size`
 // unità (NUL interni compresi), altrimenti fino al NUL. Ritorna false se ha
 // lanciato un'eccezione JS.
-bool StringLength(const Napi::CallbackInfo& info, size_t unit, size_t limit_bytes, std::optional<size_t>& size) {
+[[nodiscard]] bool StringLength(const Napi::CallbackInfo& info,
+                                size_t unit,
+                                size_t limit_bytes,
+                                std::optional<size_t>& size) {
   if (info.Length() > 1 && info[1].IsNumber()) {
-    const int64_t raw = info[1].As<Napi::Number>().Int64Value();
-    if (raw < 0 || static_cast<uint64_t>(raw) > (SIZE_MAX / 2) / unit) {
+    const std::optional<size_t> count = ByteCount(info[1]);
+    if (!count || *count > (SIZE_MAX / 2) / unit) {
       Napi::RangeError::New(info.Env(), "Invalid size: must be a non-negative integer").ThrowAsJavaScriptException();
       return false;
     }
-    size = static_cast<size_t>(raw);
+    size = *count;
     if (limit_bytes != SIZE_MAX && *size * unit > limit_bytes) {
       Napi::RangeError::New(info.Env(), "size exceeds the buffer length").ThrowAsJavaScriptException();
       return false;
     }
   }
   return true;
+}
+
+// Lunghezza massima di una stringa JS: v8::String::kMaxLength (in Node
+// buffer.constants.MAX_STRING_LENGTH) senza compressione dei puntatori. Con la
+// compressione (Electron) il limite è minore: oltre, la creazione della
+// stringa fallisce con un errore JS.
+inline constexpr size_t kMaxStringLength = sizeof(void*) == 4 ? (size_t{1} << 28) - 16 : (size_t{1} << 29) - 24;
+
+// Copia protetta (foreign_fault.h) di `count` unità T da `source`, anche non
+// allineato, in una destinazione allocata prima della copia (sullo stack per i
+// testi brevi); `make` crea il valore JS dalla copia. Per un testo lungo si
+// legge prima la sua prima unità, senza allocare: come nella copia di CPython,
+// un indirizzo non valido è subito l'errore di accesso. Oltre `max_count`
+// unità il risultato non può essere una stringa JS: RangeError invece di
+// allocare. Un'allocazione fallita (std::bad_alloc) diventa un errore JS
+// (NODE_ADDON_API_CPP_EXCEPTIONS_ALL), non la fine del processo.
+template <typename T, typename Make>
+[[nodiscard]] Napi::Value CopyGuarded(Napi::Env env, const void* source, size_t count, size_t max_count, Make&& make) {
+  std::array<T, 256 / sizeof(T)> small;
+  std::unique_ptr<T[]> large;
+  ForeignFault fault;
+  if (count > small.size()) {
+    InvokeForeign(fault, [source] {
+      const auto* first = static_cast<const volatile uint8_t*>(source);
+      for (size_t i = 0; i < sizeof(T); i++) {
+        [[maybe_unused]] const uint8_t byte = first[i];
+      }
+    });
+    ThrowIfForeignFault(env, fault);
+    if (count > max_count) {
+      throw Napi::RangeError::New(
+        env, std::format("Invalid string length: {} units exceed the maximum JS string length", count));
+    }
+    large = std::make_unique_for_overwrite<T[]>(count);
+  }
+  T* const data = large ? large.get() : small.data();
+  InvokeForeign(fault, [data, source, count] { std::memcpy(data, source, count * sizeof(T)); });
+  ThrowIfForeignFault(env, fault);
+  return make(data, count);
 }
 
 }  // namespace
@@ -426,20 +543,35 @@ Napi::Value CTypesAddon::ReadCString(const Napi::CallbackInfo& info) {
     return env.Undefined();
   }
 
+  // Le letture sono protette come la chiamata FFI di CPython (_string_at): su
+  // Windows un access violation è l'errore JS, non la fine del processo.
+  ForeignFault fault;
   size_t len = 0;
   if (size) {
     len = *size;
   } else {
     // Fino al NUL (senza limite, come Python), entro la lunghezza del Buffer.
-    if (limit_bytes == SIZE_MAX) {
-      len = std::strlen(ptr);
-    } else {
-      const void* nul = std::memchr(ptr, '\0', limit_bytes);
-      len = nul ? static_cast<size_t>(static_cast<const char*>(nul) - ptr) : limit_bytes;
-    }
+    InvokeForeign(fault, [ptr, limit_bytes, &len] {
+      if (limit_bytes == SIZE_MAX) {
+        len = std::strlen(ptr);
+      } else {
+        const void* nul = std::memchr(ptr, '\0', limit_bytes);
+        len = nul ? static_cast<size_t>(static_cast<const char*>(nul) - ptr) : limit_bytes;
+      }
+    });
+    ThrowIfForeignFault(env, fault);
   }
 
-  return Napi::String::New(env, ptr, len);
+  // info[2] true: i byte come testo Latin-1 (un'unità di codice per byte, i
+  // bytes di Python) per string_at, invece del testo UTF-8 (al più 3 byte per
+  // unità UTF-16).
+  if (info.Length() > 2 && info[2].IsBoolean() && info[2].As<Napi::Boolean>().Value()) {
+    return CopyGuarded<char>(env, ptr, len, kMaxStringLength,
+                             [env](const char* data, size_t n) { return napi_fast::Latin1String(env, data, n); });
+  }
+  return CopyGuarded<char>(env, ptr, len, 3 * kMaxStringLength, [env](const char* data, size_t n) -> Napi::Value {
+    return Napi::String::New(env, data, n);
+  });
 }
 
 Napi::Value CTypesAddon::ReadWString(const Napi::CallbackInfo& info) {
@@ -464,49 +596,43 @@ Napi::Value CTypesAddon::ReadWString(const Napi::CallbackInfo& info) {
     return env.Undefined();
   }
 
-  // Lettura per memcpy: l'indirizzo può non essere allineato a wchar_t.
-  auto at = [ptr](size_t i) { return LoadAs<wchar_t>(ptr + i * sizeof(wchar_t)); };
-
+  // Ricerca del NUL e copia protette come in ReadCString (_wstring_at di
+  // CPython è una chiamata FFI).
+  ForeignFault fault;
   size_t len = 0;
   if (size) {
     len = *size;
   } else {
     const size_t max_len = limit_bytes == SIZE_MAX ? SIZE_MAX : limit_bytes / sizeof(wchar_t);
-    while (len < max_len && at(len) != L'\0') {
-      len++;
-    }
+    // Lettura per memcpy: l'indirizzo può non essere allineato a wchar_t.
+    InvokeForeign(fault, [ptr, max_len, &len] {
+      while (len < max_len && LoadAs<wchar_t>(ptr + len * sizeof(wchar_t)) != L'\0') {
+        len++;
+      }
+    });
+    ThrowIfForeignFault(env, fault);
   }
 
-  if (reinterpret_cast<uintptr_t>(ptr) % alignof(wchar_t) == 0) {
-    return WideToJS(env, std::wstring_view(reinterpret_cast<const wchar_t*>(ptr), len));
-  }
-  std::vector<wchar_t> aligned(len);
-  for (size_t i = 0; i < len; i++) {
-    aligned[i] = at(i);
-  }
-  return WideToJS(env, std::wstring_view(aligned.data(), len));
+  // Copia allineata, protetta come la ricerca del NUL. Ogni wchar_t è almeno
+  // un'unità UTF-16.
+  return CopyGuarded<wchar_t>(env, ptr, len, kMaxStringLength, [env](const wchar_t* data, size_t n) -> Napi::Value {
+    return WideToJS(env, std::wstring_view(data, n));
+  });
 }
 
-// Memoria di un argomento di memmove: Buffer/TypedArray/ArrayBuffer (con
-// controllo dei limiti) oppure un indirizzo BigInt/number non nullo.
-static uint8_t* MemoryArgument(Napi::Env env, const Napi::Value& value, size_t size, const char* name) {
-  if (value.IsTypedArray()) {
-    Napi::TypedArray array = value.As<Napi::TypedArray>();
-    if (array.ByteLength() < size) {
-      Napi::RangeError::New(env, std::format("memmove: {} is smaller than {} bytes", name, size))
-        .ThrowAsJavaScriptException();
-      return nullptr;
+// Memoria di un argomento di memmove / memset (`function`): Buffer, TypedArray,
+// DataView o ArrayBuffer (con controllo dei limiti) oppure un indirizzo
+// BigInt/number non nullo. Un valore di altro tipo lancia un'eccezione.
+[[nodiscard]] static uint8_t* MemoryArgument(Napi::Env env,
+                                             const Napi::Value& value,
+                                             size_t size,
+                                             const char* name,
+                                             const char* function = "memmove") {
+  if (const std::optional<std::span<uint8_t>> bytes = MemoryBytes(value)) {
+    if (bytes->size() < size) {
+      throw Napi::RangeError::New(env, std::format("{}: {} is smaller than {} bytes", function, name, size));
     }
-    return static_cast<uint8_t*>(array.ArrayBuffer().Data()) + array.ByteOffset();
-  }
-  if (value.IsArrayBuffer()) {
-    Napi::ArrayBuffer buffer = value.As<Napi::ArrayBuffer>();
-    if (buffer.ByteLength() < size) {
-      Napi::RangeError::New(env, std::format("memmove: {} is smaller than {} bytes", name, size))
-        .ThrowAsJavaScriptException();
-      return nullptr;
-    }
-    return static_cast<uint8_t*>(buffer.Data());
+    return bytes->data();
   }
   uintptr_t address = 0;
   if (value.IsBigInt()) {
@@ -515,58 +641,83 @@ static uint8_t* MemoryArgument(Napi::Env env, const Napi::Value& value, size_t s
   } else if (value.IsNumber()) {
     address = static_cast<uintptr_t>(value.As<Napi::Number>().Int64Value());
   } else {
-    Napi::TypeError::New(env, std::format("memmove: {} must be a Buffer or an address", name))
-      .ThrowAsJavaScriptException();
-    return nullptr;
+    throw Napi::TypeError::New(env, std::format("{}: {} must be a Buffer or an address", function, name));
   }
   if (address == 0) {
-    Napi::TypeError::New(env, std::format("memmove: {} is a NULL pointer", name)).ThrowAsJavaScriptException();
-    return nullptr;
+    throw Napi::TypeError::New(env, std::format("{}: {} is a NULL pointer", function, name));
   }
   return reinterpret_cast<uint8_t*>(address);
 }
 
+// Destinazione di memmove / memset con dimensione zero: NULL (null, 0n o 0)
+// dà 0n, altra memoria il suo indirizzo, senza accedervi.
+[[nodiscard]] static Napi::Value ZeroSizeDestination(Napi::Env env, const Napi::Value& value, const char* function) {
+  if (value.IsNull() || (value.IsBigInt() && value.As<Napi::BigInt>().WordCount() == 0) ||
+      (value.IsNumber() && value.As<Napi::Number>().DoubleValue() == 0)) {
+    return Napi::BigInt::New(env, uint64_t{0});
+  }
+  return Napi::BigInt::New(
+    env, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(MemoryArgument(env, value, 0, "dst", function))));
+}
+
 Napi::Value CTypesAddon::AddressOf(const Napi::CallbackInfo& info) {
   const Napi::Env env = info.Env();
-  if (info.Length() < 1 ||
-      !(info[0].IsBuffer() || info[0].IsTypedArray() || info[0].IsDataView() || info[0].IsArrayBuffer())) {
+  const std::optional<std::span<uint8_t>> bytes = info.Length() < 1 ? std::nullopt : MemoryBytes(info[0]);
+  if (!bytes) {
     throw Napi::TypeError::New(env, "addressOf requires a Buffer, typed view or ArrayBuffer");
   }
-  const auto address = reinterpret_cast<uintptr_t>(MemoryArgument(env, info[0], 0, "addressOf"));
-  return Napi::BigInt::New(env, static_cast<uint64_t>(address));
+  return Napi::BigInt::New(env, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bytes->data())));
 }
 
 // memmove(dst, src, size): copia tra Buffer e indirizzi senza creare Buffer
 // esterni, l'unico modo di leggere/scrivere memoria nativa dove sono vietati.
+// La copia è protetta come la chiamata FFI di CPython (ctypes.memmove): su
+// Windows un access violation è l'errore JS, non la fine del processo.
 Napi::Value CTypesAddon::Memmove(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 3 || !info[2].IsNumber()) {
     Napi::TypeError::New(env, "memmove(dst, src, size) requires a numeric size").ThrowAsJavaScriptException();
     return env.Undefined();
   }
-  const double size_raw = info[2].As<Napi::Number>().DoubleValue();
-  if (!std::isfinite(size_raw) || size_raw < 0 || std::floor(size_raw) != size_raw || size_raw > 9007199254740991.0 ||
-      size_raw > static_cast<double>(SIZE_MAX)) {
+  const std::optional<size_t> count = ByteCount(info[2]);
+  if (!count) {
     throw Napi::RangeError::New(env, "memmove: size must be a non-negative safe integer");
   }
-  size_t size = static_cast<size_t>(size_raw);
+  const size_t size = *count;
   if (size == 0) {
-    if (info[0].IsNull() || (info[0].IsBigInt() && info[0].As<Napi::BigInt>().WordCount() == 0) ||
-        (info[0].IsNumber() && info[0].As<Napi::Number>().DoubleValue() == 0)) {
-      return Napi::BigInt::New(env, uint64_t{0});
-    }
-    return Napi::BigInt::New(
-      env, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(MemoryArgument(env, info[0], 0, "dst"))));
+    return ZeroSizeDestination(env, info[0], "memmove");
   }
-  uint8_t* dst = MemoryArgument(env, info[0], size, "dst");
-  if (dst == nullptr) {
-    return env.Undefined();
+  uint8_t* const dst = MemoryArgument(env, info[0], size, "dst");
+  const uint8_t* const src = MemoryArgument(env, info[1], size, "src");
+  ForeignFault fault;
+  InvokeForeign(fault, [dst, src, size] { memmove(dst, src, size); });
+  ThrowIfForeignFault(env, fault);
+  return Napi::BigInt::New(env, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)));
+}
+
+// memset(dst, value, size): come memmove, riempie Buffer o indirizzi (byte
+// basso di `value`), protetto come ctypes.memset di CPython.
+Napi::Value CTypesAddon::Memset(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  // Con NAPI_CPP_EXCEPTIONS un valore o una dimensione non number lanciano
+  // già nella conversione.
+  if (info.Length() < 3) {
+    throw Napi::TypeError::New(env, "memset(dst, value, size) requires a numeric value and size");
   }
-  uint8_t* src = MemoryArgument(env, info[1], size, "src");
-  if (src == nullptr) {
-    return env.Undefined();
+  const std::optional<size_t> count = ByteCount(info[2]);
+  if (!count) {
+    throw Napi::RangeError::New(env, "memset: size must be a non-negative safe integer");
   }
-  memmove(dst, src, size);
+  const size_t size = *count;
+  const int value = info[1].As<Napi::Number>().Int32Value();
+  // Come memmove: con dimensione zero una destinazione NULL è ammessa (0n).
+  if (size == 0) {
+    return ZeroSizeDestination(env, info[0], "memset");
+  }
+  uint8_t* const dst = MemoryArgument(env, info[0], size, "dst", "memset");
+  ForeignFault fault;
+  InvokeForeign(fault, [dst, value, size] { memset(dst, value, size); });
+  ThrowIfForeignFault(env, fault);
   return Napi::BigInt::New(env, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)));
 }
 
@@ -590,9 +741,12 @@ MemoryRange MemoryRangeArguments(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "readMemory/writeMemory(buf, offset, length, address)");
   }
   Napi::Uint8Array buf = info[0].As<Napi::Uint8Array>();
-  uint32_t offset = info[1].As<Napi::Number>().Uint32Value();
-  uint32_t length = info[2].As<Napi::Number>().Uint32Value();
-  if (static_cast<uint64_t>(offset) + length > buf.ByteLength()) {
+  const std::optional<size_t> offset = ByteCount(info[1]);
+  const std::optional<size_t> length = ByteCount(info[2]);
+  if (!offset || !length) {
+    throw Napi::RangeError::New(env, "readMemory/writeMemory: offset and length must be non-negative integers");
+  }
+  if (!FitsInBuffer(*offset, *length, buf.ByteLength())) {
     throw Napi::RangeError::New(env, "readMemory/writeMemory: range outside the buffer");
   }
   uintptr_t address = 0;
@@ -606,7 +760,7 @@ MemoryRange MemoryRangeArguments(const Napi::CallbackInfo& info) {
   if (address == 0) {
     throw Napi::TypeError::New(env, "readMemory/writeMemory: NULL address");
   }
-  return {buf.Data() + offset, reinterpret_cast<uint8_t*>(address), length};
+  return {buf.Data() + *offset, reinterpret_cast<uint8_t*>(address), *length};
 }
 
 }  // namespace
@@ -648,40 +802,86 @@ Napi::Value CTypesAddon::PtrToBuffer(const Napi::CallbackInfo& info) {
     return env.Null();
   }
 
-  int64_t size_raw = info[1].ToNumber().Int64Value();
-  if (size_raw <= 0 || size_raw > static_cast<int64_t>(SIZE_MAX / 2)) {
-    Napi::RangeError::New(env, "Invalid buffer size").ThrowAsJavaScriptException();
+  if (!info[1].IsNumber()) {
+    Napi::TypeError::New(env, "Size (number) expected").ThrowAsJavaScriptException();
     return env.Undefined();
   }
-  size_t size = static_cast<size_t>(size_raw);
+  const std::optional<size_t> size = ByteCount(info[1]);
+  if (!size || *size == 0 || *size > SIZE_MAX / 2) {
+    Napi::RangeError::New(env, "Invalid buffer size: must be a positive integer within reasonable limits")
+      .ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
 
-  // WARNING: This creates a Buffer viewing external memory.
-  // The caller MUST ensure the underlying memory remains valid
-  // for the lifetime of the Buffer. Consider copying data instead
-  // if ownership is unclear.
-  return Napi::Buffer<uint8_t>::New(env, static_cast<uint8_t*>(ptr), size, [](Napi::Env, void*) {
-    // No-op finalizer - caller owns the memory
-    // This is intentional but requires careful usage
+  // ATTENZIONE: il Buffer è una vista sulla memoria esterna, che il chiamante
+  // deve mantenere valida per tutta la vita del Buffer (in caso di dubbi
+  // sulla proprietà conviene una copia).
+  return Napi::Buffer<uint8_t>::New(env, static_cast<uint8_t*>(ptr), *size, [](Napi::Env, void*) {
+    // Finalizer vuoto: la memoria appartiene al chiamante.
   });
 }
 
-// ========== Module-level captured last-error / errno ==========
+// ========== last-error / errno catturati a livello di modulo ==========
 // Slot privati thread-local aggiornati da FFIFunction::Call quando la library
 // è aperta con use_last_error / use_errno. Parity Python ctypes: le API
 // get_last_error / set_last_error / get_errno / set_errno leggono e scrivono
 // SOLO questa slot, non il valore di sistema.
 
+namespace {
+
+// Argomento di set_last_error / set_errno: come il formato "i" di CPython, un
+// int C. Fuori range è OverflowError (RangeError) con il messaggio della
+// piattaforma: su Windows il long C è a 32 bit e fallisce per primo.
+int32_t CIntArgument(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() != 1) {
+    throw Napi::TypeError::New(env, std::format("function takes exactly 1 argument ({} given)", info.Length()));
+  }
+  const Napi::Value value = info[0];
+  constexpr std::string_view kLongOverflow = "Python int too large to convert to C long";
+  double number = 0;
+  if (napi_fast::TryDouble(value, number)) {
+    if (!std::isfinite(number) || number != std::trunc(number)) {
+      throw Napi::TypeError::New(env, "'float' object cannot be interpreted as an integer");
+    }
+  } else if (value.IsBigInt()) {
+    bool lossless = false;
+    const int64_t wide = value.As<Napi::BigInt>().Int64Value(&lossless);
+    if (!lossless) {
+      throw Napi::RangeError::New(env, std::string(kLongOverflow));
+    }
+    number = static_cast<double>(wide);
+  } else if (value.IsBoolean()) {
+    number = value.As<Napi::Boolean>().Value() ? 1 : 0;
+  } else {
+    throw Napi::TypeError::New(env,
+                               std::format("'{}' object cannot be interpreted as an integer", PythonTypeName(value)));
+  }
+  if (number < -2147483648.0 || number > 2147483647.0) {
+#ifdef _WIN32
+    throw Napi::RangeError::New(env, std::string(kLongOverflow));
+#else
+    if (number < -9223372036854775808.0 || number >= 9223372036854775808.0) {
+      throw Napi::RangeError::New(env, std::string(kLongOverflow));
+    }
+    throw Napi::RangeError::New(
+      env, number < 0 ? "signed integer is less than minimum" : "signed integer is greater than maximum");
+#endif
+  }
+  return static_cast<int32_t>(number);
+}
+
+}  // namespace
+
 Napi::Value CTypesAddon::GetCapturedLastError(const Napi::CallbackInfo& info) {
-  // Ritorna unsigned (DWORD) come double — copre l'intero range uint32.
-  return Napi::Number::New(info.Env(), static_cast<double>(captured_last_error));
+  // CPython: get_last_error() restituisce l'int C con segno (un HRESULT è negativo).
+  return Napi::Number::New(info.Env(), static_cast<int32_t>(captured_last_error));
 }
 
 Napi::Value CTypesAddon::SetCapturedLastError(const Napi::CallbackInfo& info) {
-  uint32_t prev = captured_last_error;
-  if (info.Length() >= 1 && info[0].IsNumber()) {
-    captured_last_error = info[0].As<Napi::Number>().Uint32Value();
-  }
-  return Napi::Number::New(info.Env(), static_cast<double>(prev));
+  const auto prev = static_cast<int32_t>(captured_last_error);
+  captured_last_error = static_cast<uint32_t>(CIntArgument(info));
+  return Napi::Number::New(info.Env(), prev);
 }
 
 Napi::Value CTypesAddon::GetCapturedErrno(const Napi::CallbackInfo& info) {
@@ -695,6 +895,22 @@ Napi::Value CTypesAddon::SetArgumentError(const Napi::CallbackInfo& info) {
   return info.Env().Undefined();
 }
 
+// setEntryExtrasConverter(convert, scratch): vedi entry_extras_converter. Lo
+// scratch è un ArrayBuffer interno di lib/index.js, mai esposto né staccato:
+// il suo indirizzo resta valido finché il riferimento lo tiene vivo.
+Napi::Value CTypesAddon::SetEntryExtrasConverter(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 2 || !info[0].IsFunction() || !info[1].IsArrayBuffer() ||
+      info[1].As<Napi::ArrayBuffer>().ByteLength() < kEntryExtrasScratchSize) {
+    throw Napi::TypeError::New(env, "setEntryExtrasConverter(function, ArrayBuffer)");
+  }
+  Napi::ArrayBuffer scratch = info[1].As<Napi::ArrayBuffer>();
+  entry_extras_converter = Napi::Persistent(info[0].As<Napi::Function>());
+  entry_extras_scratch = Napi::Persistent(scratch);
+  entry_extras_bits = static_cast<const std::byte*>(scratch.Data());
+  return env.Undefined();
+}
+
 Napi::Value CTypesAddon::CheckArgument(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 3 || !info[0].IsNumber()) {
@@ -704,10 +920,8 @@ Napi::Value CTypesAddon::CheckArgument(const Napi::CallbackInfo& info) {
 }
 
 Napi::Value CTypesAddon::SetCapturedErrno(const Napi::CallbackInfo& info) {
-  int prev = captured_errno;
-  if (info.Length() >= 1 && info[0].IsNumber()) {
-    captured_errno = info[0].As<Napi::Number>().Int32Value();
-  }
+  const int prev = captured_errno;
+  captured_errno = CIntArgument(info);
   return Napi::Number::New(info.Env(), prev);
 }
 

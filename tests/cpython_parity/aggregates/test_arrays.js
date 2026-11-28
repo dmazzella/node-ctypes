@@ -1,6 +1,30 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ARRAY, Structure, Union, addressof, alignment, c_char, c_double, c_float, c_int8, c_int32, c_uint8, sizeof } from "node-ctypes";
+import {
+  ARRAY,
+  Array as CTypesArray,
+  POINTER,
+  Structure,
+  Union,
+  addressof,
+  alignment,
+  byref,
+  c_char,
+  c_double,
+  c_float,
+  c_int,
+  c_int8,
+  c_int32,
+  c_long,
+  c_uint,
+  c_uint8,
+  c_ulong,
+  c_wchar,
+  create_string_buffer,
+  create_unicode_buffer,
+  pointer,
+  sizeof,
+} from "node-ctypes";
 
 describe("TestArrays", function () {
   it("test_array_creation", function () {
@@ -166,6 +190,20 @@ describe("TestArrays", function () {
     assert.equal(total, 150);
   });
 
+  it("test_too_many_initializers_and_out_of_range_index", function () {
+    const Int3 = ARRAY(c_int32, 3);
+    // Python IndexError is RangeError in node-ctypes.
+    assert.throws(() => Int3(1, 2, 3, 4), { name: "RangeError", message: /^invalid index$/ });
+    const a = Int3(1, 2, 3);
+    assert.throws(
+      () => {
+        a[5] = 99;
+      },
+      { name: "RangeError", message: /^invalid index$/ },
+    );
+    assert.deepStrictEqual([...a], [1, 2, 3]);
+  });
+
   it("test_arrays_of_aggregates", function () {
     class P extends Structure {
       static _fields_ = [
@@ -199,5 +237,142 @@ describe("TestArrays", function () {
     const b = ARRAY(U, 2)();
     b[1].i = 3;
     assert.equal(b[1].i, 3);
+  });
+
+  it("test_initializer_values_checked_before_count", function () {
+    assert.throws(() => ARRAY(c_uint8, 2)(-Infinity, 1, 2), { name: "TypeError", message: /^'float' object cannot be interpreted as an integer$/ });
+    assert.throws(() => ARRAY(c_uint8, 2)(1, 2, 3), { name: "RangeError", message: /^invalid index$/ });
+  });
+
+  it("test_zero_size_element_slices", function () {
+    class E extends Structure {
+      static _fields_ = [];
+    }
+    const part = ARRAY(E, 3)().slice(0, 2);
+    assert.equal(part.length, 2);
+    assert.ok(part.every((e) => e instanceof E));
+  });
+
+  it("test_char_array_value_and_raw_reject_c_data", function () {
+    const a = ARRAY(c_char, 4)();
+    for (const [value, name] of [
+      [ARRAY(c_int32, 2)(1, 2), "c_\\w+_Array_2"],
+      [create_string_buffer(2), "c_char_Array_2"],
+      [byref(new c_int32(1)), "_ctypes.CArgObject"],
+    ]) {
+      assert.throws(
+        () => {
+          a.value = value;
+        },
+        { name: "TypeError", message: new RegExp(`^bytes expected instead of ${name} instance$`) },
+      );
+    }
+    assert.throws(
+      () => {
+        a.raw = "ab";
+      },
+      { name: "TypeError", message: /^a bytes-like object is required, not 'str'$/ },
+    );
+    assert.throws(
+      () => {
+        a.raw = byref(new c_int32(1));
+      },
+      { name: "TypeError", message: /^a bytes-like object is required, not '_ctypes.CArgObject'$/ },
+    );
+    a.raw = ARRAY(c_uint8, 2)(0x61, 0x62);
+    assert.deepEqual(a.raw, Buffer.from("ab\0\0", "latin1"));
+  });
+
+  it("test_char_array_elements_accept_string_buffers", function () {
+    const A = ARRAY(ARRAY(c_char, 4), 2);
+    const a = A(create_string_buffer(Buffer.from("zz"), 4));
+    a[1] = create_string_buffer(Buffer.from("yy"), 4);
+    assert.deepEqual([a[0].value, a[1].value], ["zz", "yy"]);
+    assert.throws(
+      () => {
+        a[0] = create_string_buffer(Buffer.from("zz"), 5);
+      },
+      { name: "TypeError", message: /^incompatible types, c_char_Array_5 instance instead of c_char_Array_4 instance$/ },
+    );
+    const w = ARRAY(ARRAY(c_wchar, 3), 2)();
+    w[1] = create_unicode_buffer("ab", 3);
+    assert.equal(w[1].value, "ab");
+    class S extends Structure {
+      static _fields_ = [["g", ARRAY(ARRAY(c_char, 4), 2)]];
+    }
+    const s = new S();
+    s.g = [create_string_buffer(Buffer.from("pq"), 4)];
+    assert.deepEqual([s.g[0].value, s.g[1].value], ["pq", ""]);
+  });
+
+  it("test_platform_alias_array_and_pointer_types", function (t) {
+    if (sizeof(c_long) !== sizeof(c_int)) {
+      t.skip("c_long is not c_int on this platform");
+      return;
+    }
+    class S extends Structure {
+      static _fields_ = [
+        ["pp", POINTER(POINTER(c_long))],
+        ["pa", ARRAY(POINTER(c_long), 2)],
+        ["parr", POINTER(ARRAY(c_ulong, 4))],
+      ];
+    }
+    const s = new S();
+    s.pp = pointer(pointer(new c_int(1)));
+    s.pa = ARRAY(POINTER(c_int), 2)(pointer(new c_int(2)));
+    s.parr = pointer(ARRAY(c_uint, 4)(3));
+    assert.deepEqual([s.pp.contents.contents.value, s.pa[0].contents.value, s.parr.contents[0]].map(Number), [1, 2, 3]);
+    const arr = ARRAY(c_int, 3)(4);
+    assert.equal(ARRAY(c_long, 3).from_param(arr), arr);
+  });
+
+  it("test_array_subclass_is_its_own_type", function () {
+    class T extends CTypesArray {
+      static _type_ = c_int;
+      static _length_ = 3;
+    }
+    class U extends T {}
+    class V extends CTypesArray {
+      static _type_ = c_int;
+      static _length_ = 3;
+    }
+    const A3 = ARRAY(c_int, 3);
+    class S extends Structure {
+      static _fields_ = [
+        ["t", T],
+        ["a", A3],
+      ];
+    }
+    const s = new S();
+    s.t = new T(1, 2, 3);
+    s.t = new U(4, 5, 6);
+    assert.deepEqual([...s.t], [4, 5, 6]);
+    assert.throws(() => (s.t = A3(1, 2, 3)), { name: "TypeError", message: /incompatible types, c_(int|int32|long)_Array_3 instance instead of T instance/ });
+    assert.throws(() => (s.t = new V(1, 2, 3)), { name: "TypeError", message: /incompatible types, V instance instead of T instance/ });
+    assert.throws(() => (s.a = new T(1, 2, 3)), { name: "TypeError", message: /incompatible types, T instance instead of c_(int|int32|long)_Array_3 instance/ });
+
+    const u = new U(1, 2, 3);
+    assert.equal(T.from_param(u), u);
+    assert.throws(() => T.from_param(A3(1, 2, 3)), { name: "TypeError", message: /expected T instance instead of c_(int|int32|long)_Array_3/ });
+    assert.throws(() => U.from_param(new T(1, 2, 3)), { name: "TypeError", message: /expected U instance instead of T/ });
+    assert.throws(() => A3.from_param(new T(1, 2, 3)), { name: "TypeError", message: /expected c_(int|int32|long)_Array_3 instance instead of T/ });
+
+    const p = pointer(new T(1, 2, 3));
+    p[0] = new U(7, 8, 9);
+    assert.equal(p[0][0], 7);
+    assert.throws(() => (p[0] = A3(1, 2, 3)), TypeError);
+    const items = ARRAY(T, 2)();
+    items[1] = new U(1, 2, 3);
+    assert.equal(items[1][2], 3);
+    assert.throws(() => (items[0] = A3(1, 2, 3)), TypeError);
+    assert.throws(() => (ARRAY(A3, 2)()[0] = new T(1, 2, 3)), TypeError);
+  });
+
+  it("test_from_buffer_checks", function () {
+    assert.throws(() => ARRAY(c_int32, 2).from_buffer(Buffer.alloc(4)), { name: "RangeError", message: /Buffer size too small \(4 instead of at least 8 bytes\)/ });
+    assert.throws(() => ARRAY(c_int32, 2).from_buffer_copy(Buffer.alloc(8), -1), { name: "RangeError", message: /offset cannot be negative/ });
+    assert.throws(() => ARRAY(c_int32, 1).from_buffer(Buffer.alloc(2), 3), { name: "RangeError", message: /Buffer size too small \(2 instead of at least 7 bytes\)/ });
+    assert.deepEqual([...ARRAY(c_uint8, 2).from_buffer_copy(Buffer.from([1, 2, 3]), true)], [2, 3]);
+    assert.deepEqual([...ARRAY(c_uint8, 2).from_buffer(Buffer.from([1, 2, 3]), true)], [2, 3]);
   });
 });

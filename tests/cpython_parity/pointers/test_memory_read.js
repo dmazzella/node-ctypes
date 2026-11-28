@@ -63,12 +63,62 @@ describe("TestPythonParity", function () {
     assert.strictEqual(st.s, long);
   });
 
+  it("test_string_at_size_argument", function () {
+    const sb = create_string_buffer("ab");
+    assert.strictEqual(ctypes.string_at(sb, -1), "ab");
+    assert.strictEqual(ctypes.string_at(sb, 1), "a");
+    const ub = create_unicode_buffer("ab");
+    assert.strictEqual(ctypes.wstring_at(ub, -1), "ab");
+    assert.strictEqual(ctypes.wstring_at(ub, 1), "a");
+    assert.throws(() => ctypes.string_at(sb, 1.5), ArgumentError);
+    assert.throws(() => ctypes.wstring_at(ub, 1.5), ArgumentError);
+  });
+
+  it("test_string_at_argument_conversions", function () {
+    const sb = create_string_buffer("abc");
+    const ub = create_unicode_buffer("xyz");
+    assert.strictEqual(ctypes.string_at(sb, true), "a");
+    assert.strictEqual(ctypes.string_at(sb, false), "");
+    assert.strictEqual(ctypes.wstring_at(ub, true), "x");
+    assert.strictEqual(ctypes.string_at(sb, 2n ** 70n), "");
+    assert.strictEqual(ctypes.string_at(sb, 2n ** 64n - 1n), "abc");
+    assert.strictEqual(ctypes.string_at(null, 0), "");
+    assert.strictEqual(ctypes.wstring_at(null, 0), "");
+    assert.strictEqual(ctypes.string_at("a"), "a");
+    assert.strictEqual(ctypes.wstring_at("ab"), "ab");
+    assert.strictEqual(ctypes.wstring_at("ab", 1), "a");
+    for (const [value, name] of [
+      [0.5, "float"],
+      [[], "list"],
+    ]) {
+      assert.throws(
+        () => ctypes.string_at(value, 1),
+        (error) => error instanceof ArgumentError && error.message === `argument 1: TypeError: '${name}' object cannot be interpreted as ctypes.c_void_p`,
+      );
+    }
+    assert.throws(
+      () => ctypes.string_at(sb, "1"),
+      (error) => error instanceof ArgumentError && error.message === "argument 2: TypeError: 'str' object cannot be interpreted as an integer",
+    );
+  });
+  it("test_string_at_size_is_c_int", function () {
+    const sb = create_string_buffer("abc");
+    const ub = create_unicode_buffer("xyz");
+    assert.strictEqual(ctypes.string_at(sb, 2 ** 32 + 2), "ab");
+    assert.strictEqual(ctypes.string_at(sb, 2n ** 32n + 2n), "ab");
+    assert.strictEqual(ctypes.string_at(sb, 2 ** 34), "");
+    assert.strictEqual(ctypes.string_at(sb, 2 ** 32 - 1), "abc");
+    assert.strictEqual(ctypes.string_at(sb, -(2 ** 32) + 3), "abc");
+    assert.strictEqual(ctypes.wstring_at(ub, 2 ** 32 + 1), "x");
+    assert.strictEqual(ctypes.wstring_at(ub, 2n ** 64n + 2n), "xy");
+    assert.strictEqual(ctypes.wstring_at(ub, 2 ** 40), "");
+  });
   it("test_void_p_accepts_bytes", function () {
     const memcpy = libc.memcpy;
     memcpy.restype = c_void_p;
     memcpy.argtypes = [c_void_p, c_void_p, c_size_t];
     const dst = create_string_buffer(3);
-    memcpy(dst, "abc", 3);
+    memcpy(dst, Buffer.from("abc"), 3);
     assert.strictEqual(dst.raw.toString("latin1"), "abc");
   });
 });

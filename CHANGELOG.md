@@ -5,6 +5,1306 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.16.0] - 2026-11-28
+
+This release aligns node-ctypes with CPython 3.14 `ctypes` wherever the two
+differed, also when that changes existing behavior. The remaining differences
+are listed in [Python ctypes parity](guides/python.md#differences).
+
+Although it is a minor version, code that relied on the 2.15 behaviors listed
+under "Changed (breaking)" must be updated; each entry says how. The libffi
+submodule moves to the v3.8.2 release (see "Dependencies").
+
+### Dependencies
+
+- **libffi 3.8.2**: the submodule moves from the v3.8.1 tag to the unmodified
+  v3.8.2 release. The fixes node-ctypes can reach: AArch64 reserves enough
+  stack for several large by-value structures mixed with 16-byte-aligned
+  arguments
+  ([GHSA-wc36-xxj4-cxh5](https://github.com/libffi/libffi/security/advisories/GHSA-wc36-xxj4-cxh5)),
+  by-value aggregates aligned beyond the stack alignment (`_align_ = 32`) are
+  passed correctly on x86-64, ARM and AArch64
+  ([GHSA-rwpw-56v4-44r3](https://github.com/libffi/libffi/security/advisories/GHSA-rwpw-56v4-44r3)),
+  the static-trampoline code table is immutable after `fork()`
+  ([GHSA-7qx4-vhpx-x6qm](https://github.com/libffi/libffi/security/advisories/GHSA-7qx4-vhpx-x6qm)),
+  and oversized signatures are refused instead of truncated. New ABI tests
+  cover both aggregate cases in calls, returns and callbacks. The generated
+  headers report 3.8.2.
+
+### Changed (breaking)
+
+- **Executor teardown**:
+  - `worker.terminate()` and environment teardown now always wait for the
+    running `callOn()` call (join) instead of detaching its thread. Queued
+    calls are still discarded. A native call that never returns now blocks
+    `terminate()`. Detaching could free worker Buffers, callback closures and
+    libffi state under a running call and crash the whole process.
+- **Asynchronous calls**:
+  - `callAsync()` and `callOn()` never throw synchronously: argument
+    conversion errors (including `from_param` errors that mention
+    "released"), arity and `paramflags` binding errors, a closed library and a
+    released callback all reject the returned Promise. The decision no longer
+    depends on the error message. Reading `fn.callAsync` / `fn.callOn` on a
+    library attribute no longer binds the function (or resolves the symbol):
+    binding errors reject the promise of the call.
+- **Arguments**:
+  - Extra arguments on Windows follow CPython: arguments past a non-empty
+    `argtypes` are prepared with `ffi_prep_cif` (ordinary fixed arguments),
+    as CPython 3.14 does there (its Windows build never defines
+    `HAVE_FFI_PREP_CIF_VAR`, `Modules/_ctypes/callproc.c`); Linux and macOS
+    keep `ffi_prep_cif_var`. Nothing changes on Windows x64. On Windows ARM64
+    a non-variadic function whose `argtypes` omit trailing parameters now
+    receives its `float`, `double` and floating-point structure arguments (the
+    Koffi benchmark's `ImageDrawTextEx` without its final `Color` raised
+    `exception: integer divide by zero`), while a genuinely variadic function
+    such as `printf` no longer receives floating-point arguments past
+    `argtypes`, as in CPython. Migration: declare all fixed parameters of a
+    non-variadic function; for variadic floating-point calls on Windows ARM64
+    use a non-variadic C wrapper. libffi's variadic AArch64 path for
+    structures of floats or doubles
+    ([libffi#1059](https://github.com/libffi/libffi/issues/1059)) is no longer
+    reached on Windows.
+  - Untyped and variadic arguments follow CPython: an integer Number/BigInt
+    is passed as a C `int` when it fits C `long` or `unsigned long`
+    (otherwise `ArgumentError` `OverflowError: int too long to convert`). A
+    fractional Number, `NaN` or `Infinity` raises `ArgumentError`
+    `TypeError: Don't know how to convert parameter N`. Pass `new c_double()` /
+    `new c_int64()` / … explicitly for doubles and wide integers (previously
+    inferred as double / int64).
+  - A JS string passed to a `c_void_p` parameter is a NUL-terminated wide
+    string (`wchar_t *`), as CPython's `c_void_p.from_param(str)`, in
+    synchronous calls, `callAsync()` and `callOn()`; pass a Buffer for bytes
+    (`char *`).
+  - A JS string passed without `argtypes`, or beyond them (variadic
+    arguments), is a NUL-terminated wide string (`wchar_t *`: UTF-16 on
+    Windows, UTF-32 on Linux and macOS), as CPython passes a `str`; it was a
+    UTF-8 `char *`. A string containing a NUL character raises `ArgumentError`
+    `argument N: ValueError: embedded null character` instead of being
+    truncated. A `char *` needs bytes, as in CPython: a NUL-terminated
+    Buffer, a `c_char_p` instance or `create_string_buffer()`. Declared
+    `c_char_p` / `c_wchar_p` parameters are unchanged. Migration:
+
+    ```js
+    const printf = libc.func("printf", c_int, [c_char_p]);
+    printf("%s\n", "text"); // before: text; now: t (a wchar_t * read as char *)
+    printf("%s\n", new c_char_p("text")); // now (also in CPython: b"text")
+    printf("%s\n", Buffer.from("text\0")); // or bytes in a Buffer
+    ```
+
+  - A `Structure` / `Union` instance passed without `argtypes`, or beyond
+    them (variadic arguments), is passed by value with its exact layout
+    (bit fields, packing, byte order), as CPython does; it was passed by
+    address. Arrays are still passed as pointers. Also in `callAsync()`,
+    `callOn()` and prototypes. Migration, for a function that takes a pointer
+    to the structure:
+
+    ```js
+    lib.GetCursorPos(pt); // before: passed &pt; now: passes the structure by value (as CPython)
+    lib.GetCursorPos(byref(pt)); // pass the address
+    ```
+
+  - `c_void_p` parameters reject non-pointer SimpleCData instances (`c_int`,
+    `c_double`, …) and structure/union instances with `ArgumentError`
+    `'X' object cannot be interpreted as ctypes.c_void_p` (pass `byref(x)`).
+    Migration, for a `c_void_p` parameter that receives a structure:
+
+    ```js
+    GetCursorPos.argtypes = [c_void_p];
+    const pt = new POINT();
+    GetCursorPos(pt); // before: passed &pt; now: ArgumentError
+    GetCursorPos(byref(pt)); // now (also in CPython): passes &pt
+    // or declare the parameter type: argtypes = [POINTER(POINT)], then GetCursorPos(pt)
+    ```
+
+  - `POINTER(T)` parameters reject integer addresses (Number or BigInt) in
+    synchronous calls, `callAsync()`, `callOn()` and prototypes, as CPython
+    does (`ArgumentError`
+    `argument N: TypeError: expected LP_T instance instead of int`). Wrap the
+    address with `cast(address, POINTER(T))`, or declare the parameter as
+    `c_void_p`.
+  - `c_char_p` / `c_wchar_p` parameters reject integer addresses
+    (`ArgumentError` `'int' object cannot be interpreted as ctypes.c_char_p`),
+    `byref()`, and buffers of the other character width; `c_wchar_p` rejects
+    plain Buffers. `POINTER(T)` accepts a `create_string_buffer()` only when
+    `T` is `c_char`, a `create_unicode_buffer()` only when `T` is `c_wchar`,
+    and never `byref()` of them. Error messages name the value
+    (`c_char_Array_7`, `CArgObject`, `bytes`).
+  - `c_int64` / `c_uint64` / `c_size_t` / `c_ssize_t` arguments reject `null`
+    (`'null' object cannot be interpreted as an integer`), as CPython rejects
+    `None`.
+  - A ctypes instance of another type given to a declared integer, float or
+    character parameter raises CPython's messages
+    (`argument 1: TypeError: 'c_double' object cannot be interpreted as an integer`,
+    `must be real number, not c_int32`,
+    `'c_int32' object cannot be interpreted as ctypes.c_char_p`) instead of
+    `incompatible types, X instance instead of Y instance`. Structure, union,
+    array and pointer instances given to a scalar parameter (also `c_int64`)
+    raise `ArgumentError` instead of being passed as their address. A plain
+    Buffer for a 64-bit integer parameter is still passed as its address
+    (Node extension).
+  - `c_char` parameters accept a BigInt `0n`..`255n`; other integers raise
+    `ArgumentError` `TypeError: integer not in range(256)`, as CPython.
+  - A parameter declared as a `c_void_p` subclass rejects a plain `c_void_p`
+    instance (`'c_void_p' object cannot be interpreted as ctypes.c_void_p`),
+    as CPython.
+  - A `CFUNCTYPE` / `WINFUNCTYPE` parameter takes only an instance of a
+    prototype (a callback or a function pointer), as CPython: data instances
+    (`c_int32`, structures, arrays, pointers), integers and `null` raise
+    `ArgumentError` `expected CFunctionType instance instead of c_int32`
+    instead of passing their address as a function pointer, and so does a
+    library function (`instead of _FuncPtr`): pass `cast(lib.fn, Prototype)`
+    or `Prototype(address)`.
+  - Too few arguments raise `TypeError`
+    `this function takes at least 3 arguments (1 given)`, CPython's message
+    (was `Expected 3 arguments, got 1`), also for COM methods.
+  - `paramflags` binding follows CPython: extra positional arguments,
+    unknown keyword keys and keys naming an out parameter raise `TypeError`
+    `call takes exactly N arguments (M given)`; a missing input raises
+    `required argument 'x' missing`. A plain-object struct value, an
+    `_as_parameter_` object or a callback wrapper passed positionally is no
+    longer read as keywords, and is never silently replaced by the default.
+    An `inout` pointer parameter rejects `0` / `0n` with `ArgumentError`.
+  - `paramflags` directions follow CPython's `_validate_paramflags` /
+    `_build_callargs`. `inout` works with any argtype and a rejected value
+    raises the argtype's own error
+    (`argument 3: TypeError: expected LP_c_int32 instance instead of int`, was
+    `expected POINTER(c_int32) instance instead of number`). `out` also works
+    with array argtypes; another non-pointer argtype raises `TypeError`
+    `'out' parameter N must be a pointer type, not X` (was
+    `paramflags[i] is "out" but argtype i is not a POINTER(T)`). `out` on
+    `c_void_p` / `c_char_p` / `c_wchar_p` (and subclasses) is accepted when
+    the function is created (it was rejected), and a call without a default
+    raises `TypeError`
+    `c_void_p 'out' parameter must be passed as default value`. An `out` default (`[2, name, default]`) is passed to C and returned
+    through `__ctypes_from_outparam__` (a `c_int32` default returns its value,
+    a pointer default the same pointer object) instead of being ignored for a
+    new instance; a default that is not C data (`null`, `byref()`) raises
+    `AttributeError`
+    `'NoneType' object has no attribute '__ctypes_from_outparam__'` after the
+    arguments are converted (their `ArgumentError` comes first), without
+    making the call. Errors are raised in parameter order. Flags `4`, `6` and `7` are
+    rejected when the function is created (`TypeError`
+    `paramflag value 4 not supported`), an `in | lcid` (`5`) parameter takes
+    its default (or `0`) without consuming an argument, a malformed item
+    raises `TypeError`
+    `paramflags must be a sequence of (int [,string [,value]]) tuples`, and a
+    length mismatch `RangeError`
+    `paramflags must have the same length as argtypes` (CPython `ValueError`).
+  - A parameter declared as a `Structure` / `Union` class rejects raw memory
+    (Buffer, TypedArray, DataView, ArrayBuffer), other C data and functions
+    with `ArgumentError`
+    `argument N: TypeError: expected Point instance instead of bytes`, in
+    synchronous calls, `callAsync()` and `callOn()`, as CPython does. An
+    instance of the class (or a subclass), a plain object of field values
+    and a `struct()` / `union()` instance (Node extensions) are still
+    accepted.
+  - Argument error messages name Python types: `str`, `list`, `dict`,
+    `function` instead of `string`, `Array`, `object`, `Function`.
+  - Subclasses of `c_long` / `c_ulong` (and `DWORD` / `LONG` / `ULONG` /
+    `HRESULT` subclasses) no longer inherit the `c_int` / `c_uint`
+    equivalence: a subclass is its own class in arguments, `from_param` and
+    `POINTER` checks, as in CPython.
+- **Scalars**:
+  - The `c_void_p` constructor, `.value` and struct fields accept only
+    integer/BigInt addresses (masked to pointer width), booleans and `null`,
+    as CPython. Buffers, pointers, `c_char_p` / `c_wchar_p` / `c_void_p`
+    instances, strings and `_as_parameter_` objects raise `TypeError`: use
+    `addressof()` or `cast(buf, c_void_p)`. `POINTER(c_void_p)` element
+    writes (`p[0] = x`) take the same values and also a `c_void_p` instance,
+    whose address is copied and whose owner is kept alive (CPython); a
+    `c_char_p` / `c_wchar_p` instance raises `TypeError`.
+  - `c_char_p.from_param()` / `c_wchar_p.from_param()` reject integers,
+    BigInts, booleans and floats
+    (`'int' object cannot be interpreted as ctypes.c_char_p`) instead of
+    returning an instance at that address. `c_void_p.from_param(true)`
+    returns the address 1, as CPython.
+  - `c_char_p` and `c_wchar_p` constructors and fields: a plain Buffer
+    assigned to `c_char_p` is copied with a NUL terminator (Python `bytes`).
+    `create_string_buffer()` / `create_unicode_buffer()`, other ctypes arrays
+    and `byref()` views raise `TypeError`; `c_wchar_p` rejects every Buffer.
+    Unsupported values (`{}`, `1.5`, …) raise `TypeError` instead of writing
+    NULL. Negative and oversized BigInt addresses are masked like Numbers,
+    and booleans are accepted as 1/0.
+  - Integer `_type_` codes follow the platform C type like CPython:
+    `c_int` / `c_int32` is `"l"` and `c_uint32` is `"L"` where `long` is
+    32-bit (Windows); `c_int64` / `c_longlong` / `c_long` is `"l"` and
+    `c_uint64` / `c_size_t` is `"L"` where `long` is 64-bit.
+  - `c_size_t` / `c_ssize_t` are the same classes as the fixed-width types of
+    pointer size (`c_uint64` / `c_int64` on 64-bit), and on LP64 platforms
+    `c_long` / `c_ulong` are `c_int64` / `c_uint64`, as in CPython.
+  - `__ctype_be__` is undefined on `c_void_p`, `c_char_p`, `c_wchar_p` and
+    `c_wchar` (typed as `undefined` there; numeric types keep a non-optional
+    type). `c_long.__ctype_be__` is the variant of the C type of the same
+    size, as in CPython: `c_int32_be`, which reads Numbers, where `long` is
+    32-bit (Windows), `c_int64_be` (BigInt) on LP64; it is typed
+    `number | bigint`. `c_bool.__ctype_be__` is a distinct `c_bool_be` class that
+    stores and reads its byte as an integer, as CPython
+    (`c_bool.__ctype_be__(5).value === 5`). Byte-swapped types are rejected
+    by `from_param` of the native type. A subclass of a byte-swapped type
+    (`class X extends c_int32.__ctype_be__ {}`) is native-order, as in
+    CPython, and its `__ctype_be__` is a new `X_be` class (it kept the
+    big-endian order of its base).
+  - `c_bool` conversions use Python truth values: `NaN` is true, a NULL
+    pointer instance is false, an empty array/Buffer/JS array is false, a
+    SimpleCData instance is true when its bytes are not all zero, and a
+    `c_bool` argument given an object uses that rule instead of JS
+    truthiness and never reads its `_as_parameter_`
+    (`{ _as_parameter_: false }` is true, as CPython). In mirror mode (no
+    external buffers), `c_bool` reads the
+    current native bytes of SimpleCData instances.
+  - `String()` of an instance of a SimpleCData subclass is
+    `<Sub object at 0x…>`, as CPython's `repr()` (it was `Sub(42)`); builtin
+    types, byte-swapped types, `HRESULT` and `wintypes.VARIANT_BOOL` keep
+    `Name(value)` (`c_int32(42)`).
+- **Pointers**:
+  - `POINTER(T)` returns a callable class (`typeof` `"function"`) instead of
+    a plain object: `POINTER(T)()` is a NULL pointer, `POINTER(T)(obj)` /
+    `new POINTER(T)(obj)` point to a ctypes instance,
+    `p instanceof POINTER(T)` and `p.constructor === POINTER(T)` hold, and
+    `.name` is `LP_<pointee>`. `create()` (including the Node extension
+    `create(address)` with a Number or BigInt address), `fromBuffer()` and
+    `fromAddress()` are unchanged (`create()` of another value raises
+    `TypeError`
+    `expected c_int32 instance, Buffer, address or null instead of str`);
+    `LP(address)` raises `TypeError`, as in
+    CPython. `String(POINTER(T))` names the pointee type
+    (`"POINTER(c_int32)"`; previously its numeric type code, e.g.
+    `"POINTER(5)"`).
+  - `POINTER(T).create(x)` and `POINTER(T)(x)` accept any ctypes instance, as
+    CPython 3.14 does, instead of only instances of `T`. A pointer argument
+    is pointed at through its own slot
+    (`addressof(LP(p).contents) == addressof(p)`) instead of having its
+    address copied.
+  - Assigning `.contents` re-points the pointer for any ctypes instance,
+    including pointer instances of any pointee and instances smaller than the
+    pointee. For `POINTER(POINTER(T))`, `POINTER(CFUNCTYPE)` and
+    `POINTER(array)` bases, `null`, integers, Buffers and plain values raise
+    `TypeError` instead of overwriting the pointed-to slot.
+  - Buffer-backed pointers no longer read or write outside their memory:
+    element access outside it throws `RangeError` instead of falling back to
+    its address. The memory of a pointer to a raw Buffer (`pointer(buf)`,
+    `cast(buf, POINTER(T))`, `create()` / `fromBuffer()` / `set()`) is that
+    Buffer's own bytes, not its backing `ArrayBuffer`, which `Buffer.from()`,
+    `Buffer.allocUnsafe()` and `Buffer.concat()` share with unrelated
+    Buffers; instances over caller memory (`from_buffer()` of any Buffer,
+    typed array or DataView, `ARRAY(T, n).wrap()`, `Structure.create(buf)`,
+    `struct()` field views) stay inside it, and `p.add(n)` keeps a
+    buffer-backed pointer inside its memory (`RangeError` past its end); a
+    pointer into a ctypes instance's memory spans its whole allocation
+    (`pointer(arr[0])[2]` and `cast(byref(a, 8), POINTER(c_int32))[-1]`
+    work). An instance created with `from_buffer()` over a subview of other
+    memory is bounded by that subview.
+    `POINTER(T).create(buf)` and `POINTER(T).fromBuffer(buf)` reject a raw
+    Buffer smaller than `sizeof(T)`.
+  - A pointer read from a structure field or an array element is a live view
+    of that slot, as in CPython: after `f = s.p; s.p = q`, `f` points to `q`'s
+    target, and after `s.p = null` it is NULL (`f[0]` throws `RangeError`
+    `NULL pointer access`). Previously it kept a snapshot of the old address.
+    A pointee assigned to a field stays referenced after C clears the slot,
+    while the structure is alive and the field is not reassigned (CPython
+    `_objects`).
+  - `POINTER(CFUNCTYPE)` slots accept only function-pointer objects: data
+    pointers, integers and `null` raise `TypeError` as in CPython. Assigning
+    `.contents` a function re-points the pointer.
+  - `POINTER()` without an argument raises `TypeError` instead of returning
+    `c_void_p`. `POINTER(null)` and `POINTER(undefined)` still return
+    `c_void_p`.
+  - `cast()` rejects target types that are not pointer types (`TypeError`
+    `cast() argument 2 must be a pointer type, not X`), also for a NULL
+    source, instead of reading memory at the address.
+  - `string_at(addr)` without a size returns the bytes up to the NUL as a
+    Latin1 string, like the sized form (Python `bytes`), instead of decoding
+    UTF-8: use `Buffer.from(s, "latin1").toString("utf8")` for text.
+  - `string_at` / `wstring_at`: size `-1` (the CPython default) is accepted
+    by both, sizes are a C `int` as in CPython (Number or BigInt, modulo
+    2\*\*32: `2 ** 32 + 2` is `2`, `2 ** 34` is `0`, `2n ** 64n - 1n` is
+    `-1`; previously modulo 2\*\*64, so `string_at(16n, 2 ** 34)` threw
+    `bad allocation`), a boolean size is 1/0, other non-integer sizes raise
+    `ArgumentError`
+    (`argument 2: TypeError: 'float' object cannot be interpreted as an integer`)
+    instead of being truncated or ignored, and negative sizes other than `-1`
+    (also `2 ** 31` to `2 ** 32 - 2`, CPython's `SystemError`)
+    raise `RangeError`. A JS string source is read as a `wchar_t *` (CPython
+    `str`), `wstring_at(null, 0)` is `""`, and a source that is not memory or
+    an address raises `ArgumentError`
+    (`argument 1: TypeError: 'float' object cannot be interpreted as ctypes.c_void_p`).
+  - `memset()` takes the fill value modulo 256 (also a BigInt or a boolean);
+    other values raise `ArgumentError`
+    (`argument 2: TypeError: 'str' object cannot be interpreted as an integer`).
+    `memmove()` accepts a JS string source (a `wchar_t *`). As their Python
+    argtypes, `memset()` takes a `c_int` instance as fill value,
+    `memset()` / `memmove()` a `c_size_t` instance as count and
+    `string_at()` / `wstring_at()` a `c_int` instance as size (also through
+    `_as_parameter_`); other C data, and a non-integer count, raise
+    `ArgumentError`
+    (`argument 3: TypeError: 'float' object cannot be interpreted as an integer`;
+    a fractional count was a `RangeError`).
+  - `cast()` masks integer sources to 64 bits (`cast(-1, c_void_p).value` is
+    `2n ** 64n - 1n`), takes booleans as 1/0 and JS strings as `wchar_t *`,
+    and rejects `NaN`, fractional numbers and JS arrays with `ArgumentError`
+    (`'float' object cannot be interpreted as ctypes.c_void_p`); `NaN` was
+    NULL. Simple C data other than `c_void_p` / `c_char_p` / `c_wchar_p` (also
+    as `_as_parameter_`) is rejected the same way
+    (`cast(new c_int(5), POINTER(c_int))`:
+    `argument 1: TypeError: 'c_int32' object cannot be interpreted as ctypes.c_void_p`)
+    instead of pointing to the instance.
+  - `from_address()` (simple types, structures, unions, arrays and
+    `POINTER(T)`) takes the address as CPython: an integer (`TypeError`
+    `integer expected`), a negative one wrapped (`from_address(-1)` is at
+    `2n ** 64n - 1n`), out of the pointer range `RangeError`
+    `int too big to convert`. Address 0 throws `TypeError`
+    `from_address: NULL address` for every type (it made a broken instance
+    or an unrelated pointer).
+  - `addressof()` rejects Numbers and BigInts
+    (`addressof() argument must be _ctypes._CData, not int`) and accepts
+    function pointers, as do `byref(f)` and `POINTER(T)(f)`. `pointer(5)`,
+    `pointer(byref(x))` and `byref(byref(x))` raise `TypeError`
+    (`<class 'int'> must have storage info`), and `POINTER({})`,
+    `POINTER(5)` and `POINTER(instance)` raise `TypeError`
+    `'dict' object has no attribute '__name__'` (CPython `AttributeError`).
+    A class that is not a ctypes type (`POINTER(Number)`,
+    `POINTER(class X {})`) raises `TypeError`
+    `<class 'X'> must have storage info`, as CPython's `POINTER(int)`, instead
+    of being taken as a thunk: a thunk is an arrow function or another
+    function that is not a class or a builtin (`POINTER(() => T)`).
+    `POINTER("Name")` is CPython's incomplete pointer type (see Added).
+  - A subclass of a pointer type without its own `_type_`
+    (`class A extends POINTER(c_ulong) {}`) cannot be instantiated: `TypeError`
+    `Cannot create instance: has no _type_`, as in CPython (it created an
+    `LP_c_ulong`).
+  - `delete p[i]` and `delete p.contents` throw `TypeError`
+    `Pointer does not support item deletion`, as in CPython (they were
+    silently ignored).
+  - `from_buffer()` / `from_buffer_copy()` errors use CPython's messages,
+    without the `from_buffer:` prefix: `RangeError`
+    `offset cannot be negative` and
+    `Buffer size too small (2 instead of at least 4 bytes)`, `TypeError`
+    `memoryview: a bytes-like object is required, not 'int'`
+    (`from_buffer`) and `a bytes-like object is required, not 'int'`
+    (`from_buffer_copy`).
+  - `writeValue(buf, StructClass, value)` with a value that is not an
+    instance throws `TypeError` `expected S instance, got bytes` (a Buffer
+    was copied as bytes; `null` and numbers were ignored). `in_dll()` of a
+    missing symbol throws `RangeError` `symbol 'x' not found` (CPython's
+    `ValueError` text); a name that is not a string throws `TypeError`
+    `in_dll() argument 2 must be str, not int` (a number was looked up as an
+    ordinal), one with a NUL `RangeError` `embedded null character`.
+- **Structures, unions and arrays**:
+  - `Union` is no longer a subclass of `Structure` (CPython parity):
+    `unionInstance instanceof Structure` is now false. Both classes derive
+    from a shared internal base.
+  - `new S(buffer)` no longer wraps the Buffer: like CPython it is a
+    positional initializer of the first field (for example `S(b'abcd')`
+    copies into a `c_char * 4` field). Use `S.from_buffer(buf)` or
+    `S.create(buf)` to view existing memory.
+  - Nested Structure/Union fields and struct array elements accept only an
+    instance of the field type, a tuple (JS Array) or a plain object of field
+    values (Node extension). Raw Buffers, ctypes arrays, scalars and other
+    values throw `TypeError` with CPython messages instead of being copied as
+    raw bytes.
+  - Array fields and elements of arrays of arrays accept only the same array
+    type (including byte order) or a tuple. Raw Buffers, Structure instances
+    and arrays of another element type or byte order throw `TypeError`.
+  - A `c_char * n` field, its initializer and the `.value` of a `c_char`
+    array take bytes (a Buffer or a `Uint8Array`) or a string, as CPython.
+    Array instances, `create_string_buffer()`, other typed arrays, `DataView`,
+    JS arrays, numbers and `null` throw `TypeError`
+    (`expected bytes, Int16Array found`; for `.value`
+    `bytes expected instead of Int16Array instance`) instead of being written
+    as decimal text (`"1,2"`). `.raw` takes any typed array or `DataView` as
+    bytes and rejects other values
+    (`a bytes-like object is required, not 'list'`). A `c_wchar * n` field
+    and the `.value` of a `c_wchar` array take only a string
+    (`unicode string expected instead of int instance`) instead of converting
+    other values with `String()`. A `c_char * n` field stores the bytes up to
+    the first NUL, plus a NUL when there is room (CPython `strlen`). The
+    `.value` setter of a `c_char` array rejects ctypes instances and
+    `byref()` (`bytes expected instead of _ctypes.CArgObject instance`);
+    `.raw` takes the memory of a ctypes instance and rejects `byref()`
+    (`a bytes-like object is required, not '_ctypes.CArgObject'`).
+  - `create_unicode_buffer().value` takes only a string
+    (`unicode string expected instead of bytes instance`).
+  - `create_string_buffer()` / `create_unicode_buffer()` check `init` and
+    `size` as CPython: a negative size throws `RangeError`
+    `Array length must be >= 0, not -1`, a non-integer size `TypeError`
+    `can't multiply sequence by non-int of type 'float'`, a `null` size is
+    the computed one, an integer `init` ignores `size`, and an unsupported
+    `init` throws `TypeError`. The `.value` / `.raw` setters of
+    `create_string_buffer()` throw `TypeError`
+    `bytes expected instead of int instance` /
+    `a bytes-like object is required, not 'int'`.
+  - `_fields_` is validated as CPython: a malformed entry throws `RangeError`
+    `_fields_ must be a sequence of (name, C type) pairs or (name, C type, bit size) triples`
+    (was `TypeError`), a ctypes instance as type `TypeError`
+    `type of field 'a' must be a C type`, a non-type value such as `5`
+    `TypeError` `this type has no size`, and `_fields_` `null` / `5`
+    `TypeError` `'NoneType' object is not iterable` /
+    `'int' object is not iterable`. A bad `_pack_` throws `RangeError`
+    (`_pack_ must be a non-negative integer`), a non-number `_align_`
+    `TypeError`; the layout attributes are checked before the fields, and a
+    byte-swapped structure checks the byte order of every field first.
+    Bit-field widths accept BigInts and booleans; a non-integer width throws
+    `TypeError` `an integer is required`. A bit field of an explicitly
+    swapped type (`c_uint16.__ctype_be__`) keeps its byte order.
+  - `_fields_ is final` is an `AttributeError`, as in CPython (was
+    `TypeError`). A class is final after `S._fields_ = [...]` and after its
+    first use (instantiation, `from_buffer()` and the other factories, use as
+    a field type), and materializing a subclass finalizes its bases (a
+    later `Base._fields_ = [...]` throws; it was accepted). As CPython,
+    `sizeof()` of a class without `_fields_` does not finalize it. A class
+    declared with `static _fields_` is finalized when it is first used.
+  - A class that declares `_abstract_` (`static _abstract_ = true`; any
+    value, as in CPython) cannot be used: construction,
+    `from_buffer()`, `from_buffer_copy()`, `from_address()` and `in_dll()`
+    throw `TypeError` `abstract class`, as in CPython (it was instantiable).
+    So do the `Structure`, `Union` and `SimpleCData` bases themselves
+    (`Structure.from_buffer(buf)` returned an instance;
+    `SimpleCData.from_param(42)` threw an unrelated error).
+  - A structure or union that contains itself (`R._fields_ = [["r", R]]`)
+    throws `AttributeError` `Structure or union cannot contain itself` when
+    it is materialized, instead of `RangeError`
+    `Maximum call stack size exceeded`.
+  - `_anonymous_` must be a sequence (`TypeError`
+    `_anonymous_ must be a sequence` for `_anonymous_ = 42`, which was
+    accepted); a string is the sequence of its characters, as in CPython.
+  - An array type larger than `Number.MAX_SAFE_INTEGER` (2\*\*53 - 1) bytes
+    throws `RangeError` `array too large` (CPython `OverflowError`), instead of
+    reporting an inexact size.
+  - `delete arr.value` of a ctypes `c_char` / `c_wchar` array throws
+    `TypeError` `can't delete attribute` and `delete arr.raw` `TypeError`
+    `cannot delete attribute` (CPython `AttributeError`), instead of being
+    silently ignored.
+  - `struct()` / `union()` `get()` / `set()` of an unknown field throw
+    `AttributeError` `Unknown field: x` (was `Error`).
+  - The `CField.type` of a function-pointer field is the prototype itself.
+  - Array constructors with more initializers than elements, and element
+    writes outside the array (negative indexes included), throw `RangeError`
+    `invalid index` (CPython `IndexError` with the same message; CPython wraps
+    a negative index).
+  - Byte-swapped array types are named after the swapped element type, as in
+    CPython: an array field of a `BigEndianStructure` is `c_int32_be_Array_3`
+    on a little-endian host, so `incompatible types` errors tell the two
+    apart. Its `_type_` is the swapped element type (`c_int32_be`), and the
+    field accepts instances of the swapped array type.
+  - A `CFUNCTYPE` field rejects `null` (`TypeError`
+    `expected CFunctionType instance, got NoneType`), as in CPython.
+  - `POINTER(T)` struct/union fields, `POINTER` array elements and `pp[i]`
+    reject Numbers, BigInts, Buffers, `byref()` and objects with
+    `_as_parameter_` (`TypeError` `expected LP_T instance, got CArgObject`),
+    with Python type names (`int`, `bool`, `dict`). Function-pointer fields
+    reject data pointers and integers.
+  - `BigEndianStructure` / `BigEndianUnion`, and `struct()` / `union()` with
+    `swapped: true`, reject field types without a big-endian form (pointers,
+    `CFUNCTYPE`, `c_void_p`, `c_char_p`, `c_wchar_p`, `c_wchar`, arrays of
+    these, and custom types without big-endian accessors): `TypeError`
+    `This type does not support other endian: <class 'ctypes.c_void_p'>`.
+  - A field promoted through `_anonymous_` replaces an outer field of the
+    same name (CPython `MakeAnonFields` semantics), both on the class and on
+    instances; the fields are promoted in `_anonymous_` order (the last listed
+    field wins a name, it was the last declared one), and fields of
+    nested anonymous structures are not class attributes of the outer class.
+    An `_anonymous_` field that is not a structure or union throws
+    `AttributeError` `type object 'c_int32' has no attribute '_fields_'`
+    (was `TypeError`), also when an earlier promotion replaced it with a
+    field of a simple type.
+  - Layout `ValueError` cases throw `RangeError` with CPython messages:
+    unknown `_layout_`, `_pack_` with `gcc-sysv`, invalid bit-field width
+    (`number of bits invalid for bit field ...`).
+  - Native `StructType` / `ArrayType`: memory given for a nested struct
+    field, a struct array element or a whole array must be exactly the
+    aggregate size; shorter or longer Buffers/views throw `TypeError`
+    (`<what> requires exactly N bytes, got M`) instead of being partially
+    copied, zero-filled or truncated.
+  - Removed the undocumented `Structure.createRaw`, `struct().createRaw`,
+    `Structure.createArray`, `Structure.updateArray` and the instance
+    methods `getFloat64Array`, `getInt32Array`, `getBufferSlice`,
+    `setFields`, `syncFromObject` and `withBulkUpdate` (also on `Union`
+    instances where they existed). Use field assignment, `from_buffer()` /
+    `from_buffer_copy()` and arrays of structures (`array(Point, n)`) instead.
+- **Libraries and functions**:
+  - The `.pointer` of a released `callback()` / `threadSafeCallback()` throws
+    `Callback has been released` / `ThreadSafeCallback has been released`
+    (it returned the freed trampoline address), and passing a released
+    callback, or a `CFUNCTYPE` instance over it, as an argument throws instead
+    of passing that address. Migration: read `.pointer` before `release()`
+    only if the C side no longer uses it, or keep the callback alive.
+  - `CDLL` / `WinDLL` / `OleDLL` attribute access looks the symbol up, as
+    CPython does: a missing export throws `AttributeError` on access, not at
+    the first call, with CPython's message: `function 'name' not found` on
+    Windows, the `dlerror()` text on Linux and macOS.
+    `name in lib` is true for resolvable exports. Dunder names and JS protocol
+    probes (`then`, `toJSON`, `asymmetricMatch`, `$$typeof`, `nodeType`,
+    `inspect`, module interop `__esModule` / `default`, Vue `__v_isRef` /
+    `__v_skip` / …) return `undefined`.
+  - `CDLL._name` is the name given to the constructor (`null` for
+    `CDLL(null)` and `CDLL(null, { handle })`), and `_handle` no longer
+    changes after `close()`.
+  - On Windows, `CDLL(null)` / `WinDLL(null)` / `OleDLL(null)` without a
+    `handle` throw `TypeError`
+    `LoadLibrary() argument 1 must be str, not None`, as CPython does (they
+    opened the main executable). Linux and macOS still open the program.
+    `CDLL("")` throws `Error` `[WinError 87] <system text>` (`winerror` 87)
+    on Windows, as CPython (it loaded the main executable too), and a
+    library that cannot be found throws CPython's message
+    `Could not find module 'x.dll' (or one of its dependencies). Try using the full path with constructor syntax.`
+    with `errno` 2.
+  - `fn.argtypes` / `fn.restype` assignments are validated with CPython's
+    messages (`item 1 in _argtypes_ has no from_param method`,
+    `_argtypes_ must be a sequence of types`,
+    `restype must be a type, a callable, or None`), and a failed assignment
+    keeps the previous value. `CType` numbers are still accepted (Node API).
+    Assigning `errcheck` a value that is not a function or `null` throws
+    `TypeError` `the errcheck attribute must be callable` (was
+    `errcheck must be a function or null`). An `errcheck` that returns its
+    own `args` array returns the call result, as CPython's `_build_result`,
+    instead of the array.
+  - Assigning `restype` or `argtypes` on a function returned by `CDLL.func()`,
+    on a `CFUNCTYPE` / `WINFUNCTYPE` instance or on a `paramflags` function
+    throws `TypeError` (it was silently ignored). They are readable getters;
+    use the library attribute or a prototype with the new signature. CPython
+    lets a function pointer instance change them: see
+    [Python ctypes parity](guides/python.md#differences).
+  - `OleDLL` functions check the `HRESULT` whatever their ctypes `restype`
+    (CPython `FUNCFLAG_HRESULT`): after `fn.restype = c_int32`, a negative
+    result still raises `[WinError N]`, and a result that is not an integer
+    (`c_double`, a structure, a pointer) raises `TypeError` with CPython's
+    type name (`'float' object cannot be interpreted as an integer`; `bytes`,
+    `str`, the array type name, `LP_c_int32` / `CFunctionType` for a NULL
+    pointer or function pointer rather than `NoneType`). A `c_bool` result is
+    checked and returned as `0` / `1`, and a result of a SimpleCData
+    subclass restype raises `TypeError` naming the class
+    (`'MyInt' object cannot be interpreted as an integer`). A plain JS
+    function `restype` is not a ctypes type: its result is returned unchecked,
+    as in CPython. A restype class with its own `_check_retval_` replaces the
+    HRESULT check, as in CPython.
+  - `lib.get_last_error()` / `lib.get_errno()` return the thread's
+    ctypes-private copy, the same value as `get_last_error()` /
+    `get_errno()`, not a per-library value. As in 2.x they throw `Error`
+    `Library was not opened with use_last_error: true` (`use_errno: true`)
+    when the library was opened without that flag.
+  - `prototype([name, lib])` and `prototype([name, lib], paramflags)` no
+    longer inherit the library's `use_errno` / `use_last_error`; only the
+    prototype's own flags apply, as in CPython.
+  - `CFUNCTYPE` / `WINFUNCTYPE` factories validate their arguments like
+    CPython: `(int, non-str)` raises `argument 2 must be str, not ...`, bad
+    `paramflags` raise `paramflags must be a tuple or None`, a function with
+    extra arguments raises `TypeError`, and BigInt or negative COM indexes are
+    accepted.
+  - At most 1024 arguments, as CPython's `CTYPES_MAX_ARGCOUNT`: more
+    `argtypes` raise `ArgumentError`
+    `_argtypes_ has too many arguments (1025), maximum is 1024` when the
+    prototype is created or `argtypes` is assigned, and a call with more
+    arguments `ArgumentError` `too many arguments (1025), maximum is 1024`
+    (`callAsync()` / `callOn()` reject); they were accepted. A COM method
+    prototype with 1024 `argtypes` fails when it is created (its `this`
+    makes 1025), where CPython fails at the call.
+  - COM method prototypes (`prototype(vtblIndex, name[, paramflags[, iid]])`)
+    are Windows-only, as in CPython. The first argument must be a ctypes
+    instance whose first pointer is the interface pointer (`pointer(obj)`,
+    `c_void_p`, a Structure, `create_string_buffer()`). Numbers, BigInts,
+    `null` and `byref()` raise `TypeError` instead of being used as raw
+    addresses, and a Structure or Buffer `this` now means the pointer it
+    holds, not its own address.
+  - `callback()`, `threadSafeCallback()` and `CFUNCTYPE` callbacks raise
+    `TypeError('invalid result type for callback function')` when the
+    restype is a plain JS function or class that is not a ctypes type, or a
+    `POINTER(T)` / `CFUNCTYPE` type (CPython has no setfunc for them; C would
+    get memory nothing keeps alive): return `c_void_p` and an address. A
+    callable restype is still supported for foreign functions.
+  - Callback results for `c_char_p`, `c_wchar_p` and `c_void_p` restypes
+    (also the raw `CType.STRING` / `CType.WSTRING` / `CType.POINTER`) follow
+    CPython's setfunc: `null`, an integer address, a boolean, a JS string
+    (`c_char_p` / `c_wchar_p`) or, for `c_char_p`, a Buffer, which is copied
+    and kept for the process lifetime with a
+    `RuntimeWarning: memory leak in callback function.`. TypedArrays,
+    DataViews, `create_string_buffer()` and other ctypes instances raise
+    `TypeError` (`bytes or integer address expected instead of X instance`)
+    instead of passing the address of memory the garbage collector can
+    free; so does `byref()`, and messages use Python type names
+    (`_ctypes.CArgObject`).
+  - A callback that returns a C-data instance for a numeric result raises
+    `TypeError` (`'c_int32' object cannot be interpreted as an integer`,
+    `must be real number, not c_int32`), reported as unraisable with the
+    result `0`, as CPython; a `c_bool` result still uses the truth value.
+  - A callback argument declared as a `CFUNCTYPE` prototype is a callable
+    instance of that prototype (was a BigInt address).
+  - Prototype instances (callbacks, `Prototype(address)`, `cast(x, P)`) are
+    `instanceof Prototype` with `x.constructor === Prototype`; the prototype
+    class is named `CFunctionType` (arrays of it `CFunctionType_Array_N`).
+  - `CFUNCTYPE` / `WINFUNCTYPE` callbacks with `use_errno` / `use_last_error`
+    swap `errno` / the last error with the ctypes-private slot around the
+    JavaScript function, as CPython's `_CallPythonObject`. On entry, C code
+    called by the callback sees the private value in `errno` /
+    `GetLastError()`, while `get_errno()` / `get_last_error()` return the
+    value the C caller had set. On exit the two are swapped back: a value
+    stored with `set_errno()` / `set_last_error()` in the callback is what the
+    C caller sees in `errno` / `GetLastError()`.
+  - On Windows, importing node-ctypes loads `kernel32.dll` and reads the
+    thread's last error once, so that the first `GetLastError()` /
+    `WinError()` call does not overwrite it with its own lazy setup.
+- **Errors and platform**:
+  - `GetLastError()` and `SetLastError()` read and write the system thread
+    error (kernel32), as `ctypes.GetLastError` does, and are Windows-only
+    (they throw elsewhere). Use `get_last_error()` / `set_last_error()` for
+    the private ctypes slot. `SetLastError()` returns `undefined`.
+  - The last error is a signed C `int`, as in CPython: `GetLastError()`,
+    `get_last_error()` and `lib.get_last_error()` read `0x80070005` as
+    `-2147024891` (was `2147942405`) and `0xdeadbeef` as `-559038737`.
+  - `set_errno(v)` / `set_last_error(v)` check their argument as CPython:
+    exactly one argument (`TypeError`
+    `function takes exactly 1 argument (N given)`), an integer Number, BigInt
+    or boolean in the C `int` range. Out of range is a `RangeError`
+    (`Python int too large to convert to C long` on Windows;
+    `signed integer is greater than maximum` /
+    `signed integer is less than minimum` elsewhere), a non-integer a
+    `TypeError` (`'float' object cannot be interpreted as an integer`);
+    values were silently wrapped or truncated and a missing argument ignored.
+    Both still return the previous value. Pass an HRESULT-style code signed:
+    `set_last_error(0x80070005 | 0)`.
+  - `WinError()` and `FormatError()` with no code use the system
+    `GetLastError()` instead of the private ctypes slot, read signed: an
+    HRESULT-style last error works (after `SetLastError(0x80070005)`,
+    `WinError().winerror` is `-2147024891` and its `errno` `13`).
+  - `WinError(code)` / `FormatError(code)` read the code as a C `long`, as
+    CPython: a code outside the signed 32-bit range (an unsigned `HRESULT`
+    such as `0x8000500d`) raises `RangeError`
+    `Python int too large to convert to C long` instead of formatting
+    `[WinError 2147504141]`; pass the signed value (`0x8000500d | 0`).
+    `FormatError()` rejects a fractional code with `TypeError`, and `null`
+    with `TypeError` `'NoneType' object cannot be interpreted as an integer`.
+    As in CPython, `FormatError(0)` formats `GetLastError()`, `WinError(0)`
+    keeps `winerror` `0` with the text of `GetLastError()`, and the
+    `filename` of a `WinError(n)` is `null`.
+  - A negative `HRESULT` raises an error shaped like CPython's `OSError`:
+    message `[WinError <signed>] <system text>`, `strerror` is the
+    FormatMessage text without trailing dots (or `Windows Error 0x%x`), with
+    `errno`, `filename` `null` and signed `winerror` / `hresult`. The former
+    `<Loader> name failed with HRESULT 0x..` text is in `error.function`.
+  - `find_library()` on Windows matches CPython 3.14: it searches `PATH`
+    only and returns the full path found, or `null`. `find_library('c' / 'm'
+/ 'ssl' / 'crypt')` returns `null`; the `msvcrt` / `schannel` /
+    `advapi32` aliases were removed. A missing library returns `null` on
+    every platform.
+- **Conversion errors and `from_param`** (CPython 3.14):
+  - A `from_param` result for a `POINTER(T)`, array or `c_void_p` parameter
+    is passed without the argument type check, as CPython: an integer is the
+    address, `null` NULL, a JS string a `wchar_t *` (a UTF-8 `char *` for a
+    `POINTER(c_char)` parameter), an instance, `byref()`, a Buffer or an
+    `_as_parameter_` object its address or value; other results raise
+    `ArgumentError`
+    `argument N: TypeError: Don't know how to convert parameter N`, and an
+    integer that does not fit a pointer `ArgumentError`
+    `argument N: OverflowError: int too long to convert` (it was passed as
+    NULL).
+  - Error messages name rejected values with Python type names: `NoneType`,
+    `int`, `float`, `str`, `bool`, `list`, `dict`, `bytes`, `function`,
+    `CFunctionType` / `_FuncPtr` for function pointers, the ctypes type for
+    C data (previously `null`, `number`, `string`, `Array`, `Object`,
+    `Buffer`, `Uint8Array`, `Function`, …): argument conversions, struct /
+    union / array field and element assignments (`expected P instance, got
+int`), `from_param`, SimpleCData constructors (`not bytes of length 2`;
+    `new c_wchar(1.5)`: `a unicode character expected, not instance of float`).
+    Array parameters are named `c_int32_Array_3` (was `c_int32 * 3`), and
+    `byref()` of another type `pointer to c_float`.
+    - `c_wchar` takes only a one-character string, as CPython: a number (a code
+      point) is a `TypeError` `a unicode character expected, not instance of int`
+      in the constructor, `.value`, `from_param`, struct / union fields, array
+      elements and `POINTER(c_wchar)` items, an `ArgumentError` for `c_wchar`
+      parameters (sync and async) and an unraisable error for a callback result.
+      Migration: `new c_wchar(0x4e2d)` becomes `new c_wchar("中")` (or
+      `String.fromCodePoint(0x4e2d)`).
+  - Too many initializers for an array field or element
+    (`S({ arr: [1, 2, 3, 4] })`, `s.arr = [...]`, `ARRAY(Int3, 2)([1, 2, 3, 4])`)
+    raise `RangeError` `invalid index`, as the other array paths (was
+    `Array too long (4, maximum length 3)`).
+  - `ARRAY(T, n).from_param()` and array parameters accept `byref()` of a `T`
+    instance and a `create_string_buffer()` / `create_unicode_buffer()` of the
+    same element type and length; `byref()` of another type and a character
+    buffer of another kind or length are rejected (were passed as raw memory).
+  - `POINTER(c_char)` / `POINTER(c_wchar)` convert as `c_char_p` /
+    `c_wchar_p.from_param` (CPython binds them): `from_param` accepts bytes and
+    `c_char_p` instances, and a `c_char` / `c_wchar` instance (not `byref()`
+    of one) is rejected, also as an argument, with
+    `'c_char' object cannot be interpreted as ctypes.c_char_p`.
+    `c_char_p` / `c_wchar_p` accept `byref()` of a `c_char` / `c_wchar`.
+    A JS string given to a `POINTER(c_char)` parameter is passed as a
+    NUL-terminated UTF-8 `char *` (it was a `wchar_t *`), as for `c_char_p`
+    (CPython raises `TypeError`), and an `_as_parameter_` of `null` is NULL.
+  - `POINTER(T).from_param()` and `ARRAY(T, n).from_param()` resolve
+    `_as_parameter_` as CPython's `CDataType_from_param`: only an instance or a
+    `byref()` of a `T` instance is accepted through it (an array is rejected).
+  - `c_void_p.from_param()` accepts function pointers (CFUNCTYPE instances,
+    library functions). Integer, float and character parameters reject
+    function pointers (`'CFunctionType' object cannot be interpreted as an
+integer`) instead of passing their address.
+  - `wintypes.VARIANT_BOOL` has no `__ctype_be__` / `__ctype_le__` (now
+    `undefined`) and is rejected in a `BigEndianStructure`, as CPython.
+- **Typings**:
+  - `callback()` / `threadSafeCallback()` no longer accept `POINTER(T)` or
+    `CFUNCTYPE` restypes, and a `c_char_p` / `c_wchar_p` / `c_void_p`
+    callback is typed to return what the runtime accepts (a string, a Buffer
+    for `c_char_p`, an integer address, a boolean or `null`), not a ctypes
+    instance.
+  - `wintypes.VARIANT_BOOL.__ctype_be__` / `__ctype_le__` are typed
+    `undefined`.
+  - Field, element and parameter types follow the runtime setters:
+    `POINTER(T)` fields, array elements and `p.contents` of a pointer to a
+    pointer take a pointer of the pointee type (`p.contents` no `null`),
+    fields and elements also an array or `null`, not a BigInt address, a
+    Buffer or a `{ _buffer }` object; `CFUNCTYPE` fields and elements take an
+    instance of the prototype, not `null` or an address; nested `struct()`
+    fields and parameters take the definition's field values (unknown keys
+    are errors), a tuple or a `create()` result, not `{ _buffer }`; nested
+    Structure-class fields and elements take an instance, field values or a
+    tuple, not a Buffer; numeric array fields take a tuple or an array
+    instance, not a Buffer; `c_char` array fields take bytes or a string, not
+    a JS array; `c_wchar` array fields only a string; bit fields a Number or
+    BigInt. `POINTER(T)` parameters no longer accept a Number or BigInt
+    address. `POINTER(T).create(address)`, `P()` (NULL function pointer) and
+    BigInt values for `set_errno()` / `set_last_error()` are typed.
+  - `CFUNCTYPE` parameters take an instance of a prototype, not `null` or a
+    Number/BigInt address; structure-by-value parameters take an instance or
+    field values, not a Buffer or a positional array. `StructDef.create()`
+    returns a branded `StructBuffer`, which `struct()` fields and elements
+    require instead of any Buffer; `byref()` returns `CArgObject<Tag>`, and
+    `POINTER(T).contents` the instance type of `T`. `alignment()` of a Buffer
+    or typed array is a type error; `set_errno()` / `set_last_error()` take
+    booleans.
+  - New typings: `lib.__getitem__(ordinal)` (Number, BigInt or boolean),
+    `fn.__name__` on library functions, `in_dll()` of `CFUNCTYPE` prototypes,
+    array types and `POINTER(T)`, `POINTER(T).from_buffer()` /
+    `from_buffer_copy()` / `from_address()`, BigInt and boolean
+    `from_buffer()` offsets of scalars, arrays and structures, boolean and
+    BigInt `string_at()` / `wstring_at()` sizes, JS string sources of
+    `string_at()` / `wstring_at()` / `memmove()` / `cast()`, BigInt and
+    boolean `memset()` values, and a `null` size for
+    `create_string_buffer()` / `create_unicode_buffer()`.
+  - Typings of the new APIs (see Added): `CField`, `Array`, `c_longdouble`
+    (its `__ctype_be__` / `__ctype_le__` typed `| undefined`: they exist only
+    where it is `c_double`), `CType.LONGDOUBLE`, `util`, `resize()`,
+    `memoryview_at()` (a `MemoryView`, or a `ReadonlyMemoryView` without
+    writes, mutating methods or `buffer`, accepted by `from_buffer_copy()`
+    but not `from_buffer()`), `SetPointerType()`, `POINTER(name)`,
+    `set_type()`, `__pointer_type__`, `_abstract_`, and `_type_` /
+    `_length_` on pointer, array and scalar instances.
+  - `FormatError()` / `WinError()` codes are typed `number | bigint | boolean`
+    (a C `long`, as the runtime accepts); `WinError(true).winerror` is typed
+    `boolean`, as the runtime keeps it (Python keeps `True`).
+
+### Fixed
+
+- **Crashes and use-after-free**:
+  - A detached view, a detached `ArrayBuffer` or a view out of bounds of a
+    shrunk resizable `ArrayBuffer`, passed where memory is taken (a pointer,
+    `c_char_p` or `c_wchar_p` argument, sync or async; `addressof`,
+    `memmove`, `memset`, `readValue` / `writeValue`, `string_at`,
+    `from_buffer`, `cast`, `memoryview_at`), throws `TypeError`
+    `memory of a detached or out-of-bounds ArrayBuffer cannot be used` (an
+    `ArgumentError` for a function argument). It was passed as NULL or as the
+    base address of the buffer: an access violation on Windows, a crash on
+    Linux.
+  - `release()` of a callback while a JavaScript callback is running no
+    longer frees a trampoline that the running C code can still call (for
+    example a `qsort` comparator that releases itself): the closure is freed
+    by garbage collection, and later calls return zero without running
+    JavaScript. A new callback could reuse the freed trampoline and receive
+    the old callback's calls. `release()` inside a running call still does not
+    throw.
+  - `callOn()` with a large structure by value (256 KiB and more) crashed on
+    musl, whose default thread stack is 128 KiB: Executor threads now have an
+    8 MiB stack on every platform, like the libuv threads used by
+    `callAsync()`.
+  - `threadSafeCallback` invocations from other threads while the callback's
+    environment is closing (Executor teardown) return a zero result and
+    record the error
+    `thread-safe callback called while its environment is closing; returned zero`,
+    instead of waiting for the JavaScript thread. This fixes a
+    `worker.terminate()` deadlock when the running call invoked a
+    `threadSafeCallback` more than once. The main thread's environment is
+    closing from the process `'exit'` event on, so `process.exit()` no longer
+    hangs while a worker's `callOn()` call waits for a main-thread
+    `threadSafeCallback`.
+  - Executor teardown no longer leaks the running call (its argument copies,
+    references and library lease) after joining it.
+  - A structure, union or array passed by value to `callAsync()` / `callOn()`
+    is copied before the call, so transferring its Buffer (`transfer()`, a
+    transfer list) while the call runs no longer rejects the promise with
+    `buffer argument: memory was detached (transfer() or a transfer list) ...`.
+  - The check for whether external Buffers are allowed (Electron) no longer
+    wraps one process-wide static byte, shared by every worker environment,
+    in an external Buffer without a finalizer.
+  - Libraries are no longer unloaded when the `CDLL` object is garbage
+    collected, only by `close()`, matching CPython: exported symbol addresses
+    obtained with `symbol()` no longer dangle.
+  - Re-entrant synchronous calls (`src/function_fast.cc`): `SimpleCall`
+    increments `call_depth_` before user getters of inferred variadic
+    arguments run, so a re-entrant call no longer clobbers the outer call's
+    string buffers.
+  - `PointerInstance._sync()` adopts an owner already registered for the
+    updated slot address instead of clearing the keepalive.
+  - `p[i] = c_void_p / c_char_p / c_wchar_p instance` stores the instance's
+    address and keeps its owner alive, as CPython does, instead of
+    re-encoding `.value` and losing the keepalive (use-after-free).
+  - Variadic async object arguments take one reference each; a SimpleCData
+    instance replaced by its value is still retained for the call.
+  - On Windows (MSVC builds, as the published `win32-x64` / `win32-arm64`
+    prebuilds), a fault inside a foreign call (an access violation or another
+    structured exception) throws an `Error`, or rejects the promise of
+    `callAsync()` / `callOn()`, as CPython's `OSError`, instead of killing
+    the process: `exception: access violation reading 0x0000000000000010`
+    (`writing` for a write), `exception: <description>` for other exception
+    codes, or `[WinError N] <system text>` with `winerror` / `errno`. Linux,
+    macOS and MinGW/GCC Windows builds are unchanged (CPython also crashes
+    on POSIX). `string_at()`, `wstring_at()`, `memmove()` and `memset()`
+    (foreign calls in CPython) raise the same error for a bad address,
+    also through a Buffer or an instance over invalid native memory
+    (`T.from_address(16)`); reading a field of such an instance still faults,
+    as in CPython. A long `string_at()` / `wstring_at()` reads its first
+    character before allocating the copy, so a bad address with a large
+    size fails at once without committing gigabytes, and a string longer
+    than a JS string can hold throws `RangeError`
+    `Invalid string length: N units exceed the maximum JS string length`
+    instead of being read (on POSIX it crashed reading past the mapping).
+  - A `c_bool` result is true for any non-zero byte; a function with no
+    arguments aborted V8, and one with one argument could read a wrong value.
+  - Typed variadic and structure arguments still pending from one call can no
+    longer leak into a later call.
+  - `POINTER(T).from_address(address)` no longer reads the pointer slot when
+    it creates the instance (an invalid address such as `16` killed the
+    process; CPython reads it only for `.contents` / `p[i]`). Without
+    external buffers (Electron) every `from_address()` no longer copies the
+    memory at creation either.
+- **Conversions**:
+  - A function pointer passed without `argtypes` (or as a variadic argument),
+    also through an `_as_parameter_` that resolves to a `CFUNCTYPE` instance,
+    is passed as a `void *` (it raised `OverflowError`
+    `int too long to convert`).
+  - Any object with a `from_param` method is a valid `argtypes` item, as in
+    CPython (an adapter instance, not only a ctypes type, was rejected with
+    `TypeError` `Invalid argument type at index 0: ...`): its result is passed
+    as a pointer-sized parameter (see
+    [Python ctypes parity](guides/python.md#differences)).
+  - `c_int` and `c_long` arrays of the same size (where `long` is 32-bit) are
+    interchangeable as array parameters.
+  - A Buffer given to a declared `c_char_p` parameter without a trailing NUL
+    is passed as a NUL-terminated copy (Python `bytes` are NUL-terminated),
+    and an empty Buffer is a valid non-NULL pointer for `c_char_p` and
+    `c_void_p` parameters (it was NULL). The same applies to a byte view
+    returned by the `from_param` of a `c_char_p` / `c_wchar_p` subclass (a
+    wide NUL for `c_wchar_p`): C read past its end.
+  - Where `wchar_t` is 16-bit, a character outside the BMP for a `c_wchar`
+    parameter raises CPython's
+    `argument 1: TypeError: the string '\U0001f600' cannot be converted to a single wchar_t character`
+    (was `a unicode character expected, not a string of length 2`).
+  - `POINTER(c_char)` / `POINTER(c_wchar)` slices are strings, and
+    `p[i] = x` of C data of another type throws `TypeError`
+    `incompatible types, c_double instance instead of c_int32 instance`.
+    `POINTER(POINTER(T)).from_param(pointer(x))` returns a reference, and a
+    `POINTER(c_char * 4)` element accepts a `create_string_buffer(..., 4)`.
+  - `from_param(undefined)` behaves as `from_param(null)`, the default
+    `from_param` no longer unwraps the `_as_parameter_` of callback wrappers,
+    `wintypes.VARIANT_BOOL._type_` is `"v"`, `CFUNCTYPE(...)([name, lib])`
+    of a missing export throws `AttributeError` `function 'name' not found`,
+    and `CFUNCTYPE(5, null)` throws CPython's `TypeError`
+    (`item 1 in _argtypes_ has no from_param method`).
+  - `c_bool` arguments and native `c_bool` fields treat `NaN` as true
+    (Python truthiness), on the native entry, generic call and `callAsync()`.
+  - Where `long` is 32-bit, `c_long.from_param(c_int(5))` and
+    `DWORD.from_param(UINT(5))` return the instance, and
+    `c_long.__ctype_be__` is `c_int.__ctype_be__` (one class), as CPython.
+  - Callbacks whose `argtypes` or `restype` are `__ctype_be__` types receive
+    and return byte-swapped values, as CPython.
+  - `DataView` is accepted wherever JS memory is (pointer/string fields and
+    arguments, struct-by-value bytes) instead of failing with
+    `Invalid argument`.
+  - By-value struct/union argument errors from the addon read
+    `argument N: TypeError: expected structure|union instance instead of <type>`.
+  - Unconvertible variadic objects raise `ArgumentError`
+    `argument N: TypeError: Don't know how to convert parameter N`.
+  - `pointer(Buffer)` is `POINTER(c_void_p)` again for every Buffer length
+    (buffers shorter than a pointer had become char arrays), so it is
+    accepted by `POINTER(c_void_p)` parameters, and `pointer()` of
+    `create_string_buffer()` / `create_unicode_buffer()` points to an array
+    of their own length.
+  - `POINTER(T * n)[i]` accepts an instance of the array type (byte copy with
+    references) or a JS array (Python tuple). Other values raise
+    `expected <Array> instance` / `incompatible types` TypeErrors.
+    `writeValue` supports array types, and `readValue` / `writeValue` errors
+    name the type.
+  - `readValue()` / `writeValue()` offsets must be non-negative safe integer
+    Numbers: `NaN`, `Infinity`, fractions, negative and unsafe values raise
+    `RangeError` `offset must be a non-negative safe integer (got 1.5)`, other
+    types `TypeError` `offset must be a number, not string`. `NaN`,
+    `Infinity` and fractions were truncated (`readValue(address, c_int32, NaN)`
+    read at offset 0, `writeValue(buf, Pair, value, 1.5)` wrote at offset 1),
+    and a string offset was a `RangeError`.
+  - `addressof()` of a `DataView` returns the address of its first byte
+    (`addressof(new DataView(ab, 4, 8)) === addressof(ab) + 4n`); it threw
+    `TypeError` `memmove: addressOf must be a Buffer or an address`.
+  - The result conversion of `callAsync()` / `callOn()` and of the generic
+    call path reads `c_long`, `c_ulong`, `c_size_t` and `c_ssize_t` with
+    their C width, as the direct paths do, instead of always reading 64 bits
+    (wrong where `long` / `size_t` are 32-bit).
+  - Integer results narrower than the ABI word (`c_int8` to `c_int32` and
+    their unsigned forms, `c_bool`, `c_char`, `c_wchar`, and `c_long` /
+    `c_size_t` where they are 32-bit) are read from the complete `ffi_arg`
+    slot libffi and the direct invokers widen them to, on every native
+    conversion path (synchronous, fast entries, `callAsync()` / `callOn()`,
+    `errcheck`). On a big-endian host (e.g. Linux s390x, not among the
+    supported platforms) they read the high bytes of the slot: `0` or `-1`
+    instead of the result. Little-endian hosts are unchanged.
+  - `PointerInstance.set()` accepts array instances and pointers created
+    from an address.
+  - `CFUNCTYPE` / `WINFUNCTYPE` prototypes create NULL function pointers, as
+    CPython: `P()`, `P(0)`, `cast(null, P)` and `cast(0, P)` return a function
+    whose `address` is `0n` (`P(0)` threw
+    `Function pointer is NULL - cannot call invalid function`, the others a
+    `TypeError`). Calling it throws `Error`
+    `exception: access violation writing 0x0000000000000000` (CPython's
+    `OSError` on Windows), or rejects for `callAsync()` / `callOn()`.
+    `P(null)` is still a `TypeError`, as in CPython.
+- **Structures and arrays**:
+  - Tuple and plain-object assignments to nested struct/array fields are
+    atomic: a failing element leaves the field unchanged.
+  - A bound class or a `Proxy` of a class assigned as `restype` is
+    constructed with `new` too.
+  - The positional `Structure` constructor includes `_anonymous_` fields and
+    nested tuple initializers, and type-checks nested struct/array values.
+  - `_anonymous_` may name a field inherited from a base class. A name that
+    is not a field throws an `AttributeError`-named error instead of a
+    generic `Error`.
+  - `defineStruct()` / `defineUnion()` honor the `pack`, `packed`, `align`,
+    `layout` and `swapped` options.
+  - `util.inspect` / `console.log` work on `struct()` / `union()` instances,
+    their array fields and arrays of them. Array `wrap()` and `from_buffer`
+    no longer add a property to the caller's Buffer.
+  - `bitfield()` errors name `struct()` / `union()` definitions (`struct` /
+    `union`) instead of `[object Object]`, and reject structure, pointer and
+    array types.
+  - Writes outside an array field of a structure received by a callback
+    throw `RangeError`.
+  - A zero-length view at the end of a pooled Buffer (`Buffer.from()`,
+    `Buffer.allocUnsafe()`) covers only its own bytes in pointer bounds
+    checks, not the start of the adjacent Buffer.
+- **Libraries**:
+  - `CDLL` is no longer a thenable: `await new CDLL(...)` and
+    `JSON.stringify(lib)` work.
+  - `CDLL(name, { handle: 0 | 0n })` is accepted as in CPython (glibc
+    `RTLD_DEFAULT` is 0); only `null` or `undefined` mean "load by name". A
+    negative Number or BigInt handle is masked to the pointer width (glibc
+    `RTLD_NEXT` is `-1`), and `_handle` is the value given, with its sign
+    (`-1n`, as CPython's `_handle == -1`); without an explicit handle
+    `_handle` is the loaded module handle. A handle outside the pointer range
+    throws `RangeError`
+    `could not convert the _handle attribute to a pointer`, a non-integer
+    Number `RangeError` `Library handle must be a valid safe integer`.
+  - `CDLL` rejects library paths with an embedded NUL character with
+    `RangeError` `embedded null character` (Windows) /
+    `embedded null byte` (Linux, macOS), CPython's `ValueError`, instead of
+    trying to load the name.
+  - A JS class assigned as `restype` is constructed with `new` on sync, async
+    and prototype calls, as CPython calls a class restype. This includes
+    built-in classes (`Uint8Array`), bound classes and `Proxy` wrappers.
+  - COM methods: a NULL interface, a missing vtable and a missing `this`
+    raise `RangeError` (CPython `ValueError`) with CPython's messages.
+    `callAsync()` / `callOn()` reject instead of throwing synchronously, and
+    keep `this` alive until the promise settles. `errcheck` receives the
+    method itself and the arguments without `this`.
+- **Windows**:
+  - The addon links the Universal CRT dynamically (vcruntime stays static, no
+    VC++ redistributable needed), so `use_errno` / `get_errno` see `errno`
+    set by `ucrtbase.dll` and `/MD` DLLs, as in CPython. The addon now imports
+    `api-ms-win-crt-*`, which ships with Windows 10 and later.
+    `test_use_errno` runs on Windows.
+  - `FormatError()` / `WinError()` strip all trailing whitespace from system
+    messages, as CPython does, and `FormatError` returns `<no description>`
+    for unknown codes.
+  - `wintypes` gains the CPython 3.14 names `HRESULT`, `HFILE`, `HDROP`,
+    `HCONV`, `HCONVLIST`, `HDDEDATA`, `HSZ`, and lists `HCURSOR` with the
+    handle types.
+  - `GetLastError()` returns the value left by the previous foreign call even
+    when JavaScript or the garbage collector runs in between.
+- **Build**: 32-bit ARM/x86 Node on a 64-bit Linux kernel (`NODE_ARCH` `arm`
+  / `ia32`, or a 4-byte pointer compiler) selects the 32-bit libffi port
+  instead of aarch64/x86_64. The root `CMakeLists.txt` forwards the detected
+  target architecture to `libffi_cmake` (`CMAKE_VS_PLATFORM_NAME`,
+  `CMAKE_OSX_ARCHITECTURES`, `NODE_ARCH`).
+
+### Added
+
+- `CDLL.prototype.__getitem__(name)`, CPython's `lib[name]`: a new function
+  for the C export `name`, even when a library member (`close`, `func`,
+  `symbol`, …) has the same name. On Windows an integer (Number, BigInt or
+  boolean, masked to 16 bits) looks up an export by ordinal
+  (`function ordinal N not found` when missing); other values throw
+  `TypeError` `function name must be string, bytes object or integer`.
+  Functions read from a library have `__name__` (not ordinal lookups).
+- `in_dll(lib, name)` on `CFUNCTYPE` / `WINFUNCTYPE` prototypes (the stored
+  function pointer, read once) and on array types, and CPython's
+  `POINTER(T).from_buffer()` / `from_buffer_copy()` / `from_address()` /
+  `in_dll()`, whose memory is the pointer slot itself (unlike the Node
+  `fromBuffer()` / `fromAddress()`, which point to that memory).
+- `from_buffer()` / `from_buffer_copy()` of scalar and array types (and
+  structures) accept BigInt and boolean offsets; array types use the
+  structure messages (`offset cannot be negative`,
+  `Buffer size too small (4 instead of at least 8 bytes)`).
+- `CDLL(name, { handle })` wraps an existing OS module handle without taking
+  ownership, and `CDLL` exposes `_name` / `_handle`.
+- `CFUNCTYPE` / `WINFUNCTYPE` accept `{ use_errno, use_last_error }` options,
+  and COM vtable prototypes `prototype(vtblIndex, name[, paramflags[, iid]])`
+  (Windows).
+- `callback()` wrappers expose `getLastError()` and `setErrorHandler()` like
+  `threadSafeCallback()` wrappers, and `threadSafeCallback()` reports
+  return-conversion errors to them.
+- Built-in `from_param` on SimpleCData, Structure/Union, `POINTER(T)`, array
+  and `CFUNCTYPE` / `WINFUNCTYPE` types (CPython `CDataType_from_param`: an
+  instance of the type, or an object whose `_as_parameter_` is one), `_type_`
+  codes, and `__ctype_be__` / `__ctype_le__` byte-order variants.
+- `pointer(cfunctypeInstance)` returns an `LP_CFunctionType` pointing at a
+  slot that holds the function's address (`pf[0]()` / `pf.contents()` call
+  it), as CPython.
+- `AttributeError` (the error class of missing library exports) and
+  `CDataAggregate` (the base class of `Structure` and `Union`) are exported.
+- `CField` class attributes (`S.field.offset`, `.size`, `.byte_offset`,
+  `.byte_size`, `.bit_offset`, `.bit_size`, `.is_bitfield`,
+  `.is_anonymous`) on Structure and Union, available right after the class
+  definition, before any `sizeof` or instantiation. In byte-swapped
+  structures and unions the `type` of a scalar or bit field is its swapped
+  type (`c_int32_be`), as for arrays and in CPython. Fields named like
+  Function members or internal type markers are not exposed as class
+  attributes. `CField` is exported as a class (`S.x instanceof CField`); as
+  in CPython its constructor is internal API: it takes the keyword arguments
+  as one object
+  (`new CField({ name, type, byte_size, byte_offset, index, _internal_use: true, bit_size, bit_offset })`),
+  throws `TypeError` without them (`CField() missing required argument 'name' (pos 1)`)
+  and `RangeError` (CPython `ValueError`) for a `byte_size` other than the
+  type size (`byte size of field 'a' (2) does not match type size (1)`) or a
+  bit field that overflows its type
+  (`bit field 'x' overflows its type (2 + 7 > 8)`).
+- Array types expose `_type_`, `_length_`, a Python-style `.name` and
+  `instanceof`; `from_buffer` / `from_buffer_copy` accept every
+  `ArrayBufferView`. Array instances expose `_type_` and `_length_`, pointer
+  instances `_type_` and scalar instances `_type_`
+  (`new c_int(1)._type_`), as the class attributes through an instance in
+  CPython.
+- `Array`, CPython's `ctypes.Array` abstract base (not the native
+  `ArrayType`; importing it shadows the global `Array` in that module, so
+  `import { Array as CArray }` may be preferable):
+  `class T extends Array { static _type_ = c_int; static _length_ = 13 }` is
+  an array type with the layout of `ARRAY(c_int, 13)`, checked when it is
+  first used (CPython: when it is defined). A missing attribute throws
+  `AttributeError` `class must define a '_length_' attribute` (or
+  `'_type_'`), a non-integer length `TypeError`
+  `The '_length_' attribute must be an integer`, a negative or too large one
+  (above `Number.MAX_SAFE_INTEGER`) `RangeError`
+  `The '_length_' attribute must not be negative` / `is too large`. The base
+  itself cannot be instantiated or used with `from_buffer()` (`TypeError`
+  `abstract class`), and `Array.from_param(x)` throws `TypeError`. As in
+  CPython such a subclass is its own type: fields, `from_param` / `argtypes`,
+  pointer and array elements accept only instances of it (or of its
+  subclasses), not a same-shape `ARRAY(c_int, 13)` instance or a
+  `create_string_buffer()` (`TypeError`). Every ctypes array is
+  `instanceof Array`.
+- `c_longdouble` (C `long double`). Where `long double` is a `double`
+  (Windows, macOS ARM64) it is `c_double` itself, as in CPython; elsewhere it
+  is its own type (`_type_` `"g"`): 16 bytes, 16-aligned on x86-64 (80-bit
+  x87) and on Linux ARM64 (IEEE binary128), 12 bytes, 4-aligned on 32-bit
+  x86. Its value is a JS number, rounded to double as CPython's `float`
+  (beyond the double range a read is `±Infinity`); it has no
+  `__ctype_be__` / `__ctype_le__` (as CPython), so a `BigEndianStructure`
+  field of it is a `TypeError`. It works as a declared, untyped or variadic
+  argument (not promoted), as a result (synchronous, `callAsync()` /
+  `callOn()`, `errcheck`), in callbacks, pointers, arrays, fields and
+  `from_address()`, always through libffi. `CType.LONGDOUBLE` is its
+  `CType`.
+- CPython 3.14's incomplete pointer types: `POINTER("Name")` returns the same
+  incomplete type for a name (deprecated, as in CPython: a
+  `DeprecationWarning` with code `NODE_CTYPES_POINTER_STRING`, once per
+  process). It can be a field type and is used with `from_buffer()` /
+  `from_address()`, but creating an instance throws `TypeError`
+  `Cannot create instance: has no _type_`. `P.set_type(T)` completes (or
+  retargets) it, keeping its name `LP_Name` as CPython, and sets
+  `T.__pointer_type__` when T has none, and
+  `SetPointerType(P, T)` is the deprecated spelling (`DeprecationWarning`
+  `NODE_CTYPES_SET_POINTER_TYPE`). A `POINTER("Name")` parameter is resolved
+  at call time, so it works after `set_type()`; before, a non-NULL argument
+  raises `ArgumentError` `expected LP_Name instance instead of c_int32`. This
+  replaces the `TypeError`
+  `incomplete pointer types are not supported, pass a thunk`; thunks
+  (`POINTER(() => T)`) still work.
+- `T.__pointer_type__`, as in CPython 3.14: the type `POINTER(T)` returns,
+  set by the first `POINTER(T)` (undefined before, not inherited by
+  subclasses), writable and deletable; `POINTER(T)` reads it.
+- `resize(obj, size)`: grows the memory of an instance that owns it, keeping
+  its contents (the new bytes are zero), and `sizeof(obj)` reports the new
+  size. A size below the type size throws `RangeError`
+  `minimum size is 4`, an instance that views memory it does not own
+  (`from_buffer()`, `from_address()`) `RangeError`
+  `Memory cannot be resized because this object doesn't own it` (CPython
+  `ValueError`). Unlike CPython, the instance moves to new memory, and
+  `create_string_buffer()` / `create_unicode_buffer()` Buffers cannot be
+  resized. Pointer instances resize as in CPython: `pointer(x)`,
+  `POINTER(T)()`, `cast()` and `from_buffer_copy()` results own their memory;
+  fields, elements, `from_buffer()` / `from_address()` and `contents` do not
+  (see [Python ctypes parity](guides/python.md#differences)).
+- `memoryview_at(ptr, size, readonly = false)` (CPython 3.14): a view of
+  `size` bytes at `ptr`, which takes what `c_void_p` takes (an address, an
+  array, a pointer, `byref()`, a Buffer; a structure, union or other scalar
+  instance throws `ArgumentError`
+  `argument 1: TypeError: 'S' object cannot be interpreted as ctypes.c_void_p`,
+  as in CPython). A writable view is a Buffer over
+  that memory (`readonly` is `false`); a read-only view is a `Proxy` of one
+  whose writes and mutating methods throw `TypeError`
+  `cannot modify read-only memory`, which hides `.buffer` and which
+  `from_buffer()` rejects (`TypeError` `underlying buffer is not writable`).
+  Without external buffers (Electron, `NODE_CTYPES_NO_EXTERNAL_BUFFERS=1`) a
+  view of native memory is a `Proxy` that re-reads the memory before reads
+  and writes it back after writes. `Buffer.from(view)` copies any of them. A
+  negative size throws `RangeError`
+  `memoryview_at: size is negative (or overflowed): -1`.
+- `util`, CPython's `ctypes.util`: `util.find_library` (also exported at the
+  top level, as before) and CPython 3.14's `util.dllist()`, the paths of the
+  shared libraries loaded in the process (EnumProcessModules on Windows,
+  dyld on macOS, `dl_iterate_phdr` on other POSIX systems; glibc lists the
+  main program as `""`, and on musl the C library is listed as its loader
+  `ld-musl-*.so.1`). It is `undefined` on a POSIX system without
+  `dl_iterate_phdr`, as in CPython.
+- `POINTER(T)` fields, `POINTER` array elements and `pp[i]` accept a ctypes
+  array of a compatible element type, and `create_string_buffer()` /
+  `create_unicode_buffer()` for `POINTER(c_char)` / `POINTER(c_wchar)`. The
+  array's address is stored and the array is kept alive.
+- Negative pointer indexes (`p[-1]`), `sizeof()` / `alignment()` of pointer
+  and array instances, of `CFUNCTYPE` / `WINFUNCTYPE` instances, library
+  functions and callback wrappers (pointer size), and `alignment()` of
+  `create_string_buffer()` / `create_unicode_buffer()` results
+  (1 / `sizeof(c_wchar)`).
+- Live `POINTER(POINTER(T)).contents` views, and `p[i] = new c_int32(v)`.
+- A plain JS callable as `restype`, and `string_at(ptr, -1)` /
+  `wstring_at(ptr, -1)`.
+- `tests/benchmarks/benchmark_js_paths.js` (`npm run bench:js-paths`) for the
+  JavaScript-layer hot paths, and `tests/benchmarks/ab_js_paths.js`
+  (`npm run bench:js-paths:ab`), which compares two builds in fresh process
+  pairs in both orders and rejects a variant with a case more than 5% slower
+  in both.
+- CPython parity pairs in the topical `tests/cpython_parity/<area>/`
+  files for the behaviors above, checked against CPython 3.14 by
+  `tests/check_parity.js`.
+- `tests/cpython_parity/stdlib/`: the 49 applicable CPython 3.14
+  `Lib/test/test_ctypes` suites, each with its Python twin (adapted from the
+  Personal rework of node-ctypes), running against the shared fixture's
+  `_ctypes_test` exports; the other 9 suites test CPython internals. See
+  [tests/README.md](tests/README.md#cpython-stdlib-suites).
+
+### Documentation
+
+- **Examples updated for the CPython-aligned conversions** (each written the
+  way a CPython user would, and run on 2.16.0):
+  - COM (`comtypes.js`, `ads.js`): `GUID` structures go to the `REFCLSID` /
+    `REFIID` (`LPVOID`) parameters of `CoCreateInstance` and `QueryInterface`
+    as `byref(guid)`, and `ADS_SEARCH_COLUMN` to `GetColumn` / `FreeColumn` as
+    `byref(column)`; `SysAllocString` / `SysFreeString` / `SysStringLen` and
+    `FreeADsMem` are bound through `WinDLL` (`OleDLL` checks every result as
+    an `HRESULT`). The Active Directory explorer initializes its window thread
+    as a single-threaded COM apartment for the whole process.
+  - LDAP (`ldap.js`): the paging cookie goes to the `POINTER(LDAP_BERVAL)`
+    parameters as a pointer instance (`cast(address, PBERVAL)`), not an
+    integer address.
+  - Embedded Python (`python.js`): `PyCFunction_NewEx` receives
+    `byref(methodDef)`, and Python strings read with `string_at()` are decoded
+    as UTF-8.
+  - Cryptoki (`demo_softhsm2.js`): `C_OpenSession` receives `CK_NOTIFY()` (a
+    NULL function pointer) instead of `null`, and attribute values point to
+    scalars through `cast(byref(value), c_void_p)`.
+  - Windows controls (`demo_controls.js`): the folder dialog's
+    `BROWSEINFOW.pszDisplayName` (`LPWSTR`) is set to
+    `cast(buffer, LPWSTR)`; assigning the `create_unicode_buffer()` array
+    itself raises `TypeError`
+    `incompatible types, c_wchar_Array_260 instance instead of c_wchar_p instance`,
+    as in CPython, so Browse did not open the dialog.
+  - macOS tray (`tray.js`): an existing bug fixed: on Intel, methods returning
+    structures larger than 16 bytes (`NSRect`) go through
+    `objc_msgSend_stret`.
+  - Verified: the Windows examples (registry, COM shortcut, Active Directory,
+    LDAP, tray, controls, Active Directory explorer), the Python, Cryptoki and
+    smart card examples and the Electron app on Windows, the Python examples
+    on Linux musl, in both memory modes; the macOS examples were checked
+    statically.
+
+### Performance
+
+Figures are indicative: they were measured with x64 Node emulated on
+Windows ARM64, not with the A/B method of
+[tests/benchmarks/README.md](tests/benchmarks/README.md), except where an entry
+says otherwise.
+
+- Structure and union instances passed beyond `argtypes` (by value, as
+  CPython) no longer rebuild their native layouts on every call: each distinct
+  set of layouts is registered once per function (up to 8) and the call takes
+  the native fast path with a cached CIF. On native ARM64 Linux (paired A/B),
+  raylib's `ImageDrawTextEx` with the `Color` beyond its 6 argtypes, as the
+  upstream Koffi benchmark declares it, drops from about 2.0 to 0.93 µs per
+  call, within about 5-9% of the same call with 7 argtypes.
+- A structure or union argument that is an instance of the declared class
+  skips the generic parameter probes: `ImageDrawTextEx` with 7 argtypes goes
+  from about 1.13 to 0.86 µs and `ImageClearBackground(byref(img), color)`
+  from 248 to 206 ns on native ARM64 Linux, both faster than 2.15.5.
+- Declared `c_wchar_p` arguments take the native fast path: a JS string that
+  fits the 512-byte inline buffer is converted to `wchar_t` there, and `null` /
+  `undefined` too, without the generic call path. `f(Buffer, "de", Buffer)`
+  with argtypes `[c_char_p, c_wchar_p, c_char_p]` goes from about 221 to
+  159 ns per call on native ARM64 Linux, faster than 2.15.5.
+- A plain non-empty view (`Buffer`, typed array, `create_string_buffer()`)
+  passed to a one-pointer parameter (`c_void_p`, `POINTER(T)`) no longer has
+  its length checked twice: the JS wrapper's check, read last before the call,
+  is the only one, and pending extra-argument state is handled off the direct
+  path. `addr(create_string_buffer(8))` with `c_void_p` is back to its 2.15.5
+  cost in steady state on native ARM64 Linux (it was about 12% slower).
+- Windows: the structured-exception guard around each foreign call passes the
+  function and its arguments in registers, and the hot paths (zero- and
+  one-argument scalar calls, one-pointer calls, precompiled calls) call it
+  without captures. `rand()` and `atoi()` are back within 1-2.5% of 2.15.5 on
+  native Windows ARM64 (they were 5-6% slower); other platforms are unchanged.
+
+- Native entry for int32/double/float signatures with any scalar result
+  (uint32, int64, 8/16-bit, bool, pointer): about 8-19% faster per call.
+- A library attribute with `errcheck` set dispatches in JS without the native
+  entry's defer hop (about 275 -> 125 ns). `use_last_error` / `use_errno`
+  libraries keep the native fast entry (no JS wrapper per call).
+- Function pointers created from an address share their metadata accessors
+  through a prototype (fewer own properties per instance); instantiation
+  time did not change measurably.
+- Plain-object assignments to a nested structure field without pointers
+  (`s.pt = { x, y }`) copy the field through one pooled scratch Buffer
+  instead of a zero-filled one plus a reference-aware copy: about 1100 ->
+  525 ns.
+- `POINTER(T)` instances use one `PointerInstance` class and one shared
+  `Proxy` handler per pointer type instead of per-instance closures,
+  accessors and handlers (`fromAddress` and `pointer(x)` several times
+  faster, much less heap per pointer).
+- The memory ranges of views used for pointer bounds checks are registered
+  in O(log n): creating many views of the same memory no longer slows down
+  quadratically.
+- `struct()` / `union()` / array creation without a redundant zero fill and
+  with compiled field writers; an identity fast path for pointer field
+  writes; cached `Proxy` handlers in `struct().create()`, `union().create()`
+  and `array(structDef, N)`; `from_buffer` of arrays about 2.5x faster.
+- Lazily allocated `extra_call_cache_` (about 6 KB less RSS per
+  non-variadic `FFIFunction`), and `void()` and mismatched unary/nullary
+  signatures routed to `CoreDirectEntry` / `AllInt32Entry<2>` /
+  `ScalarFrameEntry<2>`.
+- SimpleCData instances passed beyond `argtypes` (variadic arguments, or a
+  function without `argtypes`), as CPython requires for doubles there, no
+  longer take the slow generic path. The JS wrapper and the native entry pass
+  each built-in instance's C value with its own type, so the native call reads
+  no properties and infers nothing. On native ARM64 Linux (Node.js 26.13.1,
+  paired A/B against the previous build), ten `c_double` variadic arguments
+  drop from about 3.5 µs to 0.46 µs per call, one `c_double` from about
+  650 to 210 ns, three `c_int32` from about 1.2 µs to 290 ns, and
+  `f(7, new c_double(1.5), 3)` without `argtypes` from about 650 to 180 ns
+  (`callAsync`: about 40% less). The other call paths showed no measurable
+  change. In the Koffi comparison on the same machine, "variadic doubles"
+  is 1.15x Koffi (376 / 328 ns).
+
 ## [2.15.5] - 2026-11-23
 
 ### Changed

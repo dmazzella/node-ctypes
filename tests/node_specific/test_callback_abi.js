@@ -179,12 +179,13 @@ describe("Native callback ABI", { skip: !existsSync(fixture) && "native fixture 
         const callPointer = caller("fixture_callback_pointer", c.c_void_p, [c.c_void_p]);
         assert.equal(safe ? await callPointer.callAsync(pointer, null) : callPointer(pointer, null), null);
         assert.equal(safe ? await callPointer.callAsync(pointer, buffer) : callPointer(pointer, buffer), c.addressof(buffer));
+        // A POINTER(T) result type is invalid (CPython): return the address.
         const typed = make(
           (value) => {
             value.contents.value++;
-            return value;
+            return c.addressof(value.contents);
           },
-          c.POINTER(c.c_int32),
+          c.c_void_p,
           [c.POINTER(c.c_int32)],
         );
         assert.equal(safe ? await callPointer.callAsync(typed, buffer) : callPointer(typed, buffer), c.addressof(buffer));
@@ -362,6 +363,37 @@ describe("Native callback ABI", { skip: !existsSync(fixture) && "native fixture 
         assert.equal(safe ? await callAlias.callAsync(alias, 7) : callAlias(alias, 7), 73);
         assert.equal(saved[0].values[0], 99);
         assert.equal(saved[1].values[1], 88);
+      });
+
+      it("receives 32-byte over-aligned aggregates after an odd stack slot", { skip: process.platform === "win32" && "MSVC cannot pass aggregates aligned beyond 16 bytes by value" }, async () => {
+        class OverAligned32 extends c.Structure {
+          static _align_ = 32;
+          static _fields_ = [
+            ["a", c.c_int64],
+            ["b", c.c_int64],
+            ["c", c.c_int64],
+            ["d", c.c_int64],
+          ];
+        }
+        const OverAligned32Def = c.struct({ a: c.c_int64, b: c.c_int64, c: c.c_int64, d: c.c_int64 }, { align: 32 });
+        const Bytes24 = c.struct({ values: c.array(c.c_uint8, 24) });
+        const call = caller("fixture_overaligned32_callback", c.c_int64, [c.c_int64]);
+        for (const Type of [OverAligned32, OverAligned32Def]) {
+          const cb = make(
+            (a0, a1, a2, a3, a4, a5, a6, a7, odd, v, trio, tail) => {
+              assert.deepEqual([a0, a1, a2, a3, a4, a5, a6, a7, odd, tail], [1n, -2n, 3n, -4n, 5n, -6n, 7n, -8n, -19, 12345]);
+              assert.deepEqual([v.a, v.b, v.c, v.d], [110n, 120n, 130n, 140n]);
+              assert.deepEqual(
+                [...trio.values],
+                Array.from({ length: 24 }, (_, i) => (100 + i) & 255),
+              );
+              return 777777n + v.a + v.d + BigInt(trio.values[23]);
+            },
+            c.c_int64,
+            [...Array(8).fill(c.c_int64), c.c_int8, Type, Bytes24, c.c_int32],
+          );
+          assert.equal(safe ? await call.callAsync(cb, 100n) : call(cb, 100n), 777777n + 110n + 140n + 123n);
+        }
       });
     });
   }

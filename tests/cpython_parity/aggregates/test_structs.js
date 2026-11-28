@@ -10,10 +10,16 @@ import {
   LittleEndianUnion,
   POINTER,
   pointer,
+  CFUNCTYPE,
   addressof,
   string_at,
   sizeof,
   c_void_p,
+  c_char,
+  c_char_p,
+  c_wchar,
+  c_wchar_p,
+  c_bool,
   c_int8,
   c_uint8,
   c_int16,
@@ -526,6 +532,44 @@ describe("TestBigEndianStructure", function () {
     const raw = Buffer.from(string_at(addressof(b), sizeof(b)), "latin1");
     assert.equal(raw[0], 0xab);
     assert.equal(raw[1], 0xcd);
+  });
+
+  it("test_rejects_field_types_without_byte_order", function () {
+    const F = CFUNCTYPE(c_int32);
+    for (const fieldType of [c_wchar, c_void_p, c_char_p, c_wchar_p, POINTER(c_int32), F, ARRAY(c_wchar, 2), ARRAY(POINTER(c_int32), 2)]) {
+      for (const Base of [BigEndianStructure, BigEndianUnion]) {
+        assert.throws(
+          () => {
+            class B extends Base {
+              static _fields_ = [["a", fieldType]];
+            }
+            sizeof(B);
+          },
+          { name: "TypeError", message: /This type does not support other endian/ },
+        );
+      }
+    }
+  });
+
+  it("test_accepts_single_byte_float_array_and_structure_fields", function () {
+    class Inner extends Structure {
+      static _fields_ = [["q", c_int32]];
+    }
+    for (const [fieldType, size] of [
+      [c_char, 1],
+      [c_bool, 1],
+      [c_uint8, 1],
+      [c_float, 4],
+      [c_double, 8],
+      [ARRAY(c_int32, 2), 8],
+      [ARRAY(c_char, 4), 4],
+      [Inner, 4],
+    ]) {
+      class B extends BigEndianStructure {
+        static _fields_ = [["a", fieldType]];
+      }
+      assert.equal(sizeof(B), size);
+    }
   });
 });
 

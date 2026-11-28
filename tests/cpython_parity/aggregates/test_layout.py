@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import unittest
 from ctypes import (
-    Structure, Union, BigEndianStructure, BigEndianUnion, CDLL, sizeof, alignment, addressof, string_at,
+    Structure, Union, BigEndianStructure, BigEndianUnion, CDLL, POINTER, sizeof, alignment, addressof, string_at,
     c_int8, c_uint8, c_int16, c_uint16, c_int32, c_uint32, c_int64, c_uint64, c_char_p,
 )
 
@@ -185,6 +185,40 @@ class TestLayout(unittest.TestCase):
         nested = (Strings * 2)()
         nested[1] = source
         self.assertEqual(list(nested[1]), [b"one", b"two"])
+
+    def test_invalid_layout_pack_and_bit_width(self):
+        with self.assertRaisesRegex(ValueError, "unknown _layout_: 'bogus'"):
+            class L1(Structure):
+                _layout_ = "bogus"
+                _fields_ = [("a", c_int32)]
+            sizeof(L1)
+        with self.assertRaisesRegex(ValueError, "_pack_ is not compatible with gcc-sysv layout"):
+            class L2(Structure):
+                _layout_ = "gcc-sysv"
+                _pack_ = 1
+                _fields_ = [("a", c_int32)]
+            sizeof(L2)
+        for bits in [0, 33]:
+            with self.assertRaisesRegex(ValueError, "number of bits invalid for bit field 'a'"):
+                class L3(Structure):
+                    _fields_ = [("a", c_int32, bits)]
+                sizeof(L3)
+
+    def test_bitfield_rejects_non_integer_types(self):
+        class In(Structure):
+            _fields_ = [("x", c_int32)]
+        with self.assertRaisesRegex(TypeError, "bit fields not allowed for type In"):
+            class L(Structure):
+                _fields_ = [("a", In, 3)]
+            sizeof(L)
+        with self.assertRaisesRegex(TypeError, "bit fields not allowed for type LP_"):
+            class M(Structure):
+                _fields_ = [("a", POINTER(c_int32), 3)]
+            sizeof(M)
+        with self.assertRaisesRegex(TypeError, r"^bit fields not allowed for type c_\w+_Array_2$"):
+            class A(Structure):
+                _fields_ = [("a", c_int32 * 2, 3)]
+            sizeof(A)
 
 
 if __name__ == "__main__":

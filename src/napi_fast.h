@@ -50,6 +50,30 @@ inline constexpr size_t kMaxUtf8CharBytes = 4;
   return copied;
 }
 
+// Come TryCopyUtf8IfString, in UTF-16 (unità di codice, NUL incluso nella
+// capacità): copiata per intero solo se resta almeno un'unità libera prima
+// del terminatore, perché N-API tronca senza segnalarlo.
+[[nodiscard]] inline std::optional<size_t> TryCopyUtf16IfString(const Napi::Value& value,
+                                                                std::span<char16_t> dst,
+                                                                bool& is_string) {
+  is_string = true;
+  const size_t cap = dst.size();
+  if (cap < 2) {
+    return std::nullopt;
+  }
+  size_t copied = 0;
+  const napi_status status = napi_get_value_string_utf16(value.Env(), value, dst.data(), cap, &copied);
+  if (status == napi_string_expected) {
+    is_string = false;
+    return std::nullopt;
+  }
+  NAPI_THROW_IF_FAILED(value.Env(), status, std::nullopt);
+  if (copied + 1 >= cap) {
+    return std::nullopt;
+  }
+  return copied;
+}
+
 // Lunghezza UTF-8 di una stringa, senza terminatore, con una sola chiamata:
 // std::nullopt se il valore non è una stringa.
 [[nodiscard]] inline std::optional<size_t> Utf8LengthIfString(const Napi::Value& value) {
@@ -85,6 +109,9 @@ inline void AppendUtf8(const Napi::String& str, std::vector<char>& storage) {
 // Prima di Node 20.12 napi_get_buffer_info andava in assert con un valore che
 // non è una vista, invece di restituire napi_invalid_arg: impostato
 // all'avvio dell'addon (Electron può includere un Node più vecchio).
+// nullptr anche per una vista vuota: staccata (transfer()) o fuori dai limiti
+// di un ArrayBuffer ridimensionabile ristretto ha byteLength 0, e solo
+// MemoryBytes la distingue da una vista vuota valida.
 inline std::atomic<bool> buffer_info_checks_type{true};
 
 [[nodiscard]] inline void* TryViewData(const Napi::Value& value, size_t* length = nullptr) {
@@ -92,7 +119,26 @@ inline std::atomic<bool> buffer_info_checks_type{true};
     return nullptr;
   }
   void* data = nullptr;
-  if (napi_get_buffer_info(value.Env(), value, &data, length) != napi_ok) {
+  size_t bytes = 0;
+  if (napi_get_buffer_info(value.Env(), value, &data, &bytes) != napi_ok || bytes == 0) {
+    return nullptr;
+  }
+  if (length != nullptr) {
+    *length = bytes;
+  }
+  return data;
+}
+
+// Come TryViewData, per una vista di cui il chiamante ha appena letto una
+// lunghezza diversa da zero (il wrapper JS, senza codice JS tra la lettura e la
+// chiamata): senza rileggerla, che costa quanto il resto della chiamata a un
+// argomento. nullptr se non è una vista o se la memoria non c'è più.
+[[nodiscard]] inline void* TryVerifiedViewData(const Napi::Value& value) {
+  if (!buffer_info_checks_type.load(std::memory_order_relaxed) && !value.IsBuffer()) [[unlikely]] {
+    return nullptr;
+  }
+  void* data = nullptr;
+  if (napi_get_buffer_info(value.Env(), value, &data, nullptr) != napi_ok) {
     return nullptr;
   }
   return data;
@@ -153,6 +199,16 @@ inline std::atomic<bool> buffer_info_checks_type{true};
   return Napi::Value(env, result);
 }
 
+// Stringa JS dai byte Latin-1 (un'unità di codice per byte: i bytes di
+// string_at). node-addon-api crea solo stringhe UTF-8/UTF-16: passare da un
+// Buffer e da toString("latin1") costa ~5 volte tanto su 16 byte.
+[[nodiscard]] inline Napi::Value Latin1String(Napi::Env env, const char* data, size_t length) {
+  napi_value result;
+  const napi_status status = napi_create_string_latin1(env, data, length, &result);
+  NAPI_THROW_IF_FAILED(env, status, Napi::Value());
+  return Napi::Value(env, result);
+}
+
 // Funzione JS con una napi_callback grezza. Napi::Function::New<cb> passa da
 // details::TemplatedCallback, che costruisce un Napi::CallbackInfo (legge
 // anche `this`) dentro il wrapper delle eccezioni: ~13 ns su una chiamata
@@ -188,6 +244,33 @@ inline std::atomic<bool> buffer_info_checks_type{true};
                                        const napi_value* argv,
                                        napi_value& result) noexcept {
   return napi_call_function(env, recv, fn, argc, argv, &result) == napi_ok;
+}
+
+// Thread JS, dopo una napi_call_function fallita senza eccezione pendente:
+// true se l'environment non può più eseguire JavaScript (worker.terminate(),
+// chiusura). Con NAPI_VERSION < 10 N-API non ha napi_cannot_run_js: lo indica
+// una lettura di proprietà (che può eseguire JS, quindi controlla lo stesso
+// stato) fallita senza eccezione pendente.
+[[nodiscard]] inline bool CannotRunJs(napi_env env) noexcept {
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) != napi_ok || pending) {
+    return false;
+  }
+  napi_value global = nullptr;
+  napi_value result = nullptr;
+  if (napi_get_global(env, &global) != napi_ok) {
+    return true;
+  }
+  const napi_status status = napi_get_named_property(env, global, "undefined", &result);
+  if (status == napi_ok) {
+    return false;
+  }
+  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+    napi_value ignored = nullptr;
+    static_cast<void>(napi_get_and_clear_last_exception(env, &ignored));
+    return false;
+  }
+  return true;
 }
 
 [[nodiscard]] inline napi_value Undefined(napi_env env) noexcept {

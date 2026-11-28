@@ -3,6 +3,10 @@
 #include <deque>
 #include <functional>
 
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+
 #include "function.h"
 #include "shared.h"
 
@@ -15,9 +19,9 @@ struct ExecutorJob {
   std::unique_ptr<FFIFunction::PreparedCall> call;
 };
 
-// Stato condiviso tra l'Executor (thread JS) e il suo thread nativo. Il thread
-// ne tiene un riferimento: se l'environment si chiude durante una chiamata il
-// thread viene staccato e può sopravvivere all'oggetto JS.
+// Stato condiviso tra l'Executor (thread JS) e il suo thread nativo, che ne
+// tiene un riferimento. Alla chiusura dell'environment il thread JS attende
+// sempre l'uscita del thread (Executor::Abandon).
 struct ExecutorQueue {
   std::mutex mutex;
   std::condition_variable wake;
@@ -64,6 +68,36 @@ struct FunctionTiming {
   // smette per un po' di attendere, senza toccare le altre.
   uint32_t misses = 0;
   uint32_t skip = 0;
+};
+
+// Thread nativo con uno stack esplicito di kStackSize byte: std::thread usa
+// quello predefinito della piattaforma (128 KiB su musl), troppo piccolo per
+// una chiamata con argomenti per valore grandi, che libffi copia sullo stack.
+// Come std::thread: join() esplicito, e un thread ancora joinable alla
+// distruzione termina il processo.
+class NativeThread {
+ public:
+  static constexpr size_t kStackSize = size_t{8} << 20;
+
+  NativeThread() noexcept = default;
+  // Lancia std::system_error se il thread non può essere creato.
+  explicit NativeThread(std::function<void()> body);
+  ~NativeThread();
+  NativeThread(NativeThread&& other) noexcept;
+  NativeThread& operator=(NativeThread&& other) noexcept;
+  NativeThread(const NativeThread&) = delete;
+  NativeThread& operator=(const NativeThread&) = delete;
+
+  [[nodiscard]] bool joinable() const noexcept { return started_; }
+  void join();
+
+ private:
+#ifdef _WIN32
+  HANDLE handle_ = nullptr;
+#else
+  pthread_t handle_{};
+#endif
+  bool started_ = false;
 };
 
 // Un thread nativo posseduto, con una coda FIFO: fn.callOn(executor, ...args)
@@ -128,10 +162,11 @@ class Executor : public Napi::ObjectWrap<Executor> {
   void Abandon();
 
   std::shared_ptr<ExecutorQueue> queue_ = std::make_shared<ExecutorQueue>();
-  std::thread thread_;
+  NativeThread thread_;
   ExecutorChannel channel_;
   std::string name_;
   napi_env env_ = nullptr;
+  CTypesAddon* addon_ = nullptr;
   bool started_ = false;
   bool closed_ = false;
   bool abandoned_ = false;

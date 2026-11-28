@@ -54,7 +54,7 @@ describe("TestPythonParity", function () {
     class M extends Structure {
       static _fields_ = [["x"]];
     }
-    assert.throws(() => sizeof(M), { name: "TypeError", message: /_fields_ must be a sequence of \(name, C type\) pairs/ });
+    assert.throws(() => sizeof(M), { name: "RangeError", message: /_fields_ must be a sequence of \(name, C type\) pairs/ });
   });
 
   it("test_struct_positional_instance", function () {
@@ -187,6 +187,23 @@ describe("TestPythonParity", function () {
       static _fields_ = [["next", POINTER(c_int)]];
     }
     assert.strictEqual(new Node().next, null);
+  });
+
+  it("test_structure_from_param", function () {
+    class Pair extends Structure {
+      static _fields_ = [
+        ["a", c_int],
+        ["b", c_int],
+      ];
+    }
+    const p = new Pair(3, 4);
+    class Adapter {
+      _as_parameter_ = p;
+    }
+    assert.strictEqual(Pair.from_param(p), p);
+    assert.strictEqual(Pair.from_param(new Adapter()), p);
+    // The JS message names the JS type (Number) instead of int: only the prefix is shared.
+    assert.throws(() => Pair.from_param(123), { name: "TypeError", message: /^expected Pair instance instead of / });
   });
 
   it("test_pointer_contents_instance", function () {

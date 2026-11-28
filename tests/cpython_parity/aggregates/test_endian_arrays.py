@@ -1,6 +1,9 @@
 import struct
+import sys
 import unittest
-from ctypes import BigEndianStructure, BigEndianUnion, Structure, addressof, c_float, c_uint8, c_uint16, sizeof, string_at
+from ctypes import BigEndianStructure, BigEndianUnion, LittleEndianStructure, Structure, addressof, c_float, c_int32, c_uint8, c_uint16, sizeof, string_at
+
+BIG = sys.byteorder == "big"
 
 
 class TestEndianArrays(unittest.TestCase):
@@ -61,6 +64,42 @@ class TestEndianArrays(unittest.TestCase):
             self.assertEqual(source.hex(), "3fc00000c0100000")
             source[4:8] = struct.pack(">f", 3.5)
             self.assertEqual(list(value.values), [1.5, 3.5])
+
+    def test_swapped_array_field_rejects_native_array(self):
+        class B(BigEndianStructure):
+            _fields_ = [("a", c_int32 * 3)]
+
+        class N(Structure):
+            _fields_ = [("a", c_int32 * 3)]
+
+        b = B()
+        n = N()
+        b.a = (1, 2, 3)
+        with self.assertRaises(TypeError):
+            b.a = (c_int32 * 3)(4, 5, 6)
+        with self.assertRaises(TypeError):
+            n.a = b.a
+        self.assertEqual(list(b.a), [1, 2, 3])
+        self.assertEqual(string_at(addressof(b), sizeof(b)).hex(), "000000010000000200000003")
+        b2 = B()
+        b2.a = b.a
+        self.assertEqual(list(b2.a), [1, 2, 3])
+
+    def test_swapped_array_type_is_named_after_swapped_element(self):
+        A3 = c_int32 * 3
+        Swapped = LittleEndianStructure if BIG else BigEndianStructure
+        suffix = "le" if BIG else "be"
+
+        class B(Swapped):
+            _fields_ = [("a", A3)]
+
+        b = B()
+        self.assertRegex(type(b.a).__name__, rf"^c_\w+_{suffix}_Array_3$")
+        self.assertRegex(A3.__name__, r"^c_\w+_Array_3$")
+        with self.assertRaisesRegex(TypeError, rf"^incompatible types, c_\w+_Array_3 instance instead of c_\w+_{suffix}_Array_3 instance$"):
+            b.a = A3(1, 2, 3)
+        b.a = (1, 2, 3)
+        self.assertEqual(list(b.a), [1, 2, 3])
 
 
 if __name__ == "__main__":

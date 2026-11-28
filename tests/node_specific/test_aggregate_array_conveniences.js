@@ -36,8 +36,8 @@ describe("Node array creation, representation and functional aggregate APIs", fu
   it("should treat .length and .byteLength as read-only", function () {
     const A = ctypes.array(ctypes.c_uint8, 4);
     const a = A.create([1, 2, 3, 4]);
-    // Proxy set trap ritorna false per tentare assegnazione; in strict
-    // mode JS lancia, in sloppy mode viene silentemente ignorata.
+    // The Proxy set trap returns false on an assignment attempt: in strict
+    // mode JS throws, in sloppy mode it is silently ignored.
     assert.throws(() => {
       "use strict";
       a.length = 10;
@@ -56,6 +56,11 @@ describe("Node array creation, representation and functional aggregate APIs", fu
     // Invalid index should return undefined (JavaScript behavior)
     assert.strictEqual(arr[3], undefined);
     assert.strictEqual(arr[-1], undefined);
+    // Negative indexes do not wrap as in Python (documented divergence): writes throw.
+    assert.throws(() => {
+      arr[-1] = 99;
+    }, RangeError);
+    assert.strictEqual(arr.at(-1), 3);
   });
 
   it("from_address is the memory at the address", function () {
@@ -104,6 +109,48 @@ describe("Node array creation, representation and functional aggregate APIs", fu
     assert.strictEqual(b[1].i, 3);
     assert.throws(() => ctypes.array(ctypes.c_int32._type, 3), TypeError);
   });
+
+  it("names array types after the element class and recognizes their instances", function () {
+    const Int3 = ctypes.ARRAY(ctypes.c_int32, 3);
+    // CPython names the platform C type (c_long_Array_3 on Windows, c_int_Array_3
+    // on Linux); node-ctypes uses the element class name (documented divergence).
+    assert.strictEqual(Int3.name, `${ctypes.c_int32.name}_Array_3`);
+    assert.strictEqual(Int3(1, 2, 3) instanceof Int3, true);
+    assert.strictEqual({} instanceof Int3, false);
+  });
+
+  it("wrap() views a caller's Buffer without adding properties to it", function () {
+    const IA = ctypes.ARRAY(ctypes.c_int32, 4);
+    const source = Buffer.alloc(16);
+    const view = IA.wrap(source);
+    assert.deepStrictEqual(Object.getOwnPropertySymbols(source), []);
+    assert.deepStrictEqual(
+      Object.getOwnPropertyNames(source).filter((name) => !/^\d+$/.test(name)),
+      [],
+    );
+    view[1] = 7;
+    assert.strictEqual(source.readInt32LE(4), 7);
+    assert.ok(Buffer.isBuffer(view._buffer));
+    const fromBuffer = IA.from_buffer(source);
+    assert.strictEqual(fromBuffer[1], 7);
+    assert.deepStrictEqual(Object.getOwnPropertySymbols(source), []);
+    assert.strictEqual(
+      Reflect.ownKeys(IA(1, 2, 3, 4)).some((key) => typeof key === "symbol"),
+      false,
+    );
+  });
+
+  it("from_buffer aliases and from_buffer_copy copies a typed array", function () {
+    const Int4 = ctypes.ARRAY(ctypes.c_int32, 4);
+    const i32View = new Int32Array([10, 20, 30, 40]);
+    const aliased = Int4.from_buffer(i32View);
+    assert.deepStrictEqual([...aliased], [10, 20, 30, 40]);
+    aliased[0] = 77;
+    assert.strictEqual(i32View[0], 77);
+    const copied = Int4.from_buffer_copy(i32View);
+    copied[0] = 88;
+    assert.strictEqual(i32View[0], 77);
+  });
 });
 
 describe("Node array create() initialization paths", function () {
@@ -135,5 +182,44 @@ describe("Node array create() initialization paths", function () {
 
     assert.strictEqual(arr[0], 0);
     assert.strictEqual(arr[4], 0);
+  });
+});
+
+describe("Array subclasses (ctypes.Array)", function () {
+  it("instances are arrays of the class layout with the class methods", function () {
+    class Triple extends ctypes.Array {
+      static _type_ = ctypes.c_int32;
+      static _length_ = 3;
+      sum() {
+        return this[0] + this[1] + this[2];
+      }
+    }
+    const t = new Triple(1, 2, 3);
+    assert.strictEqual(t.sum(), 6);
+    assert.strictEqual(t.constructor, Triple);
+    assert.ok(t instanceof Triple && t instanceof ctypes.Array);
+    assert.ok(!(t instanceof ctypes.ARRAY(ctypes.c_int32, 3)));
+    assert.ok(ctypes.ARRAY(ctypes.c_int32, 3)() instanceof ctypes.Array);
+    assert.ok(!(new ctypes.c_int32(1) instanceof ctypes.Array));
+    assert.strictEqual(ctypes.sizeof(Triple), 12);
+    assert.strictEqual(Triple.length, 3);
+  });
+
+  it("are usable as field and element types", function () {
+    class Pair extends ctypes.Array {
+      static _type_ = ctypes.c_int32;
+      static _length_ = 2;
+    }
+    class S extends ctypes.Structure {
+      static _fields_ = [
+        ["p", Pair],
+        ["pp", ctypes.ARRAY(Pair, 2)],
+      ];
+    }
+    const s = new S();
+    s.p = new Pair(4, 5);
+    s.pp[1][0] = 7;
+    assert.deepStrictEqual([ctypes.sizeof(S), ...s.p, s.pp[1][0]], [24, 4, 5, 7]);
+    assert.ok(s.p instanceof Pair);
   });
 });

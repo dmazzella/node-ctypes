@@ -39,6 +39,14 @@ class TestPrototypeCache(unittest.TestCase):
         )
         self.assertIsNot(c.CFUNCTYPE(First, First), c.CFUNCTYPE(Second, Second))
 
+    def test_call_flags_are_part_of_identity(self):
+        default = c.CFUNCTYPE(c.c_int32, c.c_int32)
+        with_errno = c.CFUNCTYPE(c.c_int32, c.c_int32, use_errno=True)
+        self.assertIsNot(default, with_errno)
+        self.assertIs(with_errno, c.CFUNCTYPE(c.c_int32, c.c_int32, use_errno=True))
+        fn = with_errno(("fixture_scalar_i32", self.lib))
+        self.assertEqual(fn(42), 42)
+
     def test_rejected_declaration_preserves_attribute_signature(self):
         for bound in (False, True):
             fn = self.lib["fixture_scalar_i32"]

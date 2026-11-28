@@ -70,12 +70,16 @@ class TestPythonParity(unittest.TestCase):
             _fields_ = [("x", c_int), ("y", c_int)]
 
         buf = bytearray(16)
-        with self.assertRaisesRegex(ValueError, "offset cannot be negative"):
+        with self.assertRaisesRegex(ValueError, "^offset cannot be negative$"):
             P.from_buffer(buf, -4)
-        with self.assertRaisesRegex(ValueError, "offset cannot be negative"):
+        with self.assertRaisesRegex(ValueError, "^offset cannot be negative$"):
             P.from_buffer_copy(bytes(buf), -1)
-        with self.assertRaisesRegex(ValueError, r"Buffer size too small \(16 instead of at least 20 bytes\)"):
+        with self.assertRaisesRegex(ValueError, r"^Buffer size too small \(16 instead of at least 20 bytes\)$"):
             P.from_buffer(buf, 12)
+        with self.assertRaisesRegex(TypeError, r"^memoryview: a bytes-like object is required, not 'int'$"):
+            P.from_buffer(5)
+        with self.assertRaisesRegex(TypeError, r"^a bytes-like object is required, not 'int'$"):
+            c_int.from_buffer_copy(5)
         self.assertEqual(P.from_buffer((c_int * 4)(1, 2, 3, 4), 4).x, 2)
 
     def test_array_elements(self):

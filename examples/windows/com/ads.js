@@ -91,6 +91,12 @@ const advapi32 = new WinDLL("advapi32.dll");
 const kernel32 = new WinDLL("kernel32.dll");
 const ole32 = new WinDLL("ole32.dll");
 const oleaut32 = new OleDLL("oleaut32.dll");
+// OleDLL checks every result as an HRESULT, whatever the restype (CPython
+// FUNCFLAG_HRESULT: a BSTR address outside the C long range raises
+// OverflowError). The functions that return something else (a BSTR, a length,
+// a BOOL) are called through a WinDLL of the same DLL, as in Python.
+const activedsWin = new WinDLL("activeds.dll");
+const oleaut32Win = new WinDLL("oleaut32.dll");
 
 // HRESULT ADsOpenObject(LPCWSTR lpszPathName, LPCWSTR lpszUserName,
 //                       LPCWSTR lpszPassword, DWORD dwReserved, REFIID riid,
@@ -99,8 +105,8 @@ activeds.ADsOpenObject.argtypes = [LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPVOID, LPV
 activeds.ADsOpenObject.restype = HRESULT;
 
 // BOOL FreeADsMem(void* pMem);
-activeds.FreeADsMem.argtypes = [LPVOID];
-activeds.FreeADsMem.restype = BOOL;
+activedsWin.FreeADsMem.argtypes = [LPVOID];
+activedsWin.FreeADsMem.restype = BOOL;
 
 // BOOL ConvertSidToStringSidW(PSID Sid, LPWSTR* StringSid);
 advapi32.ConvertSidToStringSidW.argtypes = [LPVOID, LPVOID];
@@ -117,12 +123,12 @@ ole32.StringFromGUID2.restype = INT;
 // BSTR SysAllocString(const OLECHAR*); void SysFreeString(BSTR);
 // UINT SysStringLen(BSTR); HRESULT VariantClear(VARIANTARG*);
 // A BSTR is returned as a raw pointer: IADs reads its length prefix.
-oleaut32.SysAllocString.argtypes = [LPCWSTR];
-oleaut32.SysAllocString.restype = PVOID;
-oleaut32.SysFreeString.argtypes = [PVOID];
-oleaut32.SysFreeString.restype = null;
-oleaut32.SysStringLen.argtypes = [PVOID];
-oleaut32.SysStringLen.restype = UINT;
+oleaut32Win.SysAllocString.argtypes = [LPCWSTR];
+oleaut32Win.SysAllocString.restype = PVOID;
+oleaut32Win.SysFreeString.argtypes = [PVOID];
+oleaut32Win.SysFreeString.restype = null;
+oleaut32Win.SysStringLen.argtypes = [PVOID];
+oleaut32Win.SysStringLen.restype = UINT;
 oleaut32.VariantClear.argtypes = [LPVOID];
 oleaut32.VariantClear.restype = HRESULT;
 // HRESULT SafeArrayGetLBound / SafeArrayGetUBound(SAFEARRAY*, UINT nDim, LONG*);
@@ -307,7 +313,7 @@ class VARIANT extends Structure {
 function variantValue(variant) {
   switch (variant.vt) {
     case VT_BSTR:
-      return variant.data.bstrVal ? wstring_at(variant.data.bstrVal, oleaut32.SysStringLen(variant.data.bstrVal)) : "";
+      return variant.data.bstrVal ? wstring_at(variant.data.bstrVal, oleaut32Win.SysStringLen(variant.data.bstrVal)) : "";
     case VT_I4:
       return variant.data.lVal;
     case VT_BOOL:
@@ -476,14 +482,14 @@ export function rootDse(attributes, server = null, options = {}) {
   const variant = new VARIANT();
   try {
     for (const name of attributes) {
-      const bstrName = oleaut32.SysAllocString(name);
+      const bstrName = oleaut32Win.SysAllocString(name);
       try {
         object.Get(bstrName, byref(variant));
       } catch (error) {
         if (error.hresult === E_ADS_PROPERTY_NOT_FOUND) continue;
         throw error;
       } finally {
-        oleaut32.SysFreeString(bstrName);
+        oleaut32Win.SysFreeString(bstrName);
       }
       const value = variantValue(variant);
       oleaut32.VariantClear(byref(variant)); // frees the BSTR or the SAFEARRAY
@@ -548,14 +554,14 @@ export function search(filter, basePath, scope = SCOPE.SUBTREE, attributes = [],
         const nameAddr = pszColumn.value;
         const name = wstring_at(nameAddr);
         // ADsPath is added by ADSI to every row: not a directory attribute.
-        if (name.toLowerCase() !== "adspath" && SUCCEEDED(directorySearch.GetColumn(hSearch, nameAddr, column))) {
+        if (name.toLowerCase() !== "adspath" && SUCCEEDED(directorySearch.GetColumn(hSearch, nameAddr, byref(column)))) {
           try {
             row[name] = columnValues(column, name);
           } finally {
-            directorySearch.FreeColumn(column);
+            directorySearch.FreeColumn(byref(column));
           }
         }
-        activeds.FreeADsMem(nameAddr);
+        activedsWin.FreeADsMem(nameAddr);
       }
       rows.push(row);
       if (maxObjects > 0 && rows.length >= maxObjects) return rows;

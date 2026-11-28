@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import * as c from "node-ctypes";
+import { SKIP_WINDOWS_ARM64_VARIADIC_FP } from "../cpython_parity/_support.js";
 
 const fixture = path.resolve(import.meta.dirname, "../../build/fixture", `ctypes_test_fixture${process.platform === "win32" ? ".dll" : process.platform === "darwin" ? ".dylib" : ".so"}`);
 const largeSizes = [17, 19, 24, 31, 32, 33, 65, 257, 4097];
@@ -339,6 +340,72 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
     assert.equal(await fn.callAsync(...args), expected);
   });
 
+  it("keeps several indirect aggregates disjoint from 16-aligned stack arguments", async () => {
+    const Bytes24 = c.struct({ values: c.array(c.c_uint8, 24) });
+    class Aligned16 extends c.Structure {
+      static _align_ = 16;
+      static _fields_ = [
+        ["a", c.c_uint8],
+        ["b", c.c_uint32],
+      ];
+    }
+    class Aligned32 extends c.Structure {
+      static _align_ = 16;
+      static _fields_ = [
+        ["a", c.c_int64],
+        ["b", c.c_int64],
+        ["c", c.c_int64],
+        ["d", c.c_int64],
+      ];
+    }
+    assert.deepEqual([c.sizeof(Bytes24), c.sizeof(Aligned16), c.alignment(Aligned16), c.sizeof(Aligned32), c.alignment(Aligned32)], [24, 16, 16, 32, 16]);
+    const fn = lib.func("fixture_many_large_aligned", c.c_int64, [...Array(9).fill(Bytes24), Aligned16, Bytes24, Aligned16, Aligned16, Bytes24, Aligned32, Aligned16, c.c_int64]);
+    const bs = Array.from({ length: 11 }, (_, k) => Bytes24.create({ values: Array.from({ length: 24 }, (_, j) => (13 * k + 7 * j + 1) & 255) }));
+    const as = Array.from({ length: 4 }, (_, k) => new Aligned16(k + 3, 1000 + k * 17));
+    const big = new Aligned32(11n, 22n, 33n, 44n);
+    const tail = 987654321n;
+    let expected = 0n;
+    for (let i = 0; i < 11; i++) {
+      let sum = 0n;
+      for (let j = 0; j < 24; j++) sum += BigInt(j + 1) * BigInt(bs[i].values[j]);
+      expected += BigInt(i + 1) * sum;
+    }
+    for (let i = 0; i < 4; i++) expected += BigInt(i + 12) * (BigInt(as[i].a) * 1000n + BigInt(as[i].b));
+    expected += 16n * (big.a + 10n * big.b + 100n * big.c + 1000n * big.d) + 17n * tail;
+    const args = [...bs.slice(0, 9), as[0], bs[9], as[1], as[2], bs[10], big, as[3], tail];
+    assert.equal(fn(...args), expected);
+    assert.equal(await fn.callAsync(...args), expected);
+  });
+
+  it("passes and returns 32-byte over-aligned aggregates by value", { skip: process.platform === "win32" && "MSVC cannot pass aggregates aligned beyond 16 bytes by value" }, async () => {
+    class OverAligned32 extends c.Structure {
+      static _align_ = 32;
+      static _fields_ = [
+        ["a", c.c_int64],
+        ["b", c.c_int64],
+        ["c", c.c_int64],
+        ["d", c.c_int64],
+      ];
+    }
+    const OverAligned32Def = c.struct({ a: c.c_int64, b: c.c_int64, c: c.c_int64, d: c.c_int64 }, { align: 32 });
+    const Bytes24 = c.struct({ values: c.array(c.c_uint8, 24) });
+    for (const Type of [OverAligned32, OverAligned32Def]) {
+      assert.deepEqual([c.sizeof(Type), c.alignment(Type)], [32, 32]);
+      const call = lib.func("fixture_overaligned32_call", c.c_int64, [...Array(8).fill(c.c_int64), c.c_int8, Type, Bytes24, c.c_int32]);
+      const make = lib.func("fixture_overaligned32_make", Type, [c.c_int64]);
+      const trio = Bytes24.create({ values: Array.from({ length: 24 }, (_, i) => (10 + i * 3) & 255) });
+      const value = typeof Type === "function" ? new Type(101n, 202n, 303n, 404n) : Type.create({ a: 101n, b: 202n, c: 303n, d: 404n });
+      const regs = [1n, -2n, 3n, -4n, 5n, -6n, 7n, -8n];
+      let expected = 1n - 4n + 9n - 20n + 35n - 66n + 91n - 136n + -19n * 19n + 101n * 23n + 202n * 29n + 303n * 31n + 404n * 37n + 12345n * 67n;
+      for (let i = 0; i < 24; i++) expected += BigInt(trio.values[i]) * BigInt(41 + i);
+      assert.equal(call(...regs, -19, value, trio, 12345), expected);
+      assert.equal(await call.callAsync(...regs, -19, value, trio, 12345), expected);
+      for (const created of [make(500n), await make.callAsync(500n)]) {
+        assert.deepEqual([created.a, created.b, created.c, created.d], [501n, 502n, 503n, 504n]);
+      }
+    }
+  });
+
   it("keeps large value arguments private when a C callee modifies or aliases its copies", async () => {
     const Record = c.struct({ values: c.array(c.c_uint8, 33) });
     const mutate = lib.func("fixture_large_mutate", Record, [Record, c.c_uint8]);
@@ -397,15 +464,17 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
     assert.equal(exposed[0], 99);
   });
 
-  it("keeps inferred signatures and each variadic named-prefix boundary distinct", async () => {
+  it("keeps inferred signatures and each variadic named-prefix boundary distinct", { skip: SKIP_WINDOWS_ARM64_VARIADIC_FP }, async () => {
     for (const [symbol, args] of [
       ["fixture_variadic_one", [c.c_int32]],
       ["fixture_variadic_two", [c.c_int32, c.c_double]],
       ["fixture_inferred_mixed", []],
     ]) {
       const fn = lib.func(symbol, c.c_double, args);
-      assert.equal(fn(7, 1.5, 3), 322);
-      assert.equal(await fn.callAsync(-7, 2.5, 4), 418);
+      // Beyond argtypes a float needs an explicit c_double, as in CPython.
+      const [first, second] = args.length >= 2 ? [1.5, 2.5] : [new c.c_double(1.5), new c.c_double(2.5)];
+      assert.equal(fn(7, first, 3), 322);
+      assert.equal(await fn.callAsync(-7, second, 4), 418);
     }
   });
 
@@ -422,13 +491,14 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
     }
   });
 
-  it("promotes variadic floating suffixes across inline argument and type-storage boundaries", async () => {
+  it("promotes variadic floating suffixes across inline argument and type-storage boundaries", { skip: SKIP_WINDOWS_ARM64_VARIADIC_FP }, async () => {
     const fn = lib.func("fixture_variadic_double_sum", c.c_double, [c.c_int32]);
     for (const count of [7, 8, 15, 16, 17]) {
       const values = Array.from({ length: count }, (_, i) => i + 0.25);
       const expected = values.reduce((sum, value) => sum + value, 0);
-      assert.equal(fn(count, ...values), expected);
-      assert.equal(await fn.callAsync(count, ...values), expected);
+      const doubles = values.map((value) => new c.c_double(value));
+      assert.equal(fn(count, ...doubles), expected);
+      assert.equal(await fn.callAsync(count, ...doubles), expected);
       const typed = values.map((value) => new c.c_float(value));
       assert.equal(fn(count, ...typed), expected);
       assert.equal(await fn.callAsync(count, ...typed), expected);
@@ -494,16 +564,21 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
       64,
       values.reduce((sum, value, i) => sum ^ (BigInt(value) << BigInt(i)), 0n),
     );
-    assert.equal(fn(...values), expected);
-    assert.equal(await fn.callAsync(...values), expected);
+    // As in CPython, an untyped int is a C int and must fit C long or unsigned long: wide values need c_int64.
+    assert.throws(() => fn(2n ** 64n, ...values.slice(1)), /argument 1: OverflowError: int too long to convert/);
+    if (c.sizeof(c.c_long) === 4) assert.throws(() => fn(...values), /argument 1: OverflowError: int too long to convert/);
+    const wide = values.map((value) => new c.c_int64(value));
+    assert.equal(fn(...wide), expected);
+    assert.equal(await fn.callAsync(...wide), expected);
   });
 
-  it("keeps non-finite variadic doubles out of integer casts in the generic path", async () => {
+  it("keeps non-finite variadic doubles out of integer casts in the generic path", { skip: SKIP_WINDOWS_ARM64_VARIADIC_FP }, async () => {
     const fn = lib.func("fixture_variadic_double_sum", c.c_double, [c.c_int32]);
     for (const value of [NaN, Infinity, -Infinity]) {
-      const values = [...Array(14).fill(0.25), value];
+      const values = [...Array(14).fill(0.25), value].map((v) => new c.c_double(v));
       assert.equal(fn(values.length, ...values), value);
       assert.equal(await fn.callAsync(values.length, ...values), value);
+      assert.throws(() => fn(1, value), /argument 2: TypeError: Don't know how to convert parameter 2/);
     }
   });
 
@@ -530,30 +605,241 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
     }
   });
 
-  it("promotes variadic scalar aliases and preserves wide bits, pointers and strings", async () => {
+  it("promotes variadic scalar aliases and preserves wide bits, pointers and strings", { skip: SKIP_WINDOWS_ARM64_VARIADIC_FP }, async () => {
     const fn = lib.func("fixture_variadic_types", c.c_uint64, [c.c_int32]);
     const wide = (1n << 63n) + 0x12345n;
     const buffer = Buffer.alloc(1);
-    const args = [7, new c.c_int8(-128), new c.c_char("\xff"), new c.c_wchar("\u6c34"), new c.c_bool(true), new c.c_float(1.5), new c.c_uint64(wide), "hello", new c.c_wchar_p("\u6c34ABC"), buffer];
+    // As in CPython: a char * needs bytes (c_char_p, Buffer); a JS string is a wchar_t *.
+    const args = [7, new c.c_int8(-128), new c.c_char("\xff"), new c.c_wchar("\u6c34"), new c.c_bool(true), new c.c_float(1.5), new c.c_uint64(wide), new c.c_char_p("hello"), "\u6c34ABC", buffer];
     const expected = wide ^ BigInt(7 - 3 * 128 + 5 * 255 + 7 * 0x6c34 + 11 + 16 * 1.5 + 17 * 5 + 19 * 4 + 23);
     assert.equal(fn(...args), expected);
     assert.deepEqual(await Promise.all(Array.from({ length: 8 }, () => fn.callAsync(...args))), Array(8).fill(expected));
   });
 
-  it("places anonymous variadic values after narrow named stack arguments", async () => {
+  it("passes SimpleCData extras with their own C type through every entry", { skip: SKIP_WINDOWS_ARM64_VARIADIC_FP }, async (t) => {
+    const executor = new c.Executor();
+    t.after(() => executor.close());
+    const sum = lib.func("fixture_variadic_double_sum", c.c_double, [c.c_int32]);
+    class Sub extends c.c_double {}
+    const source = new c.c_double(4);
+    const view = c.c_double.from_address(c.addressof(source));
+    const values = [new c.c_double(0.5), new Sub(1.25), new c.c_float(2.5), new c.c_double.__ctype_be__(3), view];
+    const check = (expected, ...args) => assert.equal(sum(args.length, ...args), expected);
+    check(11.25, ...values);
+    // The view reads the current native bytes (a mirror is refreshed first).
+    source.value = 5;
+    check(12.25, ...values);
+    assert.equal(await sum.callAsync(values.length, ...values), 12.25);
+    assert.equal(await sum.callOn(executor, values.length, ...values), 12.25);
+    sum.errcheck = (result) => result * 2;
+    try {
+      assert.equal(sum(values.length, ...values), 24.5);
+      assert.equal(await sum.callAsync(values.length, ...values), 24.5);
+    } finally {
+      sum.errcheck = null;
+    }
+    // Typed positions are limited to ten extras: the others take the generic path.
+    const many = Array.from({ length: 13 }, (_, i) => new c.c_double(i + 0.5));
+    check(84.5, ...many);
+    assert.equal(await sum.callAsync(many.length, ...many), 84.5);
+    // A call made while converting a later argument has its own extra types.
+    let inner;
+    const adapter = {
+      get _as_parameter_() {
+        inner = sum(1, new c.c_double(10));
+        return new c.c_double(2.5);
+      },
+    };
+    check(4, new c.c_double(1.5), adapter);
+    assert.equal(inner, 10);
+  });
+
+  it("converts SimpleCData extras after the native entry deferred other objects", () => {
+    const inferred = lib.func("fixture_inferred_mixed", c.c_double, []);
+    // Objects the native entry leaves to the JS wrapper, mixed with direct instances.
+    const deferred = (v) => ({ _as_parameter_: new c.c_double(v) });
+    for (let round = 0; round < 6; round++) {
+      for (let i = 0; i < 2 ** round; i++) assert.equal(inferred(1, deferred(i), 2), 201 + 10 * i);
+      for (let i = 0; i < 3; i++) assert.equal(inferred(3, new c.c_double(i + 0.5), 4), 408 + 10 * i);
+    }
+  });
+
+  it("promotes narrow SimpleCData extras to int from their stored bytes", async () => {
+    const sum = lib.func("fixture_variadic_sum", c.c_int32, [c.c_void_p, c.c_int32]);
+    const values = [new c.c_int8(-5), new c.c_uint8(250), new c.c_int16(-300), new c.c_uint16(65000), new c.c_bool(true), new c.c_int16.__ctype_be__(-2), new c.c_char("\xe9")];
+    const expected = -5 + 250 - 300 + 65000 + 1 - 2 + 0xe9;
+    assert.equal(sum(null, values.length, ...values), expected);
+    assert.equal(await sum.callAsync(null, values.length, ...values), expected);
+    if (process.platform === "win32") {
+      // VARIANT_BOOL stores a short: true is -1, as the other 16-bit types promote.
+      assert.equal(sum(null, 2, new c.wintypes.VARIANT_BOOL(true), new c.wintypes.VARIANT_BOOL(false)), -1);
+    }
+  });
+
+  describe("structure extras", () => {
+    class Point extends c.Structure {
+      static _fields_ = [
+        ["x", c.c_int32],
+        ["y", c.c_int32],
+      ];
+    }
+    class IntOrDouble extends c.Union {
+      static _fields_ = [
+        ["x", c.c_int32],
+        ["d", c.c_double],
+      ];
+    }
+    class FloatPair extends c.Structure {
+      static _fields_ = [
+        ["a", c.c_float],
+        ["b", c.c_float],
+      ];
+    }
+    class Doubles5 extends c.Structure {
+      static _fields_ = [["values", c.ARRAY(c.c_double, 5)]];
+    }
+    const doubles5 = () => {
+      const value = new Doubles5();
+      for (let i = 0; i < 5; i++) value.values[i] = i + 1;
+      return value;
+    };
+
+    it("passes Structure and Union extras by value through every entry", async (t) => {
+      const executor = new c.Executor();
+      t.after(() => executor.close());
+      const attribute = lib.fixture_variadic_point_sum;
+      attribute.argtypes = [c.c_int32];
+      attribute.restype = c.c_int32;
+      const bound = lib.func("fixture_variadic_point_sum", c.c_int32, [c.c_int32]);
+      const prototype = c.CFUNCTYPE(c.c_int32, c.c_int32)(["fixture_variadic_point_sum", lib]);
+      const Plain = c.struct({ x: c.c_int32, y: c.c_int32 });
+      const args = [3, new Point(1, 2), new IntOrDouble(5), Plain.create({ x: 3, y: 4 })];
+      const expected = 12 + 2 * 50 + 3 * 34;
+      for (const fn of [attribute, bound, prototype]) {
+        assert.equal(fn(...args), expected);
+        assert.equal(await fn.callAsync(...args), expected);
+        assert.equal(await fn.callOn(executor, ...args), expected);
+        fn.errcheck = (result) => result * 2;
+        try {
+          assert.equal(fn(...args), 2 * expected);
+          assert.equal(await fn.callAsync(...args), 2 * expected);
+          assert.equal(await fn.callOn(executor, ...args), 2 * expected);
+        } finally {
+          fn.errcheck = null;
+        }
+      }
+      // Without argtypes, an `_as_parameter_` resolving to a structure passes it by value.
+      const untyped = lib.fixture_point_sum;
+      untyped.restype = c.c_int32;
+      assert.equal(await untyped.callAsync({ _as_parameter_: new Point(3, 4) }), 7);
+      // A call made while converting a later argument has its own structure layouts.
+      let inner;
+      const adapter = {
+        get _as_parameter_() {
+          inner = bound(1, new Point(5, 6));
+          return new Point(3, 4);
+        },
+      };
+      assert.equal(bound(2, new Point(1, 2), adapter), 12 + 2 * 34);
+      assert.equal(inner, 56);
+    });
+
+    it("snapshots structure extras larger than a pointer before later conversions", async (t) => {
+      const executor = new c.Executor();
+      t.after(() => executor.close());
+      const fn = lib.func("fixture_variadic_large_sum", c.c_double, [c.c_int32]);
+      for (const invoke of [(...args) => fn(...args), (...args) => fn.callAsync(...args), (...args) => fn.callOn(executor, ...args)]) {
+        const value = doubles5();
+        const later = {
+          get _as_parameter_() {
+            value.values[0] = 100;
+            return 2;
+          },
+        };
+        // The first copy keeps the bytes it had when it was converted.
+        assert.equal(await invoke(2, 1, value, later, value), 55 + 2 * (55 + 99));
+        assert.equal(value.values[0], 100);
+      }
+    });
+
+    it("keys extra signatures on the structure layout, not only on its C type", { skip: SKIP_WINDOWS_ARM64_VARIADIC_FP }, async () => {
+      const fn = lib.func("fixture_variadic_tagged", c.c_double, [c.c_int32]);
+      for (let round = 0; round < 4; round++) {
+        assert.equal(fn(0, new Point(3, 4)), 34);
+        assert.equal(fn(1, new FloatPair(1.5, 2.5)), 6.5);
+        assert.equal(await fn.callAsync(0, new Point(3, 4)), 34);
+        assert.equal(await fn.callAsync(1, new FloatPair(1.5, 2.5)), 6.5);
+      }
+      // A scalar call of the same arity after them keeps its own signature.
+      assert.equal(lib.func("fixture_variadic_double_sum", c.c_double, [c.c_int32])(1, new c.c_double(2.5)), 2.5);
+    });
+
+    it("passes floating-point extras to a non-variadic function as fixed arguments", async (t) => {
+      // The extra arguments of a non-variadic function after a declared prefix
+      // (an argtypes that omits trailing parameters) reach their parameters on
+      // every platform. On Windows they are fixed arguments, as in CPython.
+      const executor = new c.Executor();
+      t.after(() => executor.close());
+      const mixed = lib.func("fixture_inferred_mixed", c.c_double, [c.c_int32]);
+      const pair = lib.func("fixture_fixed_after_prefix", c.c_double, [c.c_int32]);
+      const prototype = c.CFUNCTYPE(c.c_double, c.c_int32)(["fixture_fixed_after_prefix", lib]);
+      for (let round = 0; round < 3; round++) {
+        assert.equal(mixed(7, new c.c_double(1.5), 3), 322);
+        assert.equal(await mixed.callAsync(-7, new c.c_double(2.5), 4), 418);
+        assert.equal(await mixed.callOn(executor, 1, new c.c_double(0.5), 2), 206);
+        for (const fn of [pair, prototype]) {
+          assert.equal(fn(2, new c.c_double(1.5), new FloatPair(1.5, 2.5), 3), 309.5);
+          assert.equal(await fn.callAsync(4, new c.c_double(0.25), new FloatPair(0.5, 1), 1), 103.5);
+          assert.equal(await fn.callOn(executor, 1, new c.c_double(-1), new FloatPair(2, 3), 0), 7);
+        }
+      }
+    });
+
+    it("passes structure extras of more layout sets than a function caches, alternating at the same positions", () => {
+      const fn = lib.func("fixture_variadic_point_sum", c.c_int32, [c.c_int32]);
+      const classes = Array.from(
+        { length: 12 },
+        () =>
+          class extends c.Structure {
+            static _fields_ = [
+              ["x", c.c_int32],
+              ["y", c.c_int32],
+            ];
+          },
+      );
+      for (let round = 0; round < 3; round++) {
+        classes.forEach((Cls, i) => {
+          assert.equal(fn(1, new Cls(i, 1)), 10 * i + 1);
+          assert.equal(fn(2, new Point(1, 2), new Cls(i, 2)), 12 + 2 * (10 * i + 2));
+          assert.equal(fn(2, new Cls(i, 3), new IntOrDouble(4)), 10 * i + 3 + 2 * 40);
+        });
+      }
+    });
+
+    it("keeps pointer() of a structure and arrays of structures as addresses", () => {
+      const address = lib.fixture_address;
+      address.restype = c.c_size_t;
+      const point = new Point(3, 4);
+      const points = c.ARRAY(Point, 2)();
+      assert.equal(address(c.pointer(point)), BigInt(c.addressof(point)));
+      assert.equal(address(points), BigInt(c.addressof(points)));
+    });
+  });
+
+  it("places anonymous variadic values after narrow named stack arguments", { skip: SKIP_WINDOWS_ARM64_VARIADIC_FP }, async () => {
     const fn = lib.func("fixture_variadic_stack", c.c_double, [...Array(8).fill(c.c_int32), c.c_int8, c.c_double]);
-    const args = [1, 2, 3, 4, 5, 6, 7, 8, -31, 1.5, -127, 2.25, -5000000000n];
+    const args = [1, 2, 3, 4, 5, 6, 7, 8, -31, 1.5, -127, new c.c_double(2.25), new c.c_int64(-5000000000n)];
     const expected = 204 - 341 + 19.5 - 2159 + 42.75 - 115000000000;
     assert.equal(lib.func("fixture_variadic_stack_reference", c.c_double, [])(), expected);
     assert.equal(fn(...args), expected);
     assert.deepEqual(await Promise.all(Array.from({ length: 8 }, () => fn.callAsync(...args))), Array(8).fill(expected));
   });
 
-  it("keeps named homogeneous arguments and aggregate results separate from anonymous FP arguments", { skip: process.platform === "win32" && process.arch === "arm64" && "upstream libffi variadic HFA ABI defect on Windows ARM64" }, async () => {
+  it("keeps named homogeneous arguments and aggregate results separate from anonymous FP arguments", { skip: SKIP_WINDOWS_ARM64_VARIADIC_FP }, async () => {
     const Record = c.struct({ values: c.array(c.c_double, 4) });
     const fn = lib.func("fixture_variadic_hfa", Record, [Record, c.c_int32]);
     const input = { values: [0.25, 1.25, 2.25, 3.25] };
-    const args = [input, 2, 1.5, 2.25];
+    const args = [input, 2, new c.c_double(1.5), new c.c_double(2.25)];
     const expected = [4, 8.75, 13.5, 18.25];
     assert.deepEqual([...fn(...args).values], expected);
     for (const result of await Promise.all(Array.from({ length: 8 }, () => fn.callAsync(...args)))) assert.deepEqual([...result.values], expected);

@@ -7,6 +7,17 @@ namespace ctypes {
 
 [[nodiscard]] ffi_abi CallConvToFFI(CallConv conv);
 
+// Tipo libffi di un argomento extra: il layout di una struttura passata per
+// valore (`extra_structs`, per posizione extra), altrimenti quello del CType.
+[[nodiscard]] inline ffi_type* ExtraFFIType(std::span<const CType> extra_types,
+                                            std::span<const std::shared_ptr<StructInfo>> extra_structs,
+                                            size_t index) {
+  if (index < extra_structs.size() && extra_structs[index]) [[unlikely]] {
+    return GetLibffiType(*extra_structs[index]);
+  }
+  return CTypeToFFI(extra_types[index]);
+}
+
 struct LibffiCallContext {
   ffi_cif* active_cif = nullptr;
   ffi_call_plan* active_plan = nullptr;
@@ -53,9 +64,11 @@ struct LibffiExtraCallState {
 };
 
 // Il CIF e l'array a cui punta non si spostano durante l'esecuzione del worker.
+// `structs`: i layout delle strutture extra, a cui appartengono i loro ffi_type.
 struct LibffiAsyncSignature {
   ffi_cif cif{};
   std::vector<ffi_type*> types;
+  std::vector<std::shared_ptr<StructInfo>> structs;
 };
 
 struct LibffiAsyncCallState {

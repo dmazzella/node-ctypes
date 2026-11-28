@@ -5,6 +5,7 @@ import * as ctypes from "node-ctypes";
 import v8 from "node:v8";
 import vm from "node:vm";
 import { keptObject } from "../../lib/memory/ownership.js";
+import { buildCallbackStructView } from "../../lib/structures/helpers/wrap.js";
 import { LIBC } from "../cpython_parity/_support.js";
 const { Structure, Union, BigEndianStructure, CDLL, sizeof, alignment, c_int8, c_uint8, c_uint16, c_int32, c_uint32, c_int64, c_uint64, c_char_p } = ctypes;
 v8.setFlagsFromString("--expose-gc");
@@ -244,9 +245,24 @@ describe("Node aggregate accessors, native descriptors and owner bookkeeping", f
     const record = new Record("still owned");
     const owner = keptObject(record._buffer, 0);
     assert.throws(() => {
-      record.text = -1n;
-    }, RangeError);
+      record.text = 1.5;
+    }, TypeError);
     assert.strictEqual(keptObject(record._buffer, 0), owner);
     assert.strictEqual(record.text, "still owned");
+  });
+
+  it("an array field of a callback struct view rejects writes out of range", function () {
+    const SD = ctypes.struct({ a: ctypes.array(ctypes.c_int32, 2) });
+    const arr = buildCallbackStructView(SD)(new Uint8Array(SD.size)).a;
+    for (const index of [2, -1]) {
+      assert.throws(
+        () => {
+          arr[index] = 1;
+        },
+        { name: "RangeError", message: "invalid index" },
+      );
+    }
+    arr[1] = 7;
+    assert.deepStrictEqual([...arr], [0, 7]);
   });
 });

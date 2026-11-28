@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
-import { ARRAY, Structure, Union, BigEndianStructure, BigEndianUnion, CDLL, sizeof, alignment, addressof, string_at, c_int8, c_uint8, c_int16, c_uint16, c_int32, c_uint32, c_int64, c_uint64, c_char_p } from "node-ctypes";
+import { ARRAY, POINTER, Structure, Union, BigEndianStructure, BigEndianUnion, CDLL, sizeof, alignment, addressof, string_at, c_int8, c_uint8, c_int16, c_uint16, c_int32, c_uint32, c_int64, c_uint64, c_char_p } from "node-ctypes";
 import { LIBC } from "../_support.js";
 
 const TYPES = { u8: c_uint8, u16: c_uint16, u32: c_uint32, u64: c_uint64, i8: c_int8, i16: c_int16, i32: c_int32, i64: c_int64 };
@@ -191,5 +191,74 @@ describe("TestLayout", function () {
     const nested = ARRAY(Strings, 2)();
     nested[1] = source;
     assert.deepEqual(Array.from(nested[1]), ["one", "two"]);
+  });
+
+  it("test_invalid_layout_pack_and_bit_width", function () {
+    // Python ValueError is RangeError.
+    assert.throws(
+      () => {
+        class L1 extends Structure {
+          static _layout_ = "bogus";
+          static _fields_ = [["a", c_int32]];
+        }
+        sizeof(L1);
+      },
+      { name: "RangeError", message: /unknown _layout_: 'bogus'/ },
+    );
+    assert.throws(
+      () => {
+        class L2 extends Structure {
+          static _layout_ = "gcc-sysv";
+          static _pack_ = 1;
+          static _fields_ = [["a", c_int32]];
+        }
+        sizeof(L2);
+      },
+      { name: "RangeError", message: /_pack_ is not compatible with gcc-sysv layout/ },
+    );
+    for (const bits of [0, 33]) {
+      assert.throws(
+        () => {
+          class L3 extends Structure {
+            static _fields_ = [["a", c_int32, bits]];
+          }
+          sizeof(L3);
+        },
+        { name: "RangeError", message: /number of bits invalid for bit field 'a'/ },
+      );
+    }
+  });
+
+  it("test_bitfield_rejects_non_integer_types", function () {
+    class In extends Structure {
+      static _fields_ = [["x", c_int32]];
+    }
+    assert.throws(
+      () => {
+        class L extends Structure {
+          static _fields_ = [["a", In, 3]];
+        }
+        sizeof(L);
+      },
+      { name: "TypeError", message: /bit fields not allowed for type In/ },
+    );
+    assert.throws(
+      () => {
+        class M extends Structure {
+          static _fields_ = [["a", POINTER(c_int32), 3]];
+        }
+        sizeof(M);
+      },
+      { name: "TypeError", message: /bit fields not allowed for type LP_/ },
+    );
+    assert.throws(
+      () => {
+        class A extends Structure {
+          static _fields_ = [["a", ARRAY(c_int32, 2), 3]];
+        }
+        sizeof(A);
+      },
+      { name: "TypeError", message: /^bit fields not allowed for type c_\w+_Array_2$/ },
+    );
   });
 });

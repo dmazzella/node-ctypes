@@ -994,7 +994,7 @@ export function query(filter, basePath, scope = SCOPE.SUBTREE, properties = [], 
   const ld = ldapConnect(options.host || host, options);
 
   // Cookie for paging — starts as NULL (empty berval); freed in finally.
-  let cookiePtr = null; // berval* for the cookie
+  let cookiePtr = null; // PBERVAL: the berval* of the cookie
 
   try {
     const attrList = buildAttrList(properties);
@@ -1043,7 +1043,9 @@ export function query(filter, basePath, scope = SCOPE.SUBTREE, properties = [], 
           const totalCount = new c_uint32();
           const newCookiePtr = new c_void_p(); // will receive berval*
           if (Number(ldap.ldap_parse_page_controlW(ld, returnedControlsPtr.value, byref(totalCount), byref(newCookiePtr))) === LDAP_SUCCESS) {
-            newCookie = newCookiePtr.value;
+            // A POINTER(LDAP_BERVAL) parameter takes a pointer instance, not
+            // an integer address (CPython raises ArgumentError): cast it.
+            if (newCookiePtr.value) newCookie = cast(newCookiePtr.value, PBERVAL);
           }
         }
       } finally {
@@ -1056,7 +1058,7 @@ export function query(filter, basePath, scope = SCOPE.SUBTREE, properties = [], 
 
       // 7. No cookie, or an empty one (bv_len 0): no more pages
       if (!newCookie) break;
-      if (!LDAP_BERVAL.from_address(newCookie).bv_len) {
+      if (!newCookie.contents.bv_len) {
         ldap.ber_bvfree(newCookie);
         break;
       }

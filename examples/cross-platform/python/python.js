@@ -1716,7 +1716,8 @@ export class Python {
       case T.PyUnicode_Type: {
         const size = new c_ssize_t();
         const data = this.#check(api.PyUnicode_AsUTF8AndSize(ptr, byref(size)));
-        return string_at(data, Number(size.value));
+        // string_at returns the bytes (Latin-1 code units, Python bytes): decode them as UTF-8.
+        return Buffer.from(string_at(data, Number(size.value)), "latin1").toString("utf8");
       }
       case T.PyBytes_Type: {
         const data = new c_void_p();
@@ -2345,7 +2346,7 @@ export class Python {
     const def = new PyMethodDef(name, this.#trampoline, METH_VARARGS | METH_KEYWORDS, null);
     this.#functions.set(id, { fn, def, isClass: isClass(fn) }); // def must outlive the Python function
     try {
-      const cfunc = this.#using(this.#check(api.PyLong_FromLongLong(id)), (self) => this.#check(api.PyCFunction_NewEx(def, self, null)));
+      const cfunc = this.#using(this.#check(api.PyLong_FromLongLong(id)), (self) => this.#check(api.PyCFunction_NewEx(byref(def), self, null)));
       // Thread check and release notification: see BRIDGE.
       return this.#callRaw(this.#bridge.wrap, [cfunc, this.#toPy(id)]);
     } catch (error) {

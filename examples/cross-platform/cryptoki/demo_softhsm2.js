@@ -45,10 +45,13 @@ module.C_Initialize(null);
 cleanup.defer(() => module.C_Finalize(null));
 
 // Attribute pointers need backing ctypes scalars or buffers, not JS primitives.
+// As in CPython, cast() takes a scalar's address through byref(), not the
+// scalar itself.
 function template(entries) {
   const attributes = entries.map(([type, value]) => {
     const data = typeof value === "boolean" ? new types.CK_BBOOL(value ? ck.CK_TRUE : ck.CK_FALSE) : typeof value === "bigint" ? new types.CK_ULONG(value) : value;
-    return new types.CK_ATTRIBUTE(type, ctypes.cast(data, ctypes.c_void_p), BigInt(ctypes.sizeof(data)));
+    const pointer = ctypes.cast(Buffer.isBuffer(data) ? data : ctypes.byref(data), ctypes.c_void_p);
+    return new types.CK_ATTRIBUTE(type, pointer, BigInt(ctypes.sizeof(data)));
   });
   return ctypes.ARRAY(types.CK_ATTRIBUTE, attributes.length)(...attributes);
 }
@@ -75,7 +78,7 @@ function showKey(key, extra) {
     if (length === ck.CK_UNAVAILABLE_INFORMATION) throw new Error(`${name} is unavailable`);
     if (Type && length !== BigInt(ctypes.sizeof(Type))) throw new Error(`${name} has an unexpected native size`);
     const value = Type ? new Type() : Buffer.alloc(Number(length));
-    attributes[i].pValue = ctypes.cast(value, ctypes.c_void_p);
+    attributes[i].pValue = ctypes.cast(Type ? ctypes.byref(value) : value, ctypes.c_void_p);
     attributes[i].ulValueLen = BigInt(ctypes.sizeof(value));
     return value;
   });
@@ -139,9 +142,11 @@ console.log("Token info:", {
   utcTime: tokenInfo.flags & ck.CKF_CLOCK_ON_TOKEN ? text(tokenInfo.utcTime) : "not available (CKF_CLOCK_ON_TOKEN not set)",
 });
 
-// A read-only token session still allows nonpersistent session keys.
+// A read-only token session still allows nonpersistent session keys. As in
+// CPython, a CFUNCTYPE parameter takes a function pointer instance, not null:
+// CK_NOTIFY() is the NULL notification callback.
 const session = new types.CK_SESSION_HANDLE();
-module.C_OpenSession(slot, ck.CKF_SERIAL_SESSION, null, null, ctypes.byref(session));
+module.C_OpenSession(slot, ck.CKF_SERIAL_SESSION, null, types.CK_NOTIFY(), ctypes.byref(session));
 cleanup.defer(() => module.C_CloseSession(session));
 
 const userPin = Buffer.from("1234");

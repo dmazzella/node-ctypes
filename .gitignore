@@ -8,6 +8,7 @@
 /node_modules
 /tests/python
 .pytest_cache/
+__pycache__/
 /tests/node_modules
 /tests/benchmarks/results/
 /tests/common/__pycache__

@@ -2,8 +2,28 @@
 
 namespace ctypes {
 
+namespace {
+
+// Byte di un aggregato annidato da memoria JS (Buffer, TypedArray, DataView):
+// la lunghezza deve essere esattamente quella dell'aggregato, senza copie
+// parziali né troncamenti silenziosi. false (con eccezione JS) altrimenti.
+[[nodiscard]] bool CopyAggregateBytes(Napi::Env env,
+                                      std::span<const uint8_t> source,
+                                      std::span<uint8_t> target,
+                                      std::string_view what) {
+  if (source.size() != target.size()) {
+    Napi::TypeError::New(env, std::format("{} requires exactly {} bytes, got {}", what, target.size(), source.size()))
+      .ThrowAsJavaScriptException();
+    return false;
+  }
+  std::ranges::copy(source, target.begin());
+  return true;
+}
+
+}  // namespace
+
 // ============================================================================
-// StructInfo - Core logic (come CPython StgInfo)
+// StructInfo - Logica principale (come CPython StgInfo)
 // ============================================================================
 
 StructInfo::StructInfo(bool is_union) : is_union_(is_union), size_(0), alignment_(1) {}
@@ -120,7 +140,7 @@ void StructInfo::CalculateLayout() {
   alignment_ = max_alignment;
 
   if (is_union_) {
-    // Union: size = max(field sizes)
+    // Unione: dimensione = massimo delle dimensioni dei campi
     size_ = 0;
     for (const auto& field : fields_) {
       size_ = std::max(size_, field.size);
@@ -165,7 +185,7 @@ bool StructInfo::JSToStruct(Napi::Env env,
         return false;
       }
     } else if (field.struct_type) {
-      // Nested struct
+      // Struttura annidata
       if (field.is_anonymous) {
         // Anonymous field: leggi i suoi campi direttamente dall'oggetto
         if (!field.struct_type->JSToStruct(env, obj, field_bytes, owners)) {
@@ -175,6 +195,14 @@ bool StructInfo::JSToStruct(Napi::Env env,
         Napi::Value value = obj.Get(field.name);
         if (value.IsUndefined()) {
           continue;  // campo opzionale
+        }
+        // Memoria prima degli oggetti: un Buffer è anche un oggetto, e i suoi
+        // campi per nome sarebbero tutti undefined (campo lasciato a zero).
+        if (const std::optional<std::span<uint8_t>> bytes = MemoryBytes(value)) {
+          if (!CopyAggregateBytes(env, *bytes, field_bytes, std::format("Field {}", field.name))) {
+            return false;
+          }
+          continue;
         }
         if (!value.IsObject()) {
           Napi::TypeError::New(env, std::format("Field {} must be an object", field.name)).ThrowAsJavaScriptException();
@@ -197,6 +225,10 @@ bool StructInfo::JSToStruct(Napi::Env env,
         owners->push_back(Napi::Persistent(value.As<Napi::Object>()));
       }
       if (JSToC(value, field.type, field_bytes) < 0) {
+        if (!env.IsExceptionPending()) {
+          Napi::TypeError::New(env, std::format("Cannot convert value for field '{}'", field.name))
+            .ThrowAsJavaScriptException();
+        }
         return false;
       }
     }
@@ -233,7 +265,7 @@ void StructInfo::WriteFieldsTo(Napi::Env env, const void* buffer, Napi::Object o
 }
 
 // ============================================================================
-// ArrayInfo - Core logic
+// ArrayInfo - Logica principale
 // ============================================================================
 
 ArrayInfo::ArrayInfo(CType element_type, size_t count, std::shared_ptr<StructInfo> element_struct)
@@ -275,7 +307,12 @@ bool ArrayInfo::JSToArray(Napi::Env env,
 
   if (val.IsArray()) {
     Napi::Array arr = val.As<Napi::Array>();
-    const size_t copy_len = std::min<size_t>(arr.Length(), count_);
+    if (arr.Length() > count_) {
+      Napi::RangeError::New(env, std::format("too many initializers ({} > {})", arr.Length(), count_))
+        .ThrowAsJavaScriptException();
+      return false;
+    }
+    const size_t copy_len = arr.Length();
 
     for (size_t i = 0; i < copy_len; i++) {
       Napi::Value elem = arr.Get(static_cast<uint32_t>(i));
@@ -285,35 +322,50 @@ bool ArrayInfo::JSToArray(Napi::Env env,
       const std::span<uint8_t> elem_bytes = bytes.subspan(i * element_size_, element_size_);
 
       if (element_struct_) {
-        // Element è struct
-        if (elem.IsObject()) {
+        // Element è struct: controlla la memoria (Buffer, TypedArray,
+        // DataView) prima di Object, perché una vista è anche un Object.
+        if (const std::optional<std::span<uint8_t>> view = MemoryBytes(elem)) {
+          if (!CopyAggregateBytes(env, *view, elem_bytes, std::format("Array element {}", i))) {
+            return false;
+          }
+        } else if (elem.IsObject()) {
           if (!element_struct_->JSToStruct(env, elem.As<Napi::Object>(), elem_bytes, owners)) {
             return false;
           }
-        } else if (elem.IsBuffer()) {
-          Napi::Buffer<uint8_t> buf = elem.As<Napi::Buffer<uint8_t>>();
-          if (buf.Length() >= element_size_) {
-            std::ranges::copy_n(buf.Data(), element_size_, elem_bytes.begin());
-          }
+        } else {
+          Napi::TypeError::New(env, std::format("Array element {} must be a struct object or Buffer", i))
+            .ThrowAsJavaScriptException();
+          return false;
         }
       } else {
         // Element è tipo primitivo
         if (JSToC(elem, element_type_, elem_bytes) < 0) {
+          if (!env.IsExceptionPending()) {
+            Napi::TypeError::New(env, std::format("Cannot convert array element {}", i)).ThrowAsJavaScriptException();
+          }
           return false;
         }
       }
     }
-  } else if (val.IsBuffer()) {
-    // Buffer già pronto
-    Napi::Buffer<uint8_t> buf = val.As<Napi::Buffer<uint8_t>>();
-    std::ranges::copy_n(buf.Data(), std::min(buf.Length(), size_), bytes.begin());
-  } else if (val.IsString() && (element_type_ == CType::CTYPES_INT8 || element_type_ == CType::CTYPES_CHAR)) {
-    // Stringa → char array
+  } else if (const std::optional<std::span<uint8_t>> view =
+               val.IsObject() && !val.IsArrayBuffer() ? MemoryBytes(val) : std::nullopt) {
+    // Byte già pronti (Buffer, TypedArray, DataView), della lunghezza esatta.
+    if (!CopyAggregateBytes(env, *view, bytes, "Array")) {
+      return false;
+    }
+  } else if (val.IsString() && (element_type_ == CType::CTYPES_INT8 || element_type_ == CType::CTYPES_UINT8 ||
+                                element_type_ == CType::CTYPES_CHAR)) {
+    // Stringa → char array (senza troncamento silenzioso né perdita dell'ultimo byte su lunghezza esatta)
     const std::string str = val.As<Napi::String>().Utf8Value();
     if (count_ > 0) {
-      const size_t copy_len = std::min(str.length(), count_ - 1);
-      std::ranges::copy_n(reinterpret_cast<const uint8_t*>(str.data()), copy_len, bytes.begin());
-      bytes[copy_len] = 0;
+      if (str.length() > count_) {
+        Napi::RangeError::New(env, std::format("byte string too long ({}, maximum length {})", str.length(), count_))
+          .ThrowAsJavaScriptException();
+        return false;
+      }
+      if (!str.empty()) {
+        std::ranges::copy_n(reinterpret_cast<const uint8_t*>(str.data()), str.length(), bytes.begin());
+      }
     }
   } else {
     Napi::TypeError::New(env, "Expected array, buffer, or string").ThrowAsJavaScriptException();

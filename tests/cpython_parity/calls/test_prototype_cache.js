@@ -29,6 +29,15 @@ describe("TestPrototypeCache", function () {
     assert.notEqual(c.CFUNCTYPE(First, First), c.CFUNCTYPE(Second, Second));
   });
 
+  it("test_call_flags_are_part_of_identity", function () {
+    const plain = c.CFUNCTYPE(c.c_int32, c.c_int32);
+    const withErrno = c.CFUNCTYPE(c.c_int32, c.c_int32, { use_errno: true });
+    assert.notStrictEqual(plain, withErrno);
+    assert.strictEqual(withErrno, c.CFUNCTYPE(c.c_int32, c.c_int32, { use_errno: true }));
+    const fn = withErrno(["fixture_scalar_i32", lib]);
+    assert.strictEqual(fn(42), 42);
+  });
+
   it("test_stdcall_identity", { skip: process.platform !== "win32" && "WINFUNCTYPE requires Windows" }, function () {
     assert.notEqual(c.WINFUNCTYPE(c.c_int32, c.c_int32), c.CFUNCTYPE(c.c_int32, c.c_int32));
     assert.equal(c.WINFUNCTYPE(c.c_int32, c.c_int32), c.WINFUNCTYPE(c.c_int32, c.c_int32));

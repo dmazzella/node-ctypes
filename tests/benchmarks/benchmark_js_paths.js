@@ -1,0 +1,175 @@
+/**
+ * Focused microbenchmarks for the JavaScript layer of node-ctypes:
+ * - POINTER(T) instantiation (`fromAddress`, `pointer(x)`), `.address`,
+ *   `.contents`, `p[0]` and a POINTER(T) restype
+ * - pointer instances passed to POINTER(T) parameters, and `byref()`
+ * - `errcheck` synchronous calls, an `HRESULT` restype and a `use_errno` /
+ *   `use_last_error` library
+ * - `SimpleCData` scalar arguments
+ * - ctypes arrays: construction, `from_buffer`, arrays of arrays `[i][j]`
+ * - `struct()` / `union()` creation, array-field element reads, `ARRAY(structDef, N)`
+ *   element reads, and Structure pointer-field reads
+ * - callbacks receiving POINTER(T) arguments
+ * - `CFUNCTYPE(...)(address)` prototype instantiation
+ *
+ * Usage (from the repository root):
+ *   npm run bench:js-paths                       # console table
+ *   npm run bench:js-paths -- --json             # one JSON object on stdout
+ *   npm run bench:js-paths -- --filter pointer   # cases whose name contains a pattern
+ *   node tests/benchmarks/benchmark_js_paths.js --lib <path to lib/index.js>
+ *
+ * Every case runs once per process. To decide whether a change is a regression,
+ * compare two builds with ab_js_paths.js (fresh process pairs, both orders).
+ */
+
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { performance } from "node:perf_hooks";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+function argValue(name) {
+  const index = process.argv.indexOf(name);
+  return index >= 0 ? process.argv[index + 1] : undefined;
+}
+
+const libArg = argValue("--lib");
+const ctypes = libArg ? await import(pathToFileURL(path.resolve(libArg)).href) : await import("node-ctypes");
+
+const { CDLL, CFUNCTYPE, POINTER, ARRAY, Structure, c_int32, c_void_p, HRESULT, struct, union, pointer, byref } = ctypes;
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const ext = process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so";
+const fixtureCandidates = [path.join(root, "build", "fixture", `ctypes_test_fixture.${ext}`), path.join(root, "build", "fixture", "Release", `ctypes_test_fixture.${ext}`)];
+const fixturePath = fixtureCandidates.find((p) => existsSync(p));
+if (!fixturePath) {
+  console.error("Fixture binary not found. Run `npm run build:test-fixture` first.");
+  process.exit(1);
+}
+
+const lib = new CDLL(fixturePath);
+const libErr = new CDLL(fixturePath, { use_errno: true, use_last_error: true });
+
+const PInt = POINTER(c_int32);
+
+const fScalarPrim = lib.func("fixture_scalar_i32", c_int32, [c_int32]);
+const fScalarCdata = CFUNCTYPE(c_int32, c_int32)(lib.symbol("fixture_scalar_i32"));
+const fErrcheck = CFUNCTYPE(c_int32, c_int32)(lib.symbol("fixture_scalar_i32"));
+fErrcheck.errcheck = (res) => res;
+const fHresult = lib.func("fixture_scalar_i32", HRESULT, [c_int32]);
+const fPtrRet = lib.func("fixture_echo_pointer", PInt, [c_void_p]);
+const fUseErrno = libErr.func("fixture_scalar_i32", c_int32, [c_int32]);
+const fByref = lib.func("fixture_address", c_void_p, [PInt]);
+const fPtrArg = lib.func("fixture_address", c_void_p, [PInt]);
+const fVoidNullary = lib.func("fixture_notify_context", null, []);
+
+// void *fixture_callback_pointer(void *(*callback)(void *), void *value):
+// the callback receives a POINTER(c_int32) instance and returns its address.
+const PtrCallback = CFUNCTYPE(c_void_p, PInt);
+const fCallbackPtr = lib.func("fixture_callback_pointer", c_void_p, [PtrCallback, c_void_p]);
+const ptrCallback = PtrCallback((p) => (p === null ? null : p.address));
+
+const protoScalar = CFUNCTYPE(c_int32, c_int32);
+const scalarAddr = lib.symbol("fixture_scalar_i32");
+
+const x = new c_int32(42);
+const xAddr = ctypes.addressof(x);
+const pX = pointer(x);
+const pBuf = Buffer.alloc(16);
+const IntArr4 = ARRAY(c_int32, 4);
+const intBuf = Buffer.alloc(16);
+const Matrix4 = ARRAY(IntArr4, 4);
+const matrix = Matrix4([1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16]);
+
+const PointDef = struct({ x: c_int32, y: c_int32 });
+const PointArr = ARRAY(PointDef, 4);
+const pts = PointArr({ x: 1, y: 2 }, { x: 3, y: 4 }, { x: 5, y: 6 }, { x: 7, y: 8 });
+const ArrStructDef = struct({ tag: c_int32, values: IntArr4 });
+const arrStruct = ArrStructDef.create({ tag: 1, values: [1, 2, 3, 4] });
+const ArrUnionDef = union({ whole: ctypes.c_int64, values: ARRAY(c_int32, 2) });
+const arrUnion = ArrUnionDef.create({ values: [5, 6] });
+
+class PtrBox extends Structure {
+  static _fields_ = [
+    ["p", PInt],
+    ["n", c_int32],
+  ];
+}
+const ptrBox = new PtrBox(pX, 1);
+
+class ArrBox extends Structure {
+  static _fields_ = [["values", IntArr4]];
+}
+const arrBox = new ArrBox([1, 2, 3, 4]);
+
+function measure(name, iters, fn) {
+  for (let i = 0; i < Math.min(iters, 10000); i++) fn(i);
+  const t0 = performance.now();
+  let sink = 0;
+  for (let i = 0; i < iters; i++) {
+    const r = fn(i);
+    if (r === 999999999) sink++;
+  }
+  const elapsedMs = performance.now() - t0;
+  if (sink < 0) console.error(sink);
+  return { name, nsPerOp: (elapsedMs * 1e6) / iters };
+}
+
+const cases = [
+  ["pointer_fromAddress", 200000, (i) => PInt.fromAddress(0x1000n + BigInt(i & 0xff))],
+  ["pointer_of_instance", 200000, () => pointer(x)],
+  ["pointer_address_read", 400000, () => pX.address],
+  ["pointer_contents_read", 200000, () => pX.contents.value],
+  ["pointer_index_read", 400000, () => pX[0]],
+  ["pointer_field_read", 200000, () => ptrBox.p],
+  ["array_create", 200000, () => IntArr4(1, 2, 3, 4)],
+  ["array_from_buffer", 200000, () => IntArr4.from_buffer(intBuf)],
+  ["array_of_arrays_read", 400000, (i) => matrix[i & 3][(i >> 2) & 3]],
+  ["struct_create", 200000, (i) => PointDef.create({ x: i, y: i + 1 })],
+  ["struct_array_field_read", 400000, (i) => arrStruct.values[i & 3]],
+  ["union_array_field_read", 400000, (i) => arrUnion.values[i & 1]],
+  ["structure_array_field_read", 400000, (i) => arrBox.values[i & 3]],
+  ["array_structdef_read", 200000, (i) => pts[i & 3].x],
+  ["call_scalar_i32_prim", 400000, (i) => fScalarPrim(i)],
+  ["call_scalar_i32_cdata", 200000, () => fScalarCdata(x)],
+  ["call_byref_outparam", 200000, () => fByref(byref(x))],
+  ["call_pointer_instance_arg", 200000, () => fPtrArg(pX)],
+  ["call_errcheck_sync", 200000, (i) => fErrcheck(i)],
+  ["call_hresult_restype", 200000, () => fHresult(0)],
+  ["call_ptr_restype", 200000, () => fPtrRet(pBuf)],
+  ["call_use_errno", 200000, (i) => fUseErrno(i)],
+  ["call_void_nullary", 400000, () => fVoidNullary()],
+  ["callback_pointer_arg", 100000, () => fCallbackPtr(ptrCallback, xAddr)],
+  ["funcptr_instantiate", 10000, () => protoScalar(scalarAddr)],
+];
+
+// Self-check: every case must compute what it claims before it is timed.
+if (fCallbackPtr(ptrCallback, xAddr) !== xAddr) throw new Error("callback_pointer_arg: wrong address");
+if (fPtrArg(pX) !== xAddr) throw new Error("call_pointer_instance_arg: wrong address");
+if (matrix[2][3] !== 12 || arrStruct.values[3] !== 4 || arrUnion.values[1] !== 6 || arrBox.values[2] !== 3) {
+  throw new Error("array element reads: wrong values");
+}
+if (ptrBox.p.contents.value !== 42 || pX[0] !== 42) throw new Error("pointer reads: wrong values");
+
+const filter = argValue("--filter");
+const patterns = filter ? filter.split(",").map((s) => s.trim()) : null;
+const selected = patterns ? cases.filter(([name]) => patterns.some((p) => name.includes(p))) : cases;
+
+const jsonMode = process.argv.includes("--json");
+const out = {};
+if (!jsonMode) {
+  console.log(`node-ctypes JS hot-path benchmarks (Node ${process.version}, ${process.platform}/${process.arch})`);
+}
+for (const [name, iters, fn] of selected) {
+  const { nsPerOp } = measure(name, iters, fn);
+  out[name] = nsPerOp;
+  if (!jsonMode) {
+    console.log(`  ${name.padEnd(28)} ${nsPerOp.toFixed(1).padStart(9)} ns/op`);
+  }
+}
+if (jsonMode) {
+  console.log(JSON.stringify(out));
+}
+
+ptrCallback.release();
+lib.close();
+libErr.close();

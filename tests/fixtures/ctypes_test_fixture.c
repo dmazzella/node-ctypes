@@ -8,11 +8,13 @@
  */
 
 #include <errno.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -399,6 +401,45 @@ FIXTURE_CONVERSION(narrow_bool, bool, int32_t)
 
 #undef FIXTURE_CONVERSION
 
+/* A C bool byte other than 0/1 (as from code that stores another value in a
+ * bool's byte): Python ctypes reads any non-zero c_bool result as True. */
+FIXTURE_API uint8_t fixture_bool_byte(void) {
+  return 2;
+}
+
+FIXTURE_API uint8_t fixture_bool_byte_from(uint8_t flag) {
+  return flag ? 2 : 0;
+}
+
+FIXTURE_API uint8_t fixture_bool_byte_pointer(const void* pointer) {
+  return pointer ? 2 : 0;
+}
+
+FIXTURE_API uint8_t fixture_bool_byte_sum(int32_t a, int32_t b) {
+  return (uint8_t)(a + b);
+}
+
+FIXTURE_API uint8_t fixture_bool_byte_sum5(int32_t a, int32_t b, int32_t c, int32_t d, int32_t e) {
+  return (uint8_t)(a + b + c + d + e);
+}
+
+FIXTURE_API uint8_t fixture_bool_byte_mixed(int8_t a, double b) {
+  return (uint8_t)(a + (int32_t)b);
+}
+
+/* Memory access at an arbitrary address: on Windows an access violation, which
+ * Python ctypes reports as OSError (the process dies on POSIX). */
+FIXTURE_API int32_t fixture_fault_read(uintptr_t address) {
+  return *(volatile int32_t*)address;
+}
+
+FIXTURE_API void fixture_fault_write(uintptr_t address, int32_t value) {
+  *(volatile int32_t*)address = value;
+}
+
+FIXTURE_API double fixture_fault_read_double(uintptr_t address, double scale) {
+  return *(volatile double*)address * scale;
+}
 FIXTURE_API double fixture_exact_mixed(int32_t a, double b, float c, int32_t d) {
   return a + 2 * b + 3 * c + d;
 }
@@ -715,6 +756,23 @@ FIXTURE_API int32_t fixture_point_sum(struct FixturePoint value) {
   return value.x + value.y;
 }
 
+/* A 1 MiB structure by value: libffi copies it onto the stack of the calling thread. */
+struct FixtureMegabyte {
+  uint8_t data[1 << 20];
+};
+
+FIXTURE_API uint32_t fixture_megabyte_ends(struct FixtureMegabyte value) {
+  return value.data[0] + 256u * value.data[sizeof(value.data) - 1];
+}
+
+/* The structure is a copy: the callback can release the caller's memory. */
+FIXTURE_API int32_t fixture_point_reenter(struct FixturePoint value, void (*callback)(void)) {
+  if (callback) {
+    callback();
+  }
+  return value.x + value.y;
+}
+
 FIXTURE_API int32_t fixture_point_callback(int32_t (*callback)(struct FixturePoint), int32_t x, int32_t y) {
   struct FixturePoint value = {x, y};
   return callback(value);
@@ -993,6 +1051,78 @@ FIXTURE_API struct FixtureHFA_f64_4 fixture_variadic_hfa(struct FixtureHFA_f64_4
     value.values[i] += (i + 1) * delta;
   }
   return value;
+}
+
+/* Structures read with va_arg: passed by value beyond argtypes, as CPython does. */
+FIXTURE_API int32_t fixture_variadic_point_sum(int32_t count, ...) {
+  va_list arguments;
+  va_start(arguments, count);
+  int32_t total = 0;
+  for (int32_t i = 0; i < count; i++) {
+    const struct FixturePoint point = va_arg(arguments, struct FixturePoint);
+    total += (i + 1) * (10 * point.x + point.y);
+  }
+  va_end(arguments);
+  return total;
+}
+
+/* A structure larger than 16 bytes (passed by reference by the Win64 and AArch64
+   variadic conventions, on the stack by SysV) between scalar variadic arguments. */
+FIXTURE_API double fixture_variadic_large_sum(int32_t count, ...) {
+  va_list arguments;
+  va_start(arguments, count);
+  double total = 0;
+  for (int32_t i = 0; i < count; i++) {
+    const int32_t weight = va_arg(arguments, int32_t);
+    const struct FixtureHFA_f64_5 value = va_arg(arguments, struct FixtureHFA_f64_5);
+    total += weight * fixture_hfa_f64_5_sum(value);
+  }
+  va_end(arguments);
+  return total;
+}
+
+/* A FixturePoint (tag 0) or a FixtureHFA_f32_2 (tag 1) at the same variadic position:
+   two layouts of the same size in different register classes on SysV and AArch64. */
+FIXTURE_API double fixture_variadic_tagged(int32_t tag, ...) {
+  va_list arguments;
+  va_start(arguments, tag);
+  double result;
+  if (tag == 0) {
+    const struct FixturePoint point = va_arg(arguments, struct FixturePoint);
+    result = 10.0 * point.x + point.y;
+  } else {
+    const struct FixtureHFA_f32_2 pair = va_arg(arguments, struct FixtureHFA_f32_2);
+    result = fixture_hfa_f32_2_sum(pair);
+  }
+  va_end(arguments);
+  return result;
+}
+
+/* Not variadic: a double and a floating-point pair that a caller passes beyond a
+   one-item argtypes still arrive as fixed arguments (FP registers on AArch64). */
+FIXTURE_API double fixture_fixed_after_prefix(int32_t scale,
+                                              double offset,
+                                              struct FixtureHFA_f32_2 pair,
+                                              int32_t last) {
+  return scale * offset + fixture_hfa_f32_2_sum(pair) + 100 * last;
+}
+
+/* A pointer and an integer before the variadic arguments, like sprintf: an int32
+   (tag 0), a double (tag 1) or a FixturePoint (tag 2), plus 1000 for a non-NULL base. */
+FIXTURE_API double fixture_pointer_variadic(const void* base, int32_t tag, ...) {
+  va_list arguments;
+  va_start(arguments, tag);
+  double result = base != NULL ? 1000.0 : 0.0;
+  if (tag == 0) {
+    result += va_arg(arguments, int32_t);
+  } else if (tag == 1) {
+    result += va_arg(arguments, double);
+  } else {
+    const struct FixturePoint point = va_arg(arguments, struct FixturePoint);
+    result += 10.0 * point.x + point.y;
+  }
+  va_end(arguments);
+  return result;
 }
 
 struct FixtureMixedAggregate {
@@ -1504,7 +1634,848 @@ struct FixtureAligned32 {
   int64_t b, c, d;
 };
 
-FIXTURE_API int64_t fixture_aligned_after_registers(int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t a7, int64_t stacked,
+FIXTURE_API int64_t fixture_aligned_after_registers(int64_t a0,
+                                                    int64_t a1,
+                                                    int64_t a2,
+                                                    int64_t a3,
+                                                    int64_t a4,
+                                                    int64_t a5,
+                                                    int64_t a6,
+                                                    int64_t a7,
+                                                    int64_t stacked,
                                                     struct FixtureAligned32 value) {
-  return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + stacked * 100000 + value.a + value.b * 10 + value.c * 100 + value.d * 1000;
+  return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + stacked * 100000 + value.a + value.b * 10 + value.c * 100 +
+         value.d * 1000;
 }
+
+static int64_t fixture_sum_bytes24(const struct FixtureBytes24* value) {
+  int64_t sum = 0;
+  for (int i = 0; i < 24; i++) {
+    sum += (int64_t)(i + 1) * value->values[i];
+  }
+  return sum;
+}
+
+/* Several indirect aggregates (> 16 bytes) after the integer registers,
+   interleaved with 16-aligned stack aggregates: libffi before 3.8.2 could
+   reserve too little AArch64 stack for them (GHSA-wc36-xxj4-cxh5). */
+FIXTURE_API int64_t fixture_many_large_aligned(struct FixtureBytes24 b0,
+                                               struct FixtureBytes24 b1,
+                                               struct FixtureBytes24 b2,
+                                               struct FixtureBytes24 b3,
+                                               struct FixtureBytes24 b4,
+                                               struct FixtureBytes24 b5,
+                                               struct FixtureBytes24 b6,
+                                               struct FixtureBytes24 b7,
+                                               struct FixtureBytes24 b8,
+                                               struct FixtureAligned a0,
+                                               struct FixtureBytes24 b9,
+                                               struct FixtureAligned a1,
+                                               struct FixtureAligned a2,
+                                               struct FixtureBytes24 b10,
+                                               struct FixtureAligned32 big,
+                                               struct FixtureAligned a3,
+                                               int64_t tail) {
+  const struct FixtureBytes24* bs[11] = {&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10};
+  const struct FixtureAligned* as[4] = {&a0, &a1, &a2, &a3};
+  int64_t sum = 0;
+  for (int i = 0; i < 11; i++) {
+    sum += (int64_t)(i + 1) * fixture_sum_bytes24(bs[i]);
+  }
+  for (int i = 0; i < 4; i++) {
+    sum += (int64_t)(i + 12) * ((int64_t)as[i]->a * 1000 + (int64_t)as[i]->b);
+  }
+  sum += 16 * (big.a + 10 * big.b + 100 * big.c + 1000 * big.d);
+  sum += 17 * tail;
+  return sum;
+}
+
+#ifndef _MSC_VER
+/* A by-value aggregate aligned beyond the stack alignment (32 bytes) after an
+   odd stack slot, in a call, a return and a callback: libffi before 3.8.2
+   misplaced it (GHSA-rwpw-56v4-44r3). MSVC cannot pass such aggregates by
+   value. */
+struct FixtureOverAligned32 {
+  _Alignas(32) int64_t a;
+  int64_t b, c, d;
+};
+
+FIXTURE_API int64_t fixture_overaligned32_call(int64_t a0,
+                                               int64_t a1,
+                                               int64_t a2,
+                                               int64_t a3,
+                                               int64_t a4,
+                                               int64_t a5,
+                                               int64_t a6,
+                                               int64_t a7,
+                                               int8_t odd,
+                                               struct FixtureOverAligned32 v,
+                                               struct FixtureBytes24 trio,
+                                               int32_t tail) {
+  if (((uintptr_t)&v & 31u) != 0) {
+    return -1;
+  }
+  int64_t sum = a0 + 2 * a1 + 3 * a2 + 5 * a3 + 7 * a4 + 11 * a5 + 13 * a6 + 17 * a7;
+  sum += (int64_t)odd * 19;
+  sum += v.a * 23 + v.b * 29 + v.c * 31 + v.d * 37;
+  for (int i = 0; i < 24; i++) {
+    sum += (int64_t)trio.values[i] * (41 + i);
+  }
+  sum += (int64_t)tail * 67;
+  return sum;
+}
+
+FIXTURE_API struct FixtureOverAligned32 fixture_overaligned32_make(int64_t seed) {
+  struct FixtureOverAligned32 v = {seed + 1, seed + 2, seed + 3, seed + 4};
+  return v;
+}
+
+FIXTURE_API int64_t fixture_overaligned32_callback(int64_t (*cb)(int64_t,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 int64_t,
+                                                                 int8_t,
+                                                                 struct FixtureOverAligned32,
+                                                                 struct FixtureBytes24,
+                                                                 int32_t),
+                                                   int64_t seed) {
+  struct FixtureOverAligned32 v = {seed + 10, seed + 20, seed + 30, seed + 40};
+  struct FixtureBytes24 trio;
+  for (int i = 0; i < 24; i++) {
+    trio.values[i] = (uint8_t)((seed + i) & 255);
+  }
+  return cb(1, -2, 3, -4, 5, -6, 7, -8, -19, v, trio, 12345);
+}
+#endif
+
+/* A call of known duration with a string argument: keeps the calling thread
+ * busy for `microseconds`, then returns the length of `text` (read after the
+ * wait). */
+FIXTURE_API size_t fixture_busy_wait_strlen(const char* text, uint32_t microseconds) {
+  fixture_busy_wait_us(microseconds);
+  return text == NULL ? 0 : strlen(text);
+}
+
+/* fixture_callback_loop, then sets `*done` to 1: shows whether the call ran
+ * to completion (for example before a worker finished terminating). */
+FIXTURE_API int64_t fixture_callback_loop_done(int32_t (*callback)(int32_t), int32_t count, int32_t* done) {
+  const int64_t result = fixture_callback_loop(callback, count);
+  *done = 1;
+  return result;
+}
+
+/* Keeps the calling thread busy for `microseconds`, then fills `size` bytes of
+ * `target` with `value` and sets `*done` to 1. */
+FIXTURE_API void fixture_busy_fill(uint8_t* target, int32_t value, size_t size, uint32_t microseconds, int32_t* done) {
+  fixture_busy_wait_us(microseconds);
+  memset(target, value, size);
+  *done = 1;
+}
+
+/* Wide results of an int32 argument (core direct entries for non-int32 results). */
+FIXTURE_API int64_t fixture_widen_i64(int32_t value) {
+  return value;
+}
+
+FIXTURE_API uint64_t fixture_widen_u64(int32_t value) {
+  return (uint64_t)(int64_t)value;
+}
+
+/* An export named like a CDLL member (lib.func): reached through item access. */
+FIXTURE_API int32_t func(int32_t value) {
+  return value * 3;
+}
+
+/* Native memory of the fixture C runtime (malloc/free of the same CRT). */
+FIXTURE_API void* fixture_alloc(size_t size) {
+  return calloc(1, size);
+}
+
+FIXTURE_API void fixture_free(void* pointer) {
+  free(pointer);
+}
+
+/* ── CPython _ctypes_test parity exports ──────────────────────────────────────── */
+
+FIXTURE_API int an_integer = 42;
+FIXTURE_API int get_an_integer(void) {
+  return an_integer;
+}
+
+static long long cpy_last_tf_arg_s = 0;
+static unsigned long long cpy_last_tf_arg_u = 0;
+
+FIXTURE_API long long get_last_tf_arg_s(void) {
+  return cpy_last_tf_arg_s;
+}
+
+FIXTURE_API unsigned long long get_last_tf_arg_u(void) {
+  return cpy_last_tf_arg_u;
+}
+
+FIXTURE_API signed char tf_b(signed char c) {
+  cpy_last_tf_arg_s = c;
+  return (signed char)(c / 3);
+}
+FIXTURE_API signed char tf_bb(signed char a, signed char c) {
+  (void)a;
+  cpy_last_tf_arg_s = c;
+  return (signed char)(c / 3);
+}
+FIXTURE_API unsigned char tf_B(unsigned char c) {
+  cpy_last_tf_arg_u = c;
+  return (unsigned char)(c / 3);
+}
+FIXTURE_API unsigned char tf_bB(signed char a, unsigned char c) {
+  (void)a;
+  cpy_last_tf_arg_u = c;
+  return (unsigned char)(c / 3);
+}
+FIXTURE_API short tf_h(short c) {
+  cpy_last_tf_arg_s = c;
+  return (short)(c / 3);
+}
+FIXTURE_API short tf_bh(signed char a, short c) {
+  (void)a;
+  cpy_last_tf_arg_s = c;
+  return (short)(c / 3);
+}
+FIXTURE_API unsigned short tf_H(unsigned short c) {
+  cpy_last_tf_arg_u = c;
+  return (unsigned short)(c / 3);
+}
+FIXTURE_API unsigned short tf_bH(signed char a, unsigned short c) {
+  (void)a;
+  cpy_last_tf_arg_u = c;
+  return (unsigned short)(c / 3);
+}
+FIXTURE_API int tf_i(int c) {
+  cpy_last_tf_arg_s = c;
+  return c / 3;
+}
+FIXTURE_API int tf_bi(signed char a, int c) {
+  (void)a;
+  cpy_last_tf_arg_s = c;
+  return c / 3;
+}
+FIXTURE_API unsigned int tf_I(unsigned int c) {
+  cpy_last_tf_arg_u = c;
+  return c / 3;
+}
+FIXTURE_API unsigned int tf_bI(signed char a, unsigned int c) {
+  (void)a;
+  cpy_last_tf_arg_u = c;
+  return c / 3;
+}
+FIXTURE_API long tf_l(long c) {
+  cpy_last_tf_arg_s = c;
+  return c / 3;
+}
+FIXTURE_API long tf_bl(signed char a, long c) {
+  (void)a;
+  cpy_last_tf_arg_s = c;
+  return c / 3;
+}
+FIXTURE_API unsigned long tf_L(unsigned long c) {
+  cpy_last_tf_arg_u = c;
+  return c / 3;
+}
+FIXTURE_API unsigned long tf_bL(signed char a, unsigned long c) {
+  (void)a;
+  cpy_last_tf_arg_u = c;
+  return c / 3;
+}
+FIXTURE_API long long tf_q(long long c) {
+  cpy_last_tf_arg_s = c;
+  return c / 3;
+}
+FIXTURE_API long long tf_bq(signed char a, long long c) {
+  (void)a;
+  cpy_last_tf_arg_s = c;
+  return c / 3;
+}
+FIXTURE_API unsigned long long tf_Q(unsigned long long c) {
+  cpy_last_tf_arg_u = c;
+  return c / 3;
+}
+FIXTURE_API unsigned long long tf_bQ(signed char a, unsigned long long c) {
+  (void)a;
+  cpy_last_tf_arg_u = c;
+  return c / 3;
+}
+FIXTURE_API float tf_f(float c) {
+  cpy_last_tf_arg_s = (long long)c;
+  return c / 3.0f;
+}
+FIXTURE_API float tf_bf(signed char a, float c) {
+  (void)a;
+  cpy_last_tf_arg_s = (long long)c;
+  return c / 3.0f;
+}
+FIXTURE_API double tf_d(double c) {
+  cpy_last_tf_arg_s = (long long)c;
+  return c / 3.0;
+}
+FIXTURE_API double tf_bd(signed char a, double c) {
+  (void)a;
+  cpy_last_tf_arg_s = (long long)c;
+  return c / 3.0;
+}
+FIXTURE_API long double tf_D(long double c) {
+  cpy_last_tf_arg_s = (long long)c;
+  return c / 3.0L;
+}
+FIXTURE_API long double tf_bD(signed char a, long double c) {
+  (void)a;
+  cpy_last_tf_arg_s = (long long)c;
+  return c / 3.0L;
+}
+FIXTURE_API void tv_i(int c) {
+  cpy_last_tf_arg_s = c;
+}
+
+FIXTURE_API int _testfunc_i_bhilfd(signed char b, short h, int i, long l, float f, double d) {
+  return (int)(b + h + i + l + f + d);
+}
+FIXTURE_API float _testfunc_f_bhilfd(signed char b, short h, int i, long l, float f, double d) {
+  return (float)(b + h + i + l + f + d);
+}
+FIXTURE_API double _testfunc_d_bhilfd(signed char b, short h, int i, long l, float f, double d) {
+  return (double)(b + h + i + l + f + d);
+}
+FIXTURE_API long double _testfunc_D_bhilfD(signed char b, short h, int i, long l, float f, long double D) {
+  return (long double)(b + h + i + l + f + D);
+}
+
+/* long double (c_longdouble) through every marshalling path: aggregates by
+   value, pointers, variadic arguments and callbacks. */
+typedef struct {
+  signed char c;
+  long double d;
+} LDStruct;
+typedef union {
+  long double d;
+} LDUnion;
+typedef union {
+  long double d;
+  int i;
+} LDMixUnion;
+
+FIXTURE_API LDStruct tf_ld_struct(LDStruct s) {
+  s.c += 1;
+  s.d *= 2;
+  return s;
+}
+FIXTURE_API LDUnion tf_ld_union(LDUnion u) {
+  u.d *= 2;
+  return u;
+}
+FIXTURE_API LDMixUnion tf_ld_mix_union(LDMixUnion u) {
+  u.d += 1;
+  return u;
+}
+FIXTURE_API size_t ld_struct_offset(void) {
+  return offsetof(LDStruct, d);
+}
+FIXTURE_API size_t ld_struct_size(void) {
+  return sizeof(LDStruct);
+}
+FIXTURE_API void ld_store(long double* p, long double v) {
+  *p = v;
+}
+FIXTURE_API long double ld_load(const long double* p) {
+  return *p;
+}
+FIXTURE_API long double ld_sum(int n, ...) {
+  va_list ap;
+  long double s = 0;
+  va_start(ap, n);
+  for (int k = 0; k < n; k++) {
+    s += va_arg(ap, long double);
+  }
+  va_end(ap);
+  return s;
+}
+FIXTURE_API long double ld_callback(long double (*fn)(signed char, long double), long double x) {
+  return fn(2, x) + 1;
+}
+
+FIXTURE_API long long _testfunc_q_bhilfd(signed char b, short h, int i, long l, float f, double d) {
+  return (long long)(b + h + i + l + f + d);
+}
+FIXTURE_API long long _testfunc_q_bhilfdq(signed char b, short h, int i, long l, float f, double d, long long q) {
+  return (long long)(b + h + i + l + f + d + q);
+}
+
+FIXTURE_API void _testfunc_v(int a, int b, int* presult) {
+  *presult = a + b;
+}
+FIXTURE_API void* _testfunc_p_p(void* s) {
+  return s;
+}
+FIXTURE_API char* _testfunc_c_p_p(int* argc, char** argv) {
+  if (!argc || *argc <= 0 || !argv) {
+    return NULL;
+  }
+  return argv[*argc - 1];
+}
+FIXTURE_API int* _testfunc_ai8(int a[8]) {
+  return a;
+}
+FIXTURE_API double my_sqrt(double a) {
+  return sqrt(a);
+}
+FIXTURE_API char* my_strchr(const char* s, int c) {
+  return strchr(s, c);
+}
+FIXTURE_API void* get_strchr(void) {
+  return (void*)&my_strchr;
+}
+FIXTURE_API char* my_strtok(char* token, const char* delim) {
+  return strtok(token, delim);
+}
+FIXTURE_API void my_qsort(void* base, size_t num, size_t width, int (*compare)(const void*, const void*)) {
+  qsort(base, num, width, compare);
+}
+FIXTURE_API char* my_strdup(const char* src) {
+  size_t len = strlen(src);
+  char* dst = (char*)malloc(len + 1);
+  if (dst != NULL) {
+    memcpy(dst, src, len + 1);
+  }
+  return dst;
+}
+FIXTURE_API wchar_t* my_wcsdup(const wchar_t* src) {
+  size_t len = wcslen(src);
+  wchar_t* dst = (wchar_t*)malloc((len + 1) * sizeof(wchar_t));
+  if (dst != NULL) {
+    memcpy(dst, src, (len + 1) * sizeof(wchar_t));
+  }
+  return dst;
+}
+FIXTURE_API size_t my_wcslen(const wchar_t* src) {
+  return wcslen(src);
+}
+FIXTURE_API void my_free(void* ptr) {
+  free(ptr);
+}
+
+FIXTURE_API double integrate(double a, double b, double (*f)(double), long nstep) {
+  double dx = (b - a) / (double)nstep;
+  double sum = 0.5 * (f(a) + f(b));
+  for (long i = 1; i < nstep; i++) {
+    sum += f(a + (double)i * dx);
+  }
+  return sum * dx;
+}
+
+typedef struct {
+  int x;
+  int y;
+} CpyPoint;
+
+FIXTURE_API int _testfunc_byval(CpyPoint in, CpyPoint* pout) {
+  if (pout) {
+    *pout = in;
+  }
+  return in.x + in.y;
+}
+
+typedef struct {
+  short x;
+  short y;
+} CpyS2H;
+
+FIXTURE_API CpyS2H ret_2h_func(CpyS2H inp) {
+  inp.x *= 2;
+  inp.y *= 3;
+  return inp;
+}
+
+typedef struct {
+  int a, b, c, d, e, f, g, h;
+} CpyS8I;
+
+FIXTURE_API CpyS8I ret_8i_func(CpyS8I inp) {
+  inp.a *= 2;
+  inp.b *= 3;
+  inp.c *= 4;
+  inp.d *= 5;
+  inp.e *= 6;
+  inp.f *= 7;
+  inp.g *= 8;
+  inp.h *= 9;
+  return inp;
+}
+
+FIXTURE_API int _testfunc_callback_i_if(int value, int (*func)(int)) {
+  int sum = 0;
+  while (value != 0) {
+    sum += func(value);
+    value /= 2;
+  }
+  return sum;
+}
+
+FIXTURE_API long long _testfunc_callback_q_qf(long long value, long long (*func)(long long)) {
+  long long sum = 0;
+  while (value != 0) {
+    sum += func(value);
+    value /= 2;
+  }
+  return sum;
+}
+
+FIXTURE_API int _testfunc_callback_with_pointer(int (*func)(int*)) {
+  int table[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  return func(table);
+}
+
+FIXTURE_API int _testfunc_cbk_reg_int(int a, int b, int c, int d, int e, int (*func)(int, int, int, int, int)) {
+  return func(a * a, b * b, c * c, d * d, e * e);
+}
+
+FIXTURE_API double _testfunc_cbk_reg_double(double a,
+                                            double b,
+                                            double c,
+                                            double d,
+                                            double e,
+                                            double (*func)(double, double, double, double, double)) {
+  return func(a * a, b * b, c * c, d * d, e * e);
+}
+
+typedef struct {
+  unsigned long first;
+  unsigned long second;
+  unsigned long third;
+} CpyLargeStruct;
+
+FIXTURE_API void _testfunc_cbk_large_struct(CpyLargeStruct s, void (*func)(CpyLargeStruct)) {
+  func(s);
+}
+
+FIXTURE_API void _testfunc_large_struct_update_value(CpyLargeStruct s) {
+  s.first = 0x0badf00dUL;
+  s.second = 0x0badf00dUL;
+  s.third = 0x0badf00dUL;
+}
+
+typedef struct {
+  unsigned int first;
+  unsigned int second;
+} CpyRegStruct;
+
+static CpyRegStruct cpy_last_tfrsuv_arg = {0, 0};
+
+FIXTURE_API void _testfunc_reg_struct_update_value(CpyRegStruct s) {
+  cpy_last_tfrsuv_arg = s;
+  s.first = 0x0badf00dU;
+  s.second = 0x0badf00dU;
+}
+
+FIXTURE_API CpyRegStruct get_last_tfrsuv_arg(void) {
+  return cpy_last_tfrsuv_arg;
+}
+
+typedef struct {
+  unsigned char data[16];
+} CpyTest2;
+typedef struct {
+  float data[2];
+  float more_data[2];
+} CpyTest3A;
+typedef struct {
+  double data[2];
+} CpyTest3B;
+typedef struct {
+  double data[4];
+} CpyTest3C;
+typedef struct {
+  double data[8];
+} CpyTest3D;
+typedef struct {
+  double data[9];
+} CpyTest3E;
+
+FIXTURE_API int _testfunc_array_in_struct2(CpyTest2 s) {
+  int sum = 0;
+  for (int i = 0; i < 16; i++) {
+    sum += s.data[i];
+  }
+  return sum;
+}
+FIXTURE_API double _testfunc_array_in_struct3A(CpyTest3A s) {
+  return s.data[0] + s.data[1] + s.more_data[0] + s.more_data[1];
+}
+FIXTURE_API double _testfunc_array_in_struct3B(CpyTest3B s) {
+  double sum = 0;
+  for (int i = 0; i < 2; i++) {
+    sum += s.data[i];
+  }
+  return sum;
+}
+FIXTURE_API CpyTest3B _testfunc_array_in_struct3B_set_defaults(void) {
+  CpyTest3B s;
+  for (int i = 0; i < 2; i++) {
+    s.data[i] = i + 1;
+  }
+  return s;
+}
+FIXTURE_API double _testfunc_array_in_struct3C(CpyTest3C s) {
+  double sum = 0;
+  for (int i = 0; i < 4; i++) {
+    sum += s.data[i];
+  }
+  return sum;
+}
+FIXTURE_API CpyTest3C _testfunc_array_in_struct3C_set_defaults(void) {
+  CpyTest3C s;
+  for (int i = 0; i < 4; i++) {
+    s.data[i] = i + 1;
+  }
+  return s;
+}
+FIXTURE_API double _testfunc_array_in_struct3D(CpyTest3D s) {
+  double sum = 0;
+  for (int i = 0; i < 8; i++) {
+    sum += s.data[i];
+  }
+  return sum;
+}
+FIXTURE_API CpyTest3D _testfunc_array_in_struct3D_set_defaults(void) {
+  CpyTest3D s;
+  for (int i = 0; i < 8; i++) {
+    s.data[i] = i + 1;
+  }
+  return s;
+}
+FIXTURE_API double _testfunc_array_in_struct3E(CpyTest3E s) {
+  double sum = 0;
+  for (int i = 0; i < 9; i++) {
+    sum += s.data[i];
+  }
+  return sum;
+}
+FIXTURE_API CpyTest3E _testfunc_array_in_struct3E_set_defaults(void) {
+  CpyTest3E s;
+  for (int i = 0; i < 9; i++) {
+    s.data[i] = i + 1;
+  }
+  return s;
+}
+
+typedef struct {
+  int an_int;
+  int another_int;
+} CpyNested1;
+typedef union {
+  long a_long;
+  CpyNested1 a_struct;
+} CpyTest4;
+typedef struct {
+  int an_int;
+  CpyTest4 a_union;
+} CpyNested2;
+typedef struct {
+  int an_int;
+  CpyNested2 nested;
+  int another_int;
+} CpyTest5;
+
+FIXTURE_API long _testfunc_union_by_reference1(CpyTest4* s) {
+  long v = s->a_long;
+  memset(s, 0, sizeof(*s));
+  return v;
+}
+FIXTURE_API long _testfunc_union_by_reference2(CpyTest4* s) {
+  long v = s->a_struct.an_int + s->a_struct.another_int;
+  memset(s, 0, sizeof(*s));
+  return v;
+}
+FIXTURE_API long _testfunc_union_by_reference3(CpyTest5* s) {
+  long v = s->an_int + s->nested.an_int + s->another_int;
+  memset(s, 0, sizeof(*s));
+  return v;
+}
+
+typedef struct {
+  int A : 1;
+  int B : 2;
+  int C : 3;
+  int D : 2;
+} CpyTest6;
+typedef struct {
+  unsigned int A : 1;
+  unsigned int B : 2;
+  unsigned int C : 3;
+  unsigned int D : 2;
+} CpyTest7;
+
+FIXTURE_API long _testfunc_bitfield_by_reference1(CpyTest6* s) {
+  long v = s->A + s->B + s->C + s->D;
+  s->A = s->B = s->C = s->D = 0;
+  return v;
+}
+FIXTURE_API long _testfunc_bitfield_by_reference2(CpyTest7* s) {
+  long v = s->A + s->B + s->C + s->D;
+  s->A = s->B = s->C = s->D = 0;
+  return v;
+}
+
+typedef struct {
+  int A : 1;
+  int B : 2;
+  int C : 3;
+  int D : 4;
+  int E : 5;
+  int F : 6;
+  int G : 7;
+  int H : 8;
+  int I : 9;
+  short M : 1;
+  short N : 2;
+  short O : 3;
+  short P : 4;
+  short Q : 5;
+  short R : 6;
+  short S : 7;
+} CpyBits;
+
+FIXTURE_API int unpack_bitfields(CpyBits* b, char name) {
+  switch (name) {
+    case 'A':
+      return b->A;
+    case 'B':
+      return b->B;
+    case 'C':
+      return b->C;
+    case 'D':
+      return b->D;
+    case 'E':
+      return b->E;
+    case 'F':
+      return b->F;
+    case 'G':
+      return b->G;
+    case 'H':
+      return b->H;
+    case 'I':
+      return b->I;
+    case 'M':
+      return b->M;
+    case 'N':
+      return b->N;
+    case 'O':
+      return b->O;
+    case 'P':
+      return b->P;
+    case 'Q':
+      return b->Q;
+    case 'R':
+      return b->R;
+    case 'S':
+      return b->S;
+    default:
+      return 999;
+  }
+}
+
+#ifdef _MSC_VER
+FIXTURE_API int unpack_bitfields_msvc(CpyBits* b, char name) {
+  return unpack_bitfields(b, name);
+}
+int fixture_ordinal_1(int value) {
+  return value + 1;
+}
+#ifndef _M_IX86
+#pragma comment(linker, "/EXPORT:fixture_ordinal_1,@1")
+#else
+#pragma comment(linker, "/EXPORT:fixture_ordinal_4242=_fixture_ordinal_1,@1")
+#endif
+#endif
+
+#ifdef _WIN32
+FIXTURE_API CpyS2H __stdcall s_ret_2h_func(CpyS2H inp) {
+  return ret_2h_func(inp);
+}
+
+FIXTURE_API CpyS8I __stdcall s_ret_8i_func(CpyS8I inp) {
+  return ret_8i_func(inp);
+}
+#ifdef _M_IX86
+#pragma comment(linker, "/EXPORT:s_ret_2h_func=_s_ret_2h_func@4")
+#pragma comment(linker, "/EXPORT:s_ret_8i_func=_s_ret_8i_func@32")
+#endif
+#endif
+
+FIXTURE_API long left = 10;
+FIXTURE_API long top = 20;
+FIXTURE_API long right = 30;
+FIXTURE_API long bottom = 40;
+
+typedef struct {
+  long x;
+  long y;
+} CpyPointL;
+
+typedef struct {
+  long left;
+  long top;
+  long right;
+  long bottom;
+} CpyRect;
+
+FIXTURE_API int PointInRect(CpyRect* prc, CpyPointL pt) {
+  if (pt.x < prc->left || pt.x > prc->right) {
+    return 0;
+  }
+  if (pt.y < prc->top || pt.y > prc->bottom) {
+    return 0;
+  }
+  return 1;
+}
+
+FIXTURE_API CpyRect
+ReturnRect(int i, CpyRect ar, CpyRect* br, CpyPointL cp, CpyRect dr, CpyRect* er, CpyPointL fp, CpyRect gr) {
+  (void)cp;
+  (void)fp;
+  switch (i) {
+    case 0:
+      ar.left =
+        (br && ar.left == br->left && ar.left == dr.left && ar.left == er->left && ar.left == gr.left) ? ar.left : 100;
+      return ar;
+    case 1:
+      return *br;
+    case 2:
+      return dr;
+    default:
+      return gr;
+  }
+}
+
+#define FIXTURE_TEST_SIZE(n, ...)            \
+  typedef struct {                           \
+    char data[n];                            \
+  } CpySize##n;                              \
+  FIXTURE_API CpySize##n TestSize##n(void) { \
+    CpySize##n s = {{__VA_ARGS__}};          \
+    return s;                                \
+  }
+
+FIXTURE_TEST_SIZE(1, 'a')
+FIXTURE_TEST_SIZE(2, 'a', 'b')
+FIXTURE_TEST_SIZE(3, 'a', 'b', 'c')
+FIXTURE_TEST_SIZE(4, 'a', 'b', 'c', 'd')
+FIXTURE_TEST_SIZE(5, 'a', 'b', 'c', 'd', 'e')
+FIXTURE_TEST_SIZE(6, 'a', 'b', 'c', 'd', 'e', 'f')
+FIXTURE_TEST_SIZE(7, 'a', 'b', 'c', 'd', 'e', 'f', 'g')
+FIXTURE_TEST_SIZE(8, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h')
+FIXTURE_TEST_SIZE(9, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i')
+FIXTURE_TEST_SIZE(10, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j')
+#undef FIXTURE_TEST_SIZE
+
+#include "ctypes_test_generated.h"

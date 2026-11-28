@@ -39,7 +39,8 @@ describe("TestBinaryStringAt", function () {
 
   it("test_utf8_text_and_sized_bytes", function () {
     const value = create_string_buffer(Buffer.from("café", "utf8"));
-    assert.equal(string_at(addressof(value)), "café");
+    // string_at returns the bytes as a Latin1 string, sized or not (Python bytes).
+    assert.deepEqual(Buffer.from(string_at(addressof(value)), "latin1"), Buffer.from("café", "utf8"));
     assert.deepEqual(Buffer.from(string_at(addressof(value), sizeof(value)), "latin1"), Buffer.from("café\0", "utf8"));
   });
 

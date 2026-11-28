@@ -1,6 +1,7 @@
 // Functional definitions, object initializers, create() and toObject() are Node APIs.
 import assert from "node:assert";
 import { describe, it } from "node:test";
+import { inspect } from "node:util";
 import * as ctypes from "node-ctypes";
 
 describe("Node functional aggregate and object conversion APIs", function () {
@@ -384,6 +385,32 @@ describe("Node functional aggregate and object conversion APIs", function () {
     assert.strictEqual(u.pair.lo, 0x9988);
     assert.strictEqual(u.anon.tag, 0x11223344);
   });
+
+  it("union toObject() reads and writes a field replaced by an anonymous one as the instance does", function () {
+    class Inner extends ctypes.Structure {
+      static _fields_ = [
+        ["q", ctypes.c_int32],
+        ["z", ctypes.c_int32],
+      ];
+    }
+    for (const outer of [ctypes.POINTER(ctypes.c_int32), ctypes.c_int64, ctypes.ARRAY(ctypes.c_int32, 2)]) {
+      class U extends ctypes.Union {
+        static _anonymous_ = ["s"];
+        static _fields_ = [
+          ["s", Inner],
+          ["q", outer],
+        ];
+      }
+      const u = new U();
+      u.q = 3;
+      const obj = u.toObject();
+      assert.strictEqual(obj.q, 3);
+      assert.strictEqual(obj.q, u.q);
+      obj.q = 4;
+      assert.strictEqual(u.s.q, 4);
+      assert.strictEqual(U.toObject(u._buffer).q, 4);
+    }
+  });
 });
 
 describe("Node object-initialized aggregate instances", function () {
@@ -460,5 +487,346 @@ describe("Node object-initialized aggregate instances", function () {
     const q = p.scaled(2);
     assert.strictEqual(q.x, 6);
     assert.strictEqual(q.y, 8);
+  });
+});
+
+describe("Node aggregate field assignment, inspection and definition options", function () {
+  it("util.inspect shows the fields of struct()/union() instances, their array fields and arrays of them", function () {
+    const IA = ctypes.ARRAY(ctypes.c_int32, 2);
+    const SD = ctypes.struct({ a: ctypes.c_int32, arr: IA });
+    const UD = ctypes.union({ a: ctypes.c_int32, b: ctypes.c_int32 });
+    const s = SD.create({ a: 1, arr: [2, 3] });
+    assert.strictEqual(inspect(s), "StructInstance { a: 1, arr: [ 2, 3 ] }");
+    assert.strictEqual(inspect(s.arr), "[ 2, 3 ]");
+    assert.strictEqual(inspect(UD.create({ a: 5 })), "UnionInstance { a: 5, b: 5 }");
+    assert.match(inspect(ctypes.ARRAY(SD, 2)()), /NestedStructInstance \{ a: 0, arr: \[ 0, 0 \] \}/);
+    class R extends ctypes.Structure {
+      static _fields_ = [
+        ["a", IA],
+        ["s", SD],
+        ["c", ctypes.ARRAY(ctypes.c_char, 4)],
+      ];
+    }
+    const r = new R();
+    r.a = [4, 5];
+    assert.strictEqual(inspect(r), "R { a: [ 4, 5 ], s: { a: 0, arr: [ 0, 0 ] }, c: '' }");
+    assert.strictEqual(inspect(ctypes.ARRAY(IA, 2)()), "[ [ 0, 0 ], [ 0, 0 ] ]");
+    assert.match(inspect(ctypes.ARRAY(ctypes.c_char, 6).create("hi")), /hi/);
+    assert.strictEqual(JSON.stringify(IA(1, 2)), "[1,2]");
+  });
+
+  it("struct()/union() create() zero-fills and still routes values through an overridden set", function () {
+    const Pt = ctypes.struct({ x: ctypes.c_int32, y: ctypes.c_int32 });
+    const p = Pt.create({ x: 1, y: 2 });
+    assert.deepStrictEqual([p.x, p.y], [1, 2]);
+    assert.deepStrictEqual([Pt.create().x, Pt.create().y], [0, 0]);
+    const seen = [];
+    const set = Pt.set;
+    Pt.set = function (buf, name, value) {
+      seen.push(name);
+      return set.call(this, buf, name, value);
+    };
+    try {
+      assert.strictEqual(Pt.create({ x: 3 }).x, 3);
+      assert.deepStrictEqual(seen, ["x"]);
+    } finally {
+      Pt.set = set;
+    }
+    const U = ctypes.union({ i: ctypes.c_int32, f: ctypes.c_float });
+    assert.strictEqual(U.create({ i: 0x3f800000 }).f, 1);
+    assert.deepStrictEqual([...ctypes.ARRAY(ctypes.c_int32, 3)(1)], [1, 0, 0]);
+  });
+
+  it("struct() nested fields take an instance of the same definition or an atomic named update", function () {
+    const Inner = ctypes.struct({ a: ctypes.c_int32, b: ctypes.c_int32 });
+    const Other = ctypes.struct({ a: ctypes.c_int32, b: ctypes.c_int32 });
+    const Outer = ctypes.struct({ inner: Inner, n: ctypes.c_int32 });
+    const o = Outer.create();
+    o.inner = Inner.create({ a: 1, b: 2 });
+    assert.deepStrictEqual([o.inner.a, o.inner.b], [1, 2]);
+    assert.strictEqual(o.inner._structDef, Inner);
+    assert.throws(() => {
+      o.inner = Other.create({ a: 9, b: 9 });
+    }, TypeError);
+    assert.throws(() => {
+      o.inner = Buffer.alloc(8, 0xff);
+    }, TypeError);
+    o.inner = { b: 5 };
+    assert.deepStrictEqual([o.inner.a, o.inner.b], [1, 5]);
+    assert.throws(() => {
+      o.inner = { a: 7, b: "x" };
+    }, TypeError);
+    assert.deepStrictEqual([o.inner.a, o.inner.b], [1, 5]);
+    assert.strictEqual(ctypes.sizeof(o.inner), 8);
+  });
+
+  it("Structure nested fields take an atomic named update", function () {
+    class P extends ctypes.Structure {
+      static _fields_ = [
+        ["x", ctypes.c_int32],
+        ["y", ctypes.c_int32],
+      ];
+    }
+    class S extends ctypes.Structure {
+      static _fields_ = [
+        ["pt", P],
+        ["z", ctypes.c_int32],
+      ];
+    }
+    const s = new S();
+    s.z = 9;
+    s.pt = { x: 1, y: 2 };
+    s.pt = { y: 5 };
+    assert.deepStrictEqual([s.pt.x, s.pt.y, s.z], [1, 5, 9]);
+    assert.throws(() => {
+      s.pt = { x: 7, y: "bad" };
+    }, TypeError);
+    assert.deepStrictEqual([s.pt.x, s.pt.y, s.z], [1, 5, 9]);
+  });
+
+  it("c_char array fields keep the JS string representation and reject other C data", function () {
+    class S extends ctypes.Structure {
+      static _fields_ = [
+        ["name", ctypes.ARRAY(ctypes.c_char, 8)],
+        ["w", ctypes.ARRAY(ctypes.c_wchar, 4)],
+      ];
+    }
+    const s = new S();
+    s.name = "abc";
+    assert.strictEqual(s.name, "abc");
+    assert.throws(() => {
+      s.name = [97, 98];
+    }, TypeError);
+    assert.throws(() => {
+      s.w = ctypes.create_string_buffer("ab");
+    }, /unicode string expected instead of c_char_Array_3 instance/);
+  });
+
+  it("pointer fields accept repeated pointer assignments and function-pointer fields reject null and plain functions", function () {
+    const F = ctypes.CFUNCTYPE(ctypes.c_int32);
+    class S extends ctypes.Structure {
+      static _fields_ = [
+        ["p", ctypes.POINTER(ctypes.c_int32)],
+        ["f", F],
+      ];
+    }
+    const x = new ctypes.c_int32(42);
+    const s = new S();
+    const px = ctypes.pointer(x);
+    for (let i = 0; i < 3; i++) s.p = px;
+    assert.strictEqual(s.p.contents.value, 42);
+    assert.strictEqual(s.toObject().p.address, s.p.address);
+    assert.strictEqual(JSON.stringify(Object.keys(s.toObject())), '["p","f"]');
+    // As in CPython, a function-pointer field requires a CFunctionType instance: `null` is rejected.
+    assert.throws(() => {
+      s.f = null;
+    }, /expected CFunctionType instance, got NoneType/);
+    assert.throws(() => {
+      s.f = () => 1;
+    }, TypeError);
+    assert.throws(() => {
+      s.p = 0x1000n;
+    }, /expected LP_c_int32 instance, got int/);
+  });
+
+  it("field names shadowing Function members or type markers stay instance fields", function () {
+    class S extends ctypes.Structure {
+      static _fields_ = [
+        ["toString", ctypes.c_int32],
+        ["_pointerTo", ctypes.c_int32],
+        ["_isSimpleCData", ctypes.c_int32],
+        ["then", ctypes.c_int32],
+        ["z", ctypes.c_double],
+      ];
+    }
+    assert.match(String(S), /^class S/);
+    assert.strictEqual(S._pointerTo, undefined);
+    assert.strictEqual(S._isSimpleCData, undefined);
+    assert.strictEqual(S.then, undefined);
+    assert.strictEqual(S.z.offset, 16);
+    const arr = ctypes.ARRAY(S, 2)();
+    arr[1].z = 2;
+    assert.strictEqual(arr[1].z, 2);
+    const s = new S();
+    s.toString = 5;
+    s._pointerTo = 6;
+    assert.deepStrictEqual([s.toString, s._pointerTo], [5, 6]);
+    assert.strictEqual(ctypes.pointer(s).contents._pointerTo, 6);
+  });
+
+  it("fields named like class statics keep the library and user statics", function () {
+    class S extends ctypes.Structure {
+      static helper = "user";
+      static _fields_ = [
+        ["size", ctypes.c_int32],
+        ["helper", ctypes.c_int32],
+        ["v", ctypes.c_int32],
+      ];
+    }
+    assert.strictEqual(S.size, 12);
+    assert.strictEqual(S.helper, "user");
+    assert.strictEqual(S.v.offset, 8);
+    assert.strictEqual(S.name, "S");
+    assert.strictEqual(ctypes.ARRAY(S, 1).name, "S_Array_1");
+  });
+
+  it("bitfield() rejects aggregate, array and pointer types by name and reports a concise width error", function () {
+    class S extends ctypes.Structure {
+      static _fields_ = [["x", ctypes.c_int32]];
+    }
+    assert.throws(() => ctypes.bitfield(S, 3), TypeError);
+    assert.throws(() => ctypes.bitfield(ctypes.ARRAY(ctypes.c_int32, 2), 3), TypeError);
+    assert.throws(() => ctypes.bitfield(ctypes.struct({ a: ctypes.c_int32 }), 3), { name: "TypeError", message: "bit fields not allowed for type struct" });
+    assert.throws(() => ctypes.bitfield(ctypes.union({ a: ctypes.c_int32 }), 3), { name: "TypeError", message: "bit fields not allowed for type union" });
+    assert.throws(() => ctypes.bitfield(ctypes.POINTER(ctypes.c_int32), 3), { name: "TypeError", message: "bit fields not allowed for type LP_c_int32" });
+    assert.throws(
+      () => ctypes.bitfield(ctypes.c_int32, 0),
+      (err) => err instanceof RangeError && /c_int32/.test(err.message) && !err.message.includes("extends SimpleCData"),
+    );
+  });
+
+  it("Structure.create(buffer) views the bytes while new S(buffer) is not a field value", function () {
+    class S extends ctypes.Structure {
+      static _fields_ = [
+        ["a", ctypes.c_int32],
+        ["b", ctypes.c_int32],
+      ];
+    }
+    const bytes = Buffer.alloc(8);
+    const view = S.create(bytes);
+    view.b = 9;
+    assert.strictEqual(bytes.readInt32LE(4), 9);
+    assert.throws(() => S.create(Buffer.alloc(4)), RangeError);
+    assert.throws(() => new S(Buffer.alloc(8)), TypeError);
+  });
+
+  it("defineStruct and defineUnion honor the pack, align and swapped options", function () {
+    const Packed = ctypes.defineStruct({ a: ctypes.c_char, b: ctypes.c_int32 }, { pack: 1 });
+    const Natural = ctypes.defineStruct({ a: ctypes.c_char, b: ctypes.c_int32 });
+    const Aligned = ctypes.defineStruct({ a: ctypes.c_char }, { align: 16 });
+    const Swapped = ctypes.defineStruct({ v: ctypes.c_uint32 }, { swapped: true });
+    assert.strictEqual(ctypes.sizeof(Packed), 5);
+    assert.strictEqual(ctypes.sizeof(Natural), 8);
+    assert.strictEqual(ctypes.alignment(Aligned), 16);
+    const sw = new Swapped({ v: 0x01020304 });
+    assert.deepStrictEqual(Buffer.from(sw._buffer), Buffer.from([1, 2, 3, 4]));
+    const AlignedUnion = ctypes.defineUnion({ a: ctypes.c_char, b: ctypes.c_int32 }, { align: 16 });
+    assert.strictEqual(ctypes.alignment(AlignedUnion), 16);
+  });
+
+  it("a plain Uint8Array is bytes for c_char arrays (fields, .value, .raw), other typed arrays are not", function () {
+    const C4 = ctypes.ARRAY(ctypes.c_char, 4);
+    class S extends ctypes.Structure {
+      static _fields_ = [["s", C4]];
+    }
+    const U = ctypes.union({ s: C4, n: ctypes.c_uint32 });
+    const s = new S(new Uint8Array([0x61, 0x62]));
+    assert.deepStrictEqual(Buffer.from(s._buffer), Buffer.from([0x61, 0x62, 0, 0]));
+    s.s = new Uint8Array([0x63]);
+    assert.strictEqual(s.s, "c");
+    const u = U.create();
+    u.s = new Uint8Array([1, 2, 3, 4]).subarray(1, 3);
+    assert.strictEqual(u.n, 0x0302);
+    const a = new C4();
+    a.value = new Uint8Array([0x78, 0x79]);
+    assert.deepStrictEqual(a.raw, Buffer.from([0x78, 0x79, 0, 0]));
+    a.raw = new Uint8Array([1, 2, 3]);
+    assert.deepStrictEqual(a.raw, Buffer.from([1, 2, 3, 0]));
+    // JS strings stay UTF-8 bytes (Node extension).
+    a.value = "é";
+    assert.deepStrictEqual(a.raw, Buffer.from([0xc3, 0xa9, 0, 0]));
+    for (const value of [new Int8Array([1]), new Uint8ClampedArray([1]), new Float64Array([1])]) {
+      assert.throws(() => {
+        s.s = value;
+      }, TypeError);
+      assert.throws(() => {
+        u.s = value;
+      }, TypeError);
+      assert.throws(() => {
+        a.value = value;
+      }, TypeError);
+    }
+    assert.strictEqual(s.s, "c");
+    assert.strictEqual(u.n, 0x0302);
+  });
+});
+
+describe("CDataAggregate base class", function () {
+  it("is inspectable, also through the module namespace", function () {
+    assert.match(inspect(ctypes.CDataAggregate), /CDataAggregate/);
+    assert.strictEqual(typeof inspect(ctypes), "string");
+    assert.strictEqual(ctypes.CDataAggregate._fields_, undefined);
+  });
+
+  it("is abstract: no layout, no instances", function () {
+    for (const get of [() => ctypes.CDataAggregate.size, () => ctypes.CDataAggregate.alignment, () => ctypes.CDataAggregate.fields, () => new ctypes.CDataAggregate()]) {
+      assert.throws(get, { name: "TypeError", message: "abstract class" });
+    }
+    class X extends ctypes.CDataAggregate {
+      static _fields_ = [["x", ctypes.c_int32]];
+    }
+    class Y extends ctypes.CDataAggregate {}
+    assert.throws(() => new X(5), { name: "TypeError", message: "abstract class" });
+    assert.throws(() => new Y(), { name: "TypeError", message: "abstract class" });
+    assert.throws(() => X.from_buffer(Buffer.alloc(4)), { name: "TypeError", message: "abstract class" });
+    // Structure and Union, its concrete kinds, are unaffected.
+    assert.strictEqual(ctypes.Structure.size, 0);
+    assert.strictEqual(ctypes.Union.alignment, 1);
+  });
+
+  it("keeps Function.prototype in the prototype chain of Structure and Union classes", function () {
+    class S extends ctypes.Structure {
+      static _fields_ = [["x", ctypes.c_int32]];
+    }
+    class U extends ctypes.Union {
+      static _fields_ = [["x", ctypes.c_int32]];
+    }
+    for (const cls of [S, U, ctypes.Structure, ctypes.Union, ctypes.CDataAggregate]) {
+      assert.ok(cls instanceof Function);
+      assert.ok(Function.prototype.isPrototypeOf(cls));
+    }
+    // The lazy class field lookup still works through the chain.
+    assert.strictEqual(S.x.offset, 0);
+    assert.strictEqual(typeof S.bind, "function");
+  });
+
+  it("struct() and union() get/set take an instance as the memory", function () {
+    const I = ctypes.struct({ a: ctypes.c_int32, b: ctypes.c_int32 });
+    const D = ctypes.struct({ x: ctypes.c_int32, inner: I, arr: ctypes.array(ctypes.c_int32, 2), p: ctypes.c_void_p });
+    const d = D.create();
+    D.set(d, "inner", { a: 1 });
+    D.set(d, "arr", [3, 4]);
+    D.set(d, "p", null);
+    D.set(d, "inner.b", 2);
+    assert.deepStrictEqual([D.get(d, "inner").a, D.get(d, "inner.b"), [...D.get(d, "arr")], D.get(d, "p")], [1, 2, [3, 4], null]);
+    const U = ctypes.union({ i: ctypes.c_int32, inner: I });
+    const u = U.create();
+    U.set(u, "inner", [5, 6]);
+    assert.deepStrictEqual([U.get(u, "inner").b, U.get(u, "i")], [6, 5]);
+  });
+
+  it("create() views the memory of a create_string_buffer", function () {
+    class P extends ctypes.Structure {
+      static _fields_ = [
+        ["x", ctypes.c_int32],
+        ["y", ctypes.c_int32],
+      ];
+    }
+    const b = ctypes.create_string_buffer(8);
+    const p = P.create(b);
+    b.writeInt32LE(5, 0);
+    assert.strictEqual(p.x, 5);
+    assert.strictEqual(ctypes.addressof(p), ctypes.addressof(b));
+  });
+
+  it("from_buffer and from_buffer_copy take BigInt offsets", function () {
+    class P extends ctypes.Structure {
+      static _fields_ = [["x", ctypes.c_uint8]];
+    }
+    const source = Buffer.from([1, 2, 3]);
+    assert.deepStrictEqual([P.from_buffer(source, 1n).x, P.from_buffer_copy(source, 2n).x], [2, 3]);
+    const A = ctypes.ARRAY(ctypes.c_uint8, 2);
+    assert.deepStrictEqual([...A.from_buffer(source, 1n), ...A.from_buffer_copy(source, 0n)], [2, 3, 1, 2]);
+    assert.throws(() => A.from_buffer(source, 2n ** 64n), { name: "RangeError", message: "Python int too large to convert to C ssize_t" });
   });
 });

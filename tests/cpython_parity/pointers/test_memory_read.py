@@ -90,6 +90,49 @@ class TestPythonParity(unittest.TestCase):
         st.s = long
         self.assertEqual(st.s, long)
 
+    def test_string_at_size_argument(self):
+        sb = create_string_buffer(b"ab")
+        self.assertEqual(ctypes.string_at(sb, -1), b"ab")
+        self.assertEqual(ctypes.string_at(sb, 1), b"a")
+        ub = create_unicode_buffer("ab")
+        self.assertEqual(ctypes.wstring_at(ub, -1), "ab")
+        self.assertEqual(ctypes.wstring_at(ub, 1), "a")
+        with self.assertRaises(ArgumentError):
+            ctypes.string_at(sb, 1.5)
+        with self.assertRaises(ArgumentError):
+            ctypes.wstring_at(ub, 1.5)
+
+    def test_string_at_argument_conversions(self):
+        sb = create_string_buffer(b"abc")
+        ub = create_unicode_buffer("xyz")
+        self.assertEqual(ctypes.string_at(sb, True), b"a")
+        self.assertEqual(ctypes.string_at(sb, False), b"")
+        self.assertEqual(ctypes.wstring_at(ub, True), "x")
+        self.assertEqual(ctypes.string_at(sb, 2**70), b"")
+        self.assertEqual(ctypes.string_at(sb, 2**64 - 1), b"abc")
+        self.assertEqual(ctypes.string_at(None, 0), b"")
+        self.assertEqual(ctypes.wstring_at(None, 0), "")
+        self.assertEqual(ctypes.string_at("a"), b"a")
+        self.assertEqual(ctypes.wstring_at("ab"), "ab")
+        self.assertEqual(ctypes.wstring_at("ab", 1), "a")
+        for value, name in [(0.5, "float"), ([], "list")]:
+            with self.assertRaisesRegex(ArgumentError, rf"^argument 1: TypeError: '{name}' object cannot be interpreted as ctypes\.c_void_p$"):
+                ctypes.string_at(value, 1)
+        with self.assertRaisesRegex(ArgumentError, r"^argument 2: TypeError: 'str' object cannot be interpreted as an integer$"):
+            ctypes.string_at(sb, "1")
+
+    def test_string_at_size_is_c_int(self):
+        sb = create_string_buffer(b"abc")
+        ub = create_unicode_buffer("xyz")
+        self.assertEqual(ctypes.string_at(sb, 2**32 + 2), b"ab")
+        self.assertEqual(ctypes.string_at(sb, 2**32 + 2), b"ab")
+        self.assertEqual(ctypes.string_at(sb, 2**34), b"")
+        self.assertEqual(ctypes.string_at(sb, 2**32 - 1), b"abc")
+        self.assertEqual(ctypes.string_at(sb, -(2**32) + 3), b"abc")
+        self.assertEqual(ctypes.wstring_at(ub, 2**32 + 1), "x")
+        self.assertEqual(ctypes.wstring_at(ub, 2**64 + 2), "xy")
+        self.assertEqual(ctypes.wstring_at(ub, 2**40), "")
+
     def test_void_p_accepts_bytes(self):
         memcpy = self.libc.memcpy
         memcpy.restype = c_void_p

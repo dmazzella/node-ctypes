@@ -217,7 +217,7 @@ describe("Node primitive conversion paths", function () {
   });
 
   for (const mode of ["fast", "generic", "async"]) {
-    it(`wchar ${mode} accepts exactly one valid character or a code point`, async function () {
+    it(`wchar ${mode} accepts exactly one valid character`, async function () {
       const generic = mode === "generic";
       const fn = lib.func(`fixture_scalar_wchar${generic ? "_tail" : ""}`, c.c_wchar, generic ? [c.c_wchar, c.c_char_p] : [c.c_wchar]);
       const invoke = (value) => (mode === "async" ? fn.callAsync(value) : generic ? fn(value, "x".repeat(16384)) : fn(value));
@@ -225,9 +225,9 @@ describe("Node primitive conversion paths", function () {
       for (const value of characters) {
         assert.equal(await invoke(value), value);
         assert.equal(await invoke(new c.c_wchar(value)), value);
-        assert.equal(await invoke(value.codePointAt(0)), value);
       }
-      for (const value of ["", "ab", null, undefined, false, -1, 1.5, NaN, Infinity, 0x110000, Buffer.from("A"), ...(c.WCHAR_SIZE === 2 ? ["\ud83d\ude00", 0x10000] : [])]) {
+      // Python: a code point is not a character, as any other number.
+      for (const value of ["", "ab", null, undefined, false, -1, 0, 65, 0x4e2d, 1.5, NaN, Infinity, 0x110000, Buffer.from("A"), ...(c.WCHAR_SIZE === 2 ? ["\ud83d\ude00", 0x10000] : [])]) {
         if (mode === "async") await assert.rejects(async () => invoke(value), c.ArgumentError);
         else assert.throws(() => invoke(value), c.ArgumentError);
         if (value !== undefined) assert.throws(() => new c.c_wchar(value), TypeError);

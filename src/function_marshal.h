@@ -5,6 +5,10 @@
 
 #include "function.h"
 
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+
 namespace ctypes {
 
 // Chiamata a una funzione di una libreria: rifiutata dopo close(), e contata
@@ -66,8 +70,8 @@ constexpr std::string_view PointerTypeName(CType type) {
 }
 
 [[noreturn]] inline void ThrowWrongType(const Napi::Value& val, CType type) {
-  throw Napi::TypeError::New(
-    val.Env(), std::format("'{}' object cannot be interpreted as ctypes.{}", JSTypeName(val), PointerTypeName(type)));
+  throw Napi::TypeError::New(val.Env(), std::format("'{}' object cannot be interpreted as ctypes.{}",
+                                                    PythonTypeName(val), PointerTypeName(type)));
 }
 
 // Memoria di un oggetto passato a un parametro puntatore: Buffer e ogni
@@ -76,19 +80,9 @@ inline void* ObjectData(const Napi::Value& val, CType type) {
   if (void* data = napi_fast::TryViewData(val)) [[likely]] {
     return data;
   }
-  if (val.IsBuffer()) {
-    return val.As<Napi::Buffer<uint8_t>>().Data();
-  }
-  if (val.IsTypedArray()) {
-    Napi::TypedArray ta = val.As<Napi::TypedArray>();
-    return static_cast<uint8_t*>(ta.ArrayBuffer().Data()) + ta.ByteOffset();
-  }
-  if (val.IsDataView()) {
-    Napi::DataView dv = val.As<Napi::DataView>();
-    return static_cast<uint8_t*>(dv.ArrayBuffer().Data()) + dv.ByteOffset();
-  }
-  if (val.IsArrayBuffer()) {
-    return val.As<Napi::ArrayBuffer>().Data();
+  // DataView (rifiutato da napi_get_buffer_info), ArrayBuffer, viste vuote.
+  if (const std::optional<std::span<uint8_t>> bytes = MemoryBytes(val)) {
+    return bytes->data();
   }
   ThrowWrongType(val, type);
 }
@@ -96,6 +90,12 @@ inline void* ObjectData(const Napi::Value& val, CType type) {
 // Memoria di un argomento staccata (transfer(), transfer list) mentre il codice
 // nativo poteva usarla.
 [[nodiscard]] bool IsDetachedView(const Napi::Value& value);
+
+// Struttura, unione o array per valore: i byte sono copiati prima della
+// chiamata, quindi la memoria JS da cui vengono non è usata in place.
+[[nodiscard]] constexpr bool IsByValueAggregate(CType type) noexcept {
+  return type == CType::CTYPES_STRUCT || type == CType::CTYPES_UNION || type == CType::CTYPES_ARRAY;
+}
 
 inline constexpr const char* kDetachedArgumentMessage =
   "memory was detached (transfer() or a transfer list) while the native call could use it; native code may have "
@@ -162,8 +162,8 @@ enum class NumericKind { Integer, Real };
 [[noreturn]] inline void ThrowNotNumeric(const Napi::Value& val, NumericKind kind) {
   throw Napi::TypeError::New(val.Env(),
                              kind == NumericKind::Integer
-                               ? std::format("'{}' object cannot be interpreted as an integer", JSTypeName(val))
-                               : std::format("must be real number, not {}", JSTypeName(val)));
+                               ? std::format("'{}' object cannot be interpreted as an integer", PythonTypeName(val))
+                               : std::format("must be real number, not {}", PythonTypeName(val)));
 }
 
 // Valori non-number e costruzione ArgumentError: fuori dal percorso caldo (function_marshal.cc).
@@ -171,6 +171,14 @@ int64_t IntegerArgSlow(const Napi::Value& val);
 double DoubleArgSlow(const Napi::Value& val);
 Napi::Error ArgumentErrorFor(Napi::Env env, size_t index, const Napi::Error& cause);
 
+// ConvParam di CPython: una str senza argtypes (wchar_t* terminato) con un
+// carattere NUL è un ValueError, non una stringa troncata.
+[[noreturn]] void ThrowEmbeddedNull(Napi::Env env);
+CTYPES_ALWAYS_INLINE void ThrowIfEmbeddedNull(Napi::Env env, std::u16string_view str) {
+  if (str.find(u'\0') != std::u16string_view::npos) [[unlikely]] {
+    ThrowEmbeddedNull(env);
+  }
+}
 CTYPES_ALWAYS_INLINE int32_t Int32FromNumber(const Napi::Value& val, double d) {
   if (int32_t v; TryExactInt(d, v)) [[likely]] {
     return v;
@@ -229,18 +237,6 @@ CTYPES_ALWAYS_INLINE double DoubleArg(const Napi::Value& val) {
   return DoubleArgSlow(val);
 }
 
-CTYPES_ALWAYS_INLINE void StoreVariadicNumber(double number, CType type, uint8_t* slot) {
-  if (type == CType::CTYPES_INT32) {
-    const int64_t value = static_cast<int32_t>(number);
-    memcpy(slot, &value, sizeof(value));
-  } else if (type == CType::CTYPES_INT64) {
-    const int64_t value = static_cast<int64_t>(number);
-    memcpy(slot, &value, sizeof(value));
-  } else {
-    memcpy(slot, &number, sizeof(number));
-  }
-}
-
 // Confine Node-API condiviso dagli ingressi nativi grezzi: converte ogni
 // eccezione C++ in eccezione JS, come details::WrapCallback di node-addon-api.
 template <typename Fn>
@@ -270,6 +266,105 @@ CTYPES_ALWAYS_INLINE void StoreArgument(uint8_t* slot, T value) noexcept {
     memcpy(slot, &word, sizeof(word));
   } else {
     memcpy(slot, &value, sizeof(value));
+  }
+}
+
+// Number senza argtypes già accettato da VariadicNumberType (CTYPES_INT32):
+// un intero entro long / unsigned long, passato come C int (i 32 bit bassi,
+// come ConvParam di CPython).
+CTYPES_ALWAYS_INLINE void StoreVariadicNumber(double number, uint8_t* slot) {
+  if (int32_t value; TryExactInt(number, value)) [[likely]] {
+    StoreArgument(slot, value);
+    return;
+  }
+  const uint64_t bits =
+    number < 0 ? static_cast<uint64_t>(static_cast<int64_t>(number)) : static_cast<uint64_t>(number);
+  StoreArgument(slot, static_cast<int32_t>(static_cast<uint32_t>(bits)));
+}
+
+// Verità di un number come in Python: NaN è vero (bool(float("nan"))).
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool NumberTruth(double number) {
+  return number != 0 || std::isnan(number);
+}
+
+// Argomento extra con il tipo dichiarato dal wrapper JS (TypedExtras): il
+// valore C già convertito, come primitivo JS. false se il valore non ha la
+// forma attesa: la chiamata passa allora al percorso generale, che lo converte
+// (MarshalPrimitive) o lo rifiuta.
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool StoreTypedExtra(const Napi::Value& val, CType type, uint8_t* slot) {
+  switch (type) {
+    case CType::CTYPES_DOUBLE:
+      if (double number; napi_fast::TryDouble(val, number)) [[likely]] {
+        StoreArgument(slot, number);
+        return true;
+      }
+      return false;
+    case CType::CTYPES_INT32:
+      if (double number; napi_fast::TryDouble(val, number)) [[likely]] {
+        if (int32_t value; TryExactInt(number, value)) [[likely]] {
+          StoreArgument(slot, value);
+          return true;
+        }
+      }
+      return false;
+    case CType::CTYPES_UINT32:
+      if (double number; napi_fast::TryDouble(val, number)) [[likely]] {
+        if (uint32_t value; TryExactInt(number, value)) [[likely]] {
+          StoreArgument(slot, value);
+          return true;
+        }
+      }
+      return false;
+    case CType::CTYPES_INT64:
+    case CType::CTYPES_UINT64:
+    case CType::CTYPES_SIZE_T:
+    case CType::CTYPES_SSIZE_T:
+      if (uint64_t bits; napi_fast::TryBigIntWord(val, bits)) [[likely]] {
+        if (type == CType::CTYPES_INT64) {
+          StoreArgument(slot, static_cast<int64_t>(bits));
+        } else if (type == CType::CTYPES_UINT64) {
+          StoreArgument(slot, bits);
+        } else if (type == CType::CTYPES_SIZE_T) {
+          StoreArgument(slot, static_cast<size_t>(bits));
+        } else {
+          StoreArgument(slot, static_cast<std::ptrdiff_t>(bits));
+        }
+        return true;
+      }
+      return false;
+    default:
+      return false;
+  }
+}
+
+// Argomento extra dalla memoria condivisa del convertitore JS (TypedExtras::bits):
+// 8 byte per posizione, un double per i tipi a 32 bit e per DOUBLE, i bit
+// dell'intero per quelli a 64 bit. I valori sono già nel range del tipo.
+CTYPES_ALWAYS_INLINE void StoreTypedExtraBits(const std::byte* bits, CType type, uint8_t* slot) {
+  switch (type) {
+    case CType::CTYPES_DOUBLE:
+      StoreArgument(slot, LoadAs<double>(bits));
+      break;
+    case CType::CTYPES_INT32:
+      StoreArgument(slot, static_cast<int32_t>(LoadAs<double>(bits)));
+      break;
+    case CType::CTYPES_UINT32:
+      StoreArgument(slot, static_cast<uint32_t>(LoadAs<double>(bits)));
+      break;
+    case CType::CTYPES_INT64:
+      StoreArgument(slot, LoadAs<int64_t>(bits));
+      break;
+    case CType::CTYPES_UINT64:
+      StoreArgument(slot, LoadAs<uint64_t>(bits));
+      break;
+    case CType::CTYPES_SIZE_T:
+      StoreArgument(slot, static_cast<size_t>(LoadAs<uint64_t>(bits)));
+      break;
+    case CType::CTYPES_SSIZE_T:
+      StoreArgument(slot, static_cast<std::ptrdiff_t>(LoadAs<int64_t>(bits)));
+      break;
+    default:
+      break;
   }
 }
 
@@ -346,44 +441,54 @@ CTYPES_ALWAYS_INLINE void MarshalNumber(const Napi::Value& val, double d, CType 
   }
 }
 
-// Conversione diretta dei ritorni scalari/puntatore (stesse regole di CToJS).
+// Conversione diretta dei ritorni scalari/puntatore (stesse regole di CToJS);
+// i valori si leggono dallo slot con LoadReturnValue.
 [[nodiscard]] CTYPES_ALWAYS_INLINE Napi::Value ReturnScalar(Napi::Env env, CType type, const void* ret) {
   switch (type) {
     case CType::CTYPES_VOID:
       return env.Undefined();
     case CType::CTYPES_BOOL:
-      return Napi::Boolean::New(env, LoadAs<uint8_t>(ret) != 0);
+      return Napi::Boolean::New(env, LoadReturnValue<uint8_t>(ret) != 0);
     case CType::CTYPES_INT8:
-      return napi_fast::Int32(env, LoadAs<int8_t>(ret));
+      return napi_fast::Int32(env, LoadReturnValue<int8_t>(ret));
     case CType::CTYPES_UINT8:
-      return napi_fast::Uint32(env, LoadAs<uint8_t>(ret));
+      return napi_fast::Uint32(env, LoadReturnValue<uint8_t>(ret));
     case CType::CTYPES_INT16:
-      return napi_fast::Int32(env, LoadAs<int16_t>(ret));
+      return napi_fast::Int32(env, LoadReturnValue<int16_t>(ret));
     case CType::CTYPES_UINT16:
-      return napi_fast::Uint32(env, LoadAs<uint16_t>(ret));
+      return napi_fast::Uint32(env, LoadReturnValue<uint16_t>(ret));
     case CType::CTYPES_INT32:
-      return napi_fast::Int32(env, LoadAs<int32_t>(ret));
+      return napi_fast::Int32(env, LoadReturnValue<int32_t>(ret));
     case CType::CTYPES_UINT32:
-      return napi_fast::Uint32(env, LoadAs<uint32_t>(ret));
+      return napi_fast::Uint32(env, LoadReturnValue<uint32_t>(ret));
     case CType::CTYPES_INT64:
-      return Napi::BigInt::New(env, LoadAs<int64_t>(ret));
+      return Napi::BigInt::New(env, LoadReturnValue<int64_t>(ret));
     case CType::CTYPES_UINT64:
-      return Napi::BigInt::New(env, LoadAs<uint64_t>(ret));
+      return Napi::BigInt::New(env, LoadReturnValue<uint64_t>(ret));
     case CType::CTYPES_SIZE_T:
-      return Napi::BigInt::New(env, static_cast<uint64_t>(LoadAs<size_t>(ret)));
+      return Napi::BigInt::New(env, static_cast<uint64_t>(LoadReturnValue<size_t>(ret)));
     case CType::CTYPES_SSIZE_T:
-      return Napi::BigInt::New(env, static_cast<int64_t>(LoadAs<ssize_t>(ret)));
+      return Napi::BigInt::New(env, static_cast<int64_t>(LoadReturnValue<ssize_t>(ret)));
     case CType::CTYPES_LONG:
-      return Napi::BigInt::New(env, static_cast<int64_t>(LoadAs<long>(ret)));
+      return Napi::BigInt::New(env, static_cast<int64_t>(LoadReturnValue<long>(ret)));
     case CType::CTYPES_ULONG:
-      return Napi::BigInt::New(env, static_cast<uint64_t>(LoadAs<unsigned long>(ret)));
+      return Napi::BigInt::New(env, static_cast<uint64_t>(LoadReturnValue<unsigned long>(ret)));
     case CType::CTYPES_FLOAT:
-      return Napi::Number::New(env, LoadAs<float>(ret));
+      return Napi::Number::New(env, LoadReturnValue<float>(ret));
     case CType::CTYPES_DOUBLE:
-      return Napi::Number::New(env, LoadAs<double>(ret));
+      return Napi::Number::New(env, LoadReturnValue<double>(ret));
     case CType::CTYPES_POINTER: {
-      void* const ptr = LoadAs<void*>(ret);
+      void* const ptr = LoadReturnValue<void*>(ret);
       return ptr == nullptr ? env.Null() : Napi::BigInt::New(env, reinterpret_cast<uint64_t>(ptr));
+    }
+    // CToJS legge i primi byte: il carattere passa da una copia ristretta.
+    case CType::CTYPES_CHAR: {
+      const char value = LoadReturnValue<char>(ret);
+      return CToJS(env, &value, type);
+    }
+    case CType::CTYPES_WCHAR: {
+      const wchar_t value = LoadReturnValue<wchar_t>(ret);
+      return CToJS(env, &value, type);
     }
     default:
       return CToJS(env, ret, type);
@@ -398,7 +503,8 @@ CTYPES_ALWAYS_INLINE void InvokeUnaryPointer(void* fn, CType return_type, const 
       reinterpret_cast<void (*)(const void*)>(fn)(ptr);
       break;
     case CType::CTYPES_BOOL:
-      StoreReturnValue(ret, reinterpret_cast<bool (*)(const void*)>(fn)(ptr));
+      // Come uint8_t: un byte diverso da 0/1 non è un bool C++ valido.
+      StoreReturnValue(ret, reinterpret_cast<uint8_t (*)(const void*)>(fn)(ptr));
       break;
     case CType::CTYPES_INT8:
       StoreReturnValue(ret, reinterpret_cast<int8_t (*)(const void*)>(fn)(ptr));
@@ -483,7 +589,40 @@ CTYPES_ALWAYS_INLINE void SwapErrorStateOut(bool use_last_error,
   }
 }
 
+#ifdef _WIN32
+// GetLastError() / SetLastError() senza chiamate, per lo stato di sistema
+// salvato a ogni chiamata (vedi CTypesAddon::system_last_error): il campo
+// LastErrorValue del TEB che le due funzioni leggono e scrivono (offset 0x68
+// nel TEB a 64 bit, x64 e ARM64). Altrove le funzioni stesse.
+CTYPES_ALWAYS_INLINE uint32_t LoadSystemLastError() noexcept {
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+  return __readgsdword(0x68);
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+  return __readx18dword(0x68);
+#else
+  return static_cast<uint32_t>(::GetLastError());
+#endif
+}
+
+CTYPES_ALWAYS_INLINE void StoreSystemLastError(uint32_t value) noexcept {
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+  __writegsdword(0x68, value);
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+  __writex18dword(0x68, value);
+#else
+  ::SetLastError(static_cast<DWORD>(value));
+#endif
+}
+#endif
+
 CTYPES_ALWAYS_INLINE SavedErrorState FFIFunction::SwapInErrorState() {
+#ifdef _WIN32
+  // Il GetLastError() di sistema della chiamata precedente (vedi
+  // CTypesAddon::system_last_error).
+  if (addon_ != nullptr) [[likely]] {
+    StoreSystemLastError(addon_->system_last_error);
+  }
+#endif
   if (!(capture_last_error_ || capture_errno_)) [[likely]] {
     return {};
   }
@@ -492,6 +631,12 @@ CTYPES_ALWAYS_INLINE SavedErrorState FFIFunction::SwapInErrorState() {
 }
 
 CTYPES_ALWAYS_INLINE void FFIFunction::CaptureErrorState(const SavedErrorState& saved) {
+#ifdef _WIN32
+  // Con use_last_error il valore di sistema resta quello di prima.
+  if (!capture_last_error_ && addon_ != nullptr) [[likely]] {
+    addon_->system_last_error = LoadSystemLastError();
+  }
+#endif
   if (capture_last_error_ || capture_errno_) [[unlikely]] {
     SwapErrorStateOut(capture_last_error_, capture_errno_, saved, last_error_, last_errno_);
     if (addon_) {
@@ -514,10 +659,10 @@ inline void FFIFunction::ThrowIfArgumentDetached(const Args& info, uint32_t memo
   }
 }
 
-template <ArgumentList Args>
-inline void FFIFunction::ThrowIfArgumentDetached(const Args& info) {
+template <ArgumentList Args, std::predicate<size_t> ByValue>
+inline void FFIFunction::ThrowIfArgumentDetached(const Args& info, ByValue by_value) {
   for (size_t i = 0; i < info.Length(); i++) {
-    if (IsDetachedView(info[i])) {
+    if (!by_value(i) && IsDetachedView(info[i])) {
       throw Napi::Error::New(info.Env(), std::format("argument {}: {}", i + 1, kDetachedArgumentMessage));
     }
   }
@@ -557,16 +702,9 @@ CTYPES_ALWAYS_INLINE bool FFIFunction::MarshalPrimitive(const Napi::Value& val,
           v = val.As<Napi::Boolean>().Value() ? 1 : 0;
           break;
         case napi_object:
-          // Estensione node-ctypes: Buffer/ArrayBuffer passano il loro indirizzo.
-          if (val.IsBuffer()) {
-            v = static_cast<int64_t>(reinterpret_cast<intptr_t>(val.As<Napi::Buffer<uint8_t>>().Data()));
-            if (memory != nullptr) {
-              *memory = true;
-            }
-            break;
-          }
-          if (val.IsArrayBuffer()) {
-            v = static_cast<int64_t>(reinterpret_cast<intptr_t>(val.As<Napi::ArrayBuffer>().Data()));
+          // Estensione node-ctypes: la memoria JS (viste, ArrayBuffer) passa il suo indirizzo.
+          if (const std::optional<std::span<uint8_t>> bytes = MemoryBytes(val)) {
+            v = static_cast<int64_t>(reinterpret_cast<intptr_t>(bytes->data()));
             if (memory != nullptr) {
               *memory = true;
             }
@@ -588,10 +726,17 @@ CTYPES_ALWAYS_INLINE bool FFIFunction::MarshalPrimitive(const Napi::Value& val,
       StoreArgument(slot, static_cast<float>(DoubleArg(val)));
       return true;
     }
+    // Slot di ARG_SLOT_SIZE byte: mai una parola del frame (IsSimpleArgumentType è falso).
+    case CType::CTYPES_LONGDOUBLE: {
+      const long double v = DoubleArg(val);
+      memcpy(slot, &v, sizeof(v));
+      return true;
+    }
     case CType::CTYPES_BOOL: {
       bool b;
       if (!napi_fast::TryBool(val, b)) {
-        b = val.ToBoolean().Value();
+        double number;
+        b = napi_fast::TryDouble(val, number) ? NumberTruth(number) : val.ToBoolean().Value();
       }
       StoreArgument(slot, static_cast<uint8_t>(b ? 1 : 0));
       return true;

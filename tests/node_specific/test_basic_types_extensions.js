@@ -2,27 +2,33 @@
 // These retain Buffer representations, convenience bindings, pointer helpers, and GC coverage.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import v8 from "node:v8";
+import vm from "node:vm";
 import * as c from "node-ctypes";
 import { LIBC } from "../cpython_parity/_support.js";
 
+v8.setFlagsFromString("--expose-gc");
+const gc = vm.runInNewContext("gc");
+if (typeof globalThis.gc !== "function") globalThis.gc = gc;
+
 describe("Basic type Node extensions", function () {
-  it("c_void_p accepts extra pointer adapters and retains assigned memory", function () {
+  it("c_void_p fields take addresses, not memory objects (CPython P_set)", function () {
     class Record extends c.Structure {
       static _fields_ = [["p", c.c_void_p]];
     }
     const buffer = c.create_string_buffer("hi");
     const address = c.addressof(buffer);
     const record = new Record();
-    for (const value of [{ _as_parameter_: address }, c.POINTER(c.c_char).fromAddress(address), new c.c_void_p(address), c.cast(address, c.c_char_p), buffer]) {
+    for (const value of [address, Number(address), new c.c_void_p(address)]) {
       record.p = value;
       assert.equal(record.p, address);
     }
-    record.p = c.create_string_buffer("kept");
-    for (let index = 0; index < 3; index++) globalThis.gc?.();
-    assert.equal(c.string_at(record.p), "kept");
-    assert.throws(() => {
-      record.p = {};
-    }, /cannot be converted to pointer/);
+    for (const value of [{ _as_parameter_: address }, c.POINTER(c.c_char).fromAddress(address), c.cast(address, c.c_char_p), buffer, {}]) {
+      assert.throws(() => {
+        record.p = value;
+      }, TypeError);
+    }
+    assert.equal(record.p, address);
   });
 
   it("exposes instance and static size properties", function () {

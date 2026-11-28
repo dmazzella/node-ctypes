@@ -8,8 +8,11 @@ import { CDLL, c_int32 } from "node-ctypes";
 const fixture = path.join(import.meta.dirname, "..", "..", "build", "fixture", `ctypes_test_fixture${process.platform === "win32" ? ".dll" : process.platform === "darwin" ? ".dylib" : ".so"}`);
 
 describe("Node library memory leases", { skip: !existsSync(fixture) && "native fixture not built" }, function () {
+  // Child processes running forced GC rounds: the suite-wide --test-timeout is too short under load.
+  const childTimeout = 60000;
+  const slowChild = { timeout: childTimeout + 10000 };
   for (const explicitClose of [false, true]) {
-    it(`${explicitClose ? "logical close" : "GC of the library"} keeps exported views valid until they are collected`, { timeout: 20000 }, function (t) {
+    it(`${explicitClose ? "logical close" : "GC of the library"} keeps exported views valid until they are collected`, slowChild, function (t) {
       const script = `
         import assert from "node:assert/strict";
         import { existsSync, mkdtempSync, rmdirSync, unlinkSync } from "node:fs";
@@ -30,7 +33,7 @@ describe("Node library memory leases", { skip: !existsSync(fixture) && "native f
           for (let i = 0; i < 15; i++) { await new Promise(setImmediate); globalThis.gc(); }
           await new Promise(setImmediate);
         }
-        function open(kind) {
+        async function open(kind) {
           const lib = new c.CDLL(${JSON.stringify(fixture)});
           assert.equal(lib.func("fixture_set_unload_marker", c.c_int32, [c.c_char_p])(marker), 1);
           lib.func("fixture_reset_global_pointer", null, [])();
@@ -73,7 +76,7 @@ describe("Node library memory leases", { skip: !existsSync(fixture) && "native f
             lib.close();
             assert.equal(lib.loaded, false);
             assert.throws(() => fn(null), /Library is closed/);
-            assert.throws(() => fn.callAsync(null), /Library is closed/);
+            await assert.rejects(fn.callAsync(null), /Library is closed/);
             assert.throws(() => lib.symbol("fixture_global_value"), /Library is not loaded/);
             assert.throws(() => c.c_int32.in_dll(lib, "fixture_global_value"), /Library is not loaded/);
             lib.close();
@@ -106,13 +109,16 @@ describe("Node library memory leases", { skip: !existsSync(fixture) && "native f
           if (unloads) unlinkSync(marker);
           else console.log("The loader keeps the fixture resident; physical unloading cannot be observed.");
           for (const kind of ["scalar", "record", "union", "pointer", "C-updated pointer", "C-updated typed copy", "C-cleared pointer", "contents", "function", "typed copy", "Buffer", "typed array", "ArrayBuffer", "multiple views", "cleared typed copy", "numeric copy"]) {
-            let state = open(kind);
+            let state = await open(kind);
             const view = new WeakRef(state.value);
             await collect();
             const dependent = kind !== "cleared typed copy" && kind !== "numeric copy";
-            assert.equal(existsSync(marker), unloads && !dependent, kind + ": incorrect module dependency");
+            const expectedUnload = ${explicitClose} && unloads;
+            assert.equal(existsSync(marker), expectedUnload && !dependent, kind + ": incorrect module dependency");
             assert.equal(state.library.deref(), undefined, "the lease must not keep the Library wrapper alive");
-            if (state.oldOwner) assert.equal(state.oldOwner.deref(), undefined, kind + ": the previous pointee is still retained");
+            // As in CPython (_objects), a pointee assigned to a field stays referenced
+            // after C clears the slot, until the field is reassigned or its view dies.
+            if (state.oldOwner && kind !== "C-cleared pointer") assert.equal(state.oldOwner.deref(), undefined, kind + ": the previous pointee is still retained");
             if (kind === "scalar" || kind === "contents") assert.equal(state.value.value, 42);
             if (kind === "union") assert.equal(state.value.number, 42);
             if (kind === "pointer" || kind === "C-updated pointer") assert.equal(state.value[0], 42);
@@ -129,8 +135,8 @@ describe("Node library memory leases", { skip: !existsSync(fixture) && "native f
             state = null;
             await collect();
             assert.equal(view.deref(), undefined, kind + ": view was not collected");
-            assert.equal(existsSync(marker), unloads, kind + ": unexpected physical unload state");
-            if (unloads) unlinkSync(marker);
+            assert.equal(existsSync(marker), expectedUnload, kind + ": unexpected physical unload state");
+            if (expectedUnload) unlinkSync(marker);
           }
         } finally {
           if (existsSync(marker)) unlinkSync(marker);
@@ -139,17 +145,44 @@ describe("Node library memory leases", { skip: !existsSync(fixture) && "native f
       `;
       const child = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], {
         cwd: import.meta.dirname,
-        timeout: 15000,
+        timeout: childTimeout,
         encoding: "utf8",
       });
-      assert.equal(child.error, undefined);
+      assert.equal(child.error, undefined, String(child.error));
       assert.equal(child.status, 0, child.stderr);
       if (child.stdout) t.diagnostic(child.stdout.trim());
     });
   }
 
+  it("GC of a CDLL without close() keeps raw symbol addresses callable (CPython parity)", slowChild, function () {
+    const script = `
+      import assert from "node:assert/strict";
+      import * as c from "node-ctypes";
+      function open() {
+        const lib = new c.CDLL(${JSON.stringify(fixture)});
+        return { addr: lib.symbol("fixture_busy_wait_us"), libRef: new WeakRef(lib._lib) };
+      }
+      const { addr, libRef } = open();
+      for (let i = 0; i < 15; i++) {
+        await new Promise(setImmediate);
+        globalThis.gc();
+      }
+      assert.equal(libRef.deref(), undefined, "the JS Library wrapper was collected");
+      const fn = c.CFUNCTYPE(c.c_uint32, c.c_uint32)(addr);
+      assert.equal(fn(0), 0);
+    `;
+    const child = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], {
+      cwd: import.meta.dirname,
+      timeout: childTimeout,
+      encoding: "utf8",
+    });
+    assert.equal(child.error, undefined, String(child.error));
+    assert.equal(child.status, 0, child.stderr);
+  });
+
   it("closing the current-process handle changes its logical state too", function () {
-    const lib = new CDLL(null);
+    // Windows has no CDLL(null) (TypeError, as in CPython): close a module instead.
+    const lib = process.platform === "win32" ? new CDLL("kernel32.dll") : new CDLL(null);
     const fn = process.platform === "win32" ? undefined : lib.func("abs", c_int32, [c_int32]);
     if (fn) assert.equal(fn(-7), 7);
     lib.close();

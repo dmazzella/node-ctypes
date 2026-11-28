@@ -43,3 +43,22 @@ const rect = new RECT();
 user32.GetClientRect(hwnd, byref(rect));
 rect.right - rect.left; // LONG (c_long) values are BigInt
 ```
+
+## COM methods
+
+`prototype(vtblIndex, name[, paramflags[, iid]])` creates a COM method caller,
+as in CPython, on Windows only. Its first argument is the `this` object: a
+ctypes instance whose first pointer is the interface pointer, such as
+`pointer(obj)`, a `c_void_p` holding the interface address, a `Structure`
+whose first field is the vtable pointer, or a `create_string_buffer()`.
+Numbers, BigInts, `null` and `byref()` raise `TypeError`
+(`Expected a COM this pointer as first argument`); a NULL interface raises
+`RangeError` (`NULL COM pointer access`, CPython `ValueError`).
+
+```javascript
+const IUnknown_Release = WINFUNCTYPE(ULONG)(2, "Release");
+IUnknown_Release(pUnknown); // pUnknown: POINTER(IUnknown) or c_void_p
+```
+
+`errcheck` receives the method and the arguments without `this`. With
+`callAsync()` / `callOn()`, `this` stays alive until the promise settles.

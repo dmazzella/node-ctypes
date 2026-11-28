@@ -54,6 +54,14 @@ console.log(p.x, p.y); // 3 4
 
 To build from source, see [Getting started](guides/getting-started.md#building-from-source).
 
+> [!WARNING]
+> JavaScript runs on one thread. A C function called synchronously blocks it, so a
+> `threadSafeCallback` invoked by another thread cannot run until that call returns.
+> Never wait synchronously (`WaitForSingleObject`, `pthread_join`, …) for a thread
+> that calls a `threadSafeCallback`: the two threads would wait for each other.
+> Make such waits asynchronous with `callAsync()` or `callOn()`; see
+> [Callbacks from other threads](guides/callbacks.md#callbacks-from-other-threads).
+
 ## Supported platforms
 
 | Operating system     | x64 | ARM64 | Minimum version |

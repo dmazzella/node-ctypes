@@ -36,7 +36,8 @@ describe("prototype signature interning", function () {
     const first = c.struct({ value: c.c_int32 });
     const second = c.struct({ value: c.c_int32 });
     assert.notEqual(c.CFUNCTYPE(first, first), c.CFUNCTYPE(second, second));
-    assert.notEqual(c.CFUNCTYPE("int32", "int32"), type);
+    // Python: a type needs from_param ("item 1 in _argtypes_ has no from_param method").
+    assert.throws(() => c.CFUNCTYPE("int32", "int32"), { name: "TypeError", message: "item 1 in _argtypes_ has no from_param method" });
   });
 
   it("does not use mutable public metadata as the cache key or native signature", function () {
@@ -139,9 +140,8 @@ describe("interned prototype bindings", { skip: !existsSync(fixture) && `${fixtu
         return descriptor;
       },
     });
-    const missing = lib.fixture_absent_signature_symbol;
-    missing.argtypes = [wrapper];
-    missing.restype = wrapper;
+    // Python: a missing export fails on attribute access, before any signature.
+    assert.throws(() => lib.fixture_absent_signature_symbol, { name: "AttributeError" });
     const prototype = c.CFUNCTYPE(c.c_int32, wrapper);
     assert.equal(c.CFUNCTYPE(c.c_int32, wrapper), prototype);
     assert.equal(reads, 0);
@@ -208,7 +208,7 @@ describe("interned prototype bindings", { skip: !existsSync(fixture) && `${fixtu
       const fn = type(binding === "address" ? lib.symbol("fixture_scalar_i32") : ["fixture_scalar_i32", lib]);
       assert.equal(fn(-7), -7);
       assert.equal(await fn.callAsync(-7), -7);
-      assert.throws(() => fn(), /Expected 1 arguments, got 0/);
+      assert.throws(() => fn(), { name: "TypeError", message: /^this function takes at least 1 argument \(0 given\)$/ });
       const value = new c.c_int32(-7);
       fn.errcheck = (result, invoked, args) => {
         assert.equal(invoked, fn);

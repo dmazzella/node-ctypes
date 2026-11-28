@@ -78,6 +78,9 @@ Napi::Value StructType::AddField(const Napi::CallbackInfo& info) {
   }
 
   const TypeSpec spec = TypeSpecFromJS(info[1]);
+  if (spec.type == CType::CTYPES_VOID) {
+    throw Napi::TypeError::New(env, "Struct field type cannot be void");
+  }
   EnsureMutable(env);
   if (spec.struct_info == struct_info_) {
     throw Napi::TypeError::New(env, "A structure cannot contain itself by value");

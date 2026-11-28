@@ -58,6 +58,14 @@ static_assert(sizeof(SignedAbiWord) == sizeof(ffi_sarg), "Shared ABI sign extens
       return sizeof(long) == 8 ? &ffi_type_sint64 : &ffi_type_sint32;
     case CType::CTYPES_ULONG:
       return sizeof(unsigned long) == 8 ? &ffi_type_uint64 : &ffi_type_uint32;
+    // Dove long double coincide con double (Windows, macOS ARM64) il suo tipo
+    // libffi è quello di double, come c_longdouble è c_double in CPython.
+    case CType::CTYPES_LONGDOUBLE:
+      if constexpr (sizeof(long double) == sizeof(double)) {
+        return &ffi_type_double;
+      } else {
+        return &ffi_type_longdouble;
+      }
     default:
       return &ffi_type_void;
   }

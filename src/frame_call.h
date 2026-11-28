@@ -57,10 +57,12 @@ inline constexpr bool kPackedStack = false;
 
 // Registri del frame: interi e floating point (banchi indipendenti) o
 // posizioni (Win64, kFpRegisters = 0).
-// Argomenti variadici (oltre gli argtypes) con il frame: x86-64 usa il
-// prototipo variadico; Apple ARM64 passa tutti gli argomenti variadici sullo
-// stack in slot allineati a 8 byte, esattamente come gli slot di stack del
-// prototipo fisso CallBanks. Windows ARM64 (float nei registri interi) resta su libffi.
+// Argomenti variadici (oltre gli argtypes, dove kVariadicExtras) con il frame:
+// x86-64 usa il prototipo variadico; Apple ARM64 passa tutti gli argomenti
+// variadici sullo stack in slot allineati a 8 byte, esattamente come gli slot
+// di stack del prototipo fisso CallBanks. Gli altri AArch64 restano su libffi.
+// Su Windows gli argomenti extra non sono variadici (kVariadicExtras falso,
+// come CPython): il frame li passa come argomenti fissi.
 inline constexpr bool kVariadicCalls = kAbi == Abi::SysV || kAbi == Abi::Win64 || kAppleArm64;
 
 inline constexpr size_t kGpRegisters = kAbi == Abi::SysV ? 6 : kAbi == Abi::Win64 ? 4 : 8;
@@ -175,7 +177,8 @@ Invoker Select(size_t stack_words) {
     case CType::CTYPES_WCHAR:
       return Select<wchar_t>(stack_words);
     case CType::CTYPES_BOOL:
-      return Select<bool>(stack_words);
+      // Come uint8_t: un byte diverso da 0/1 non è un bool C++ valido.
+      return Select<uint8_t>(stack_words);
     case CType::CTYPES_LONG:
       return Select<long>(stack_words);
     case CType::CTYPES_ULONG:

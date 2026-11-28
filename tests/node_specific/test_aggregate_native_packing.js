@@ -13,7 +13,8 @@ describe("Node native ABI alignment validation", function () {
         ["b", c.c_uint32],
       ];
     }
-    const library = new c.CDLL(null);
+    // CPython (and node-ctypes) reject CDLL(None) on Windows.
+    const library = process.platform === "win32" ? new c.CDLL("msvcrt.dll") : new c.CDLL(null);
     try {
       assert.equal(c.sizeof(Record), 9);
       assert.throws(() => library.func("abs", c.c_int32, [Record]), /power-of-two alignment/);

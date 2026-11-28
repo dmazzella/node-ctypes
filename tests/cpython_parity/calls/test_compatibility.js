@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import * as ctypes from "node-ctypes";
-import { LIBC, bytes } from "../_support.js";
+import { LIBC, SKIP_WINDOWS_ARM64_VARIADIC_FP, bytes } from "../_support.js";
 const { CDLL, Structure, Union, POINTER, pointer, ARRAY, sizeof, alignment, CFUNCTYPE, ArgumentError, create_string_buffer, create_unicode_buffer, c_buffer, c_int, c_char, c_wchar, c_char_p, c_void_p, c_size_t } = ctypes;
-const platform = process.platform;
 
 describe("TestPythonParity", function () {
   let libc;
@@ -39,7 +38,7 @@ describe("TestPythonParity", function () {
     assert.strictEqual(abs({ _as_parameter_: -9 }), 9);
   });
 
-  it("test_variadic_instances_keep_type", { skip: platform === "win32" && process.arch === "arm64" && "CPython Windows ARM64 does not prepare the variadic CIF correctly" }, function () {
+  it("test_variadic_instances_keep_type", { skip: SKIP_WINDOWS_ARM64_VARIADIC_FP }, function () {
     const sprintf = libc.sprintf;
     sprintf.restype = c_int;
     sprintf.argtypes = [c_char_p, c_char_p];
@@ -49,7 +48,7 @@ describe("TestPythonParity", function () {
   });
 
   it("test_errcheck_func", function () {
-    const libc = new CDLL(ctypes.find_library("c"));
+    const libc = new CDLL(LIBC);
     const abs = libc.abs;
     abs.argtypes = [c_int];
     let seen = null;

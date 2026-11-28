@@ -10,7 +10,11 @@ namespace ctypes {
 
 TypeSpec TypeSpecFromJS(const Napi::Value& value) {
   if (value.IsNumber()) {
-    return {.type = CTypeFromJS(value)};
+    const CType type = CTypeFromJS(value);
+    if (type == CType::CTYPES_STRUCT || type == CType::CTYPES_UNION || type == CType::CTYPES_ARRAY) {
+      throw Napi::TypeError::New(value.Env(), "Aggregate types must be passed as StructType or ArrayType descriptors");
+    }
+    return {.type = type};
   }
   if (const StructType* st = UnwrapTagged<StructType>(value)) {
     return {.type = CType::CTYPES_STRUCT, .struct_info = st->GetStructInfo()};
@@ -47,7 +51,7 @@ ArrayType::ArrayType(const Napi::CallbackInfo& info) : Napi::ObjectWrap<ArrayTyp
 
   // Elementi primitivi o struct (un array di array è un array di byte in JS).
   const TypeSpec element = TypeSpecFromJS(info[0]);
-  if (element.array_info) {
+  if (element.array_info || element.type == CType::CTYPES_VOID) {
     throw Napi::TypeError::New(env, "Invalid element type");
   }
   const CType element_type = element.type;

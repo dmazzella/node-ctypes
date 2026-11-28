@@ -55,7 +55,7 @@ describe("TestPackingAPI", function () {
           static _fields_ = [["value", c_int32]];
         }
         sizeof(Record);
-      }, /_pack_/);
+      }, RangeError);
     }
   });
 

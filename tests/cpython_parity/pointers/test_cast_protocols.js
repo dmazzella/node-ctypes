@@ -82,7 +82,7 @@ describe("TestPythonParity", function () {
   });
 
   it("test_contents_same_size_type", function () {
-    const p = POINTER(ctypes.c_uint32).create();
+    const p = POINTER(ctypes.c_uint32)();
     p.contents = new c_int(-1);
     assert.strictEqual(p.contents.value, 4294967295);
   });
@@ -93,7 +93,7 @@ describe("TestPythonParity", function () {
     memset.argtypes = [c_void_p, c_int, c_size_t];
     for (const [v, name] of [
       [() => 0, "function"],
-      [{}, "Object"],
+      [{}, "dict"],
       [3.5, "float"],
     ]) {
       assert.throws(

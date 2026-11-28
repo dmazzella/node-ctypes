@@ -15,7 +15,7 @@ describe("scalar factories on JavaScript byte views", function () {
     for (const T of [c.c_int32, c.c_uint64, c.c_double, c.c_void_p]) {
       it(`${T.name}.${method} validates before exposing memory`, function () {
         for (const offset of [-1, 0.5, NaN, Infinity, 2 ** 54]) {
-          assert.throws(() => T[method](Buffer.alloc(16), offset), /offset|small|size/i);
+          assert.throws(() => T[method](Buffer.alloc(16), offset), /offset|small|size|integer/i);
         }
         assert.throws(() => T[method](Buffer.alloc(c.sizeof(T) - 1)), /small|size/i);
         assert.throws(() => T[method](Buffer.alloc(16), 17), /small|size/i);
@@ -57,7 +57,7 @@ describe("memory API address contracts", { skip: !existsSync(fixture) && `${fixt
     for (const offset of [-4, 0, 1, 4, 8, 12, 16]) {
       assert.equal(address(c.byref(source, offset)), c.addressof(source) + BigInt(offset));
     }
-    for (const offset of [0.5, NaN, Infinity, "4"]) assert.throws(() => c.byref(source, offset), /offset/i);
+    for (const offset of [0.5, NaN, Infinity, "4"]) assert.throws(() => c.byref(source, offset), { name: "TypeError", message: /object cannot be interpreted as an integer/ });
     assert.equal(c.cast(c.byref(source, 4), c.POINTER(c.c_int32))[0], 2);
     assert.ok(Buffer.isBuffer(c.byref(source)));
   });
@@ -80,7 +80,9 @@ describe("memory API address contracts", { skip: !existsSync(fixture) && `${fixt
     assert.deepEqual([...destination.subarray(0, 4)], [0, 0, 0, 0]);
     const slice = destination.subarray(2);
     assert.equal(c.memset(slice, 1, 2), c.addressof(destination) + 2n);
-    for (const count of [-1, NaN, 1.5, Infinity]) assert.throws(() => c.memmove(destination, source, count), /count/);
+    assert.throws(() => c.memmove(destination, source, -1), { name: "RangeError", message: /count/ });
+    // Python c_size_t argument: a float is not an integer.
+    for (const count of [NaN, 1.5, Infinity]) assert.throws(() => c.memmove(destination, source, count), { name: "ArgumentError", message: "argument 3: TypeError: 'float' object cannot be interpreted as an integer" });
   });
 
   it("byref views retain their original wrapper until the reference is discarded", async function () {
@@ -112,7 +114,7 @@ describe("memory API address contracts", { skip: !existsSync(fixture) && `${fixt
     const bytes = new Uint8Array(fixed);
     c.memset(bytes, 0, 0);
     structuredClone(fixed, { transfer: [fixed] });
-    assert.equal(c.memset(bytes, 0, 0), 0n);
+    assert.throws(() => c.memset(bytes, 0, 0), { name: "TypeError", message: /detached or out-of-bounds/ });
   });
 });
 
@@ -165,4 +167,64 @@ describe("nested class field view ownership", function () {
       assert.equal(storage.leaf.n, 17);
     });
   }
+});
+
+describe("memoryview_at views", function () {
+  it("a writable view is a Buffer over the instance memory", function () {
+    const arr = c.ARRAY(c.c_uint8, 4)(1, 2, 3, 4);
+    const view = c.memoryview_at(arr, 4);
+    assert.ok(Buffer.isBuffer(view));
+    assert.strictEqual(view.readonly, false);
+    view.writeUInt16LE(0x0a0b, 0);
+    assert.deepStrictEqual([arr[0], arr[1]], [0x0b, 0x0a]);
+  });
+
+  it("a read-only view rejects mutating methods, keeps them on sub-views and hides its ArrayBuffer", function () {
+    const arr = c.ARRAY(c.c_uint8, 4)(1, 2, 3, 4);
+    const view = c.memoryview_at(c.addressof(arr), 4, true);
+    assert.strictEqual(view.readUInt8(2), 3);
+    assert.strictEqual(view.buffer, undefined);
+    for (const mutate of [() => view.fill(0), () => view.writeUInt8(9, 0), () => view.set([1]), () => (view.subarray(1)[0] = 7), () => delete view[0]]) {
+      assert.throws(mutate, { name: "TypeError", message: "cannot modify read-only memory" });
+    }
+    assert.strictEqual(view.subarray(1).readonly, true);
+    assert.deepStrictEqual([...arr], [1, 2, 3, 4]);
+  });
+
+  it("sizes follow c_ssize_t and NULL is not dereferenced", function () {
+    assert.throws(() => c.memoryview_at(c.addressof(new c.c_int32()), 1.5), c.ArgumentError);
+    assert.throws(() => c.memoryview_at(new c.c_int32(), 4), c.ArgumentError);
+    assert.throws(() => c.memoryview_at(null, 4), { name: "RangeError", message: "NULL pointer access" });
+    assert.strictEqual(c.memoryview_at(null, 0).length, 0);
+  });
+});
+
+describe("resize", function () {
+  it("rejects memory the instance does not own and fixed-size Buffers", function () {
+    const view = c.c_int32.from_buffer(Buffer.alloc(16));
+    assert.throws(() => c.resize(view, 8), { name: "RangeError", message: "Memory cannot be resized because this object doesn't own it" });
+    assert.throws(() => c.resize(c.create_string_buffer(4), 8), RangeError);
+    assert.throws(() => c.resize(42, 8), TypeError);
+  });
+
+  it("keeps the value of a simple instance and reports its new size", function () {
+    const x = new c.c_int32(42);
+    c.resize(x, 8);
+    assert.strictEqual(c.sizeof(x), 8);
+    assert.strictEqual(x.value, 42);
+    assert.throws(() => c.resize(x, 2), { name: "RangeError", message: "minimum size is 4" });
+  });
+
+  it("moves a structure to new zero-filled memory that FFI and memmove see", function () {
+    class Header extends c.Structure {
+      static _fields_ = [["n", c.c_int32]];
+    }
+    const h = new Header(7);
+    c.resize(h, 12);
+    assert.strictEqual(c.sizeof(h), 12);
+    const tail = c.ARRAY(c.c_int32, 2).from_address(c.addressof(h) + 4n);
+    assert.deepStrictEqual([h.n, tail[0], tail[1]], [7, 0, 0]);
+    tail[1] = 9;
+    assert.strictEqual(c.string_at(c.addressof(h) + 8n, 4).charCodeAt(0), 9);
+  });
 });

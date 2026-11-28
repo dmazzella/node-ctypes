@@ -124,21 +124,21 @@ running inside one synchronous call reuse its handle scope instead of opening
 their own. The source tree stays flat, with backend-specific files prefixed
 where needed:
 
-| Files                                                                                          | Responsibility                                                                              |
-| ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| [call_abi.h](../src/call_abi.h), [types.h](../src/types.h)                                     | Shared calling conventions, ABI return words and scalar conversions, without libffi headers |
-| [direct_call.h](../src/direct_call.h)                                                          | Exact fixed-signature C++ invokers                                                          |
-| [frame_call.h](../src/frame_call.h)                                                            | Register-frame calls: argument placement per ABI and one C++ signature per return type      |
-| [libffi_types.cc](../src/libffi_types.cc), [libffi_types.h](../src/libffi_types.h)             | Primitive mapping and aggregate descriptor factories                                        |
-| [libffi_type_cache.h](../src/libffi_type_cache.h)                                              | Concrete owned aggregate cache used by layout metadata                                      |
-| [libffi_call.cc](../src/libffi_call.cc), [libffi_call.h](../src/libffi_call.h)                 | Calling conventions, CIFs, reusable plans and worker-owned extra-call interfaces            |
-| [libffi_callback.cc](../src/libffi_callback.cc), [libffi_callback.h](../src/libffi_callback.h) | Closure preparation, allocation and release                                                 |
-| [function.cc](../src/function.cc), [function.h](../src/function.h)                             | `FFIFunction` lifecycle, call preparation, error state and general synchronous calls         |
-| [function_marshal.cc](../src/function_marshal.cc), [function_marshal.h](../src/function_marshal.h) | Scalar, pointer, string, aggregate and variadic marshalling helpers and return conversion |
-| [function_fast.cc](../src/function_fast.cc)                                                    | Hot Node-API entry points (`FastCall`, `FastEntry`, `SimpleCall` and specialized entries)   |
-| [function_async.cc](../src/function_async.cc)                                                  | `PreparedCall` (inline SBO up to 8 args / 64 B return), `CallWorker` and `callOn` dispatch  |
-| [callback.cc](../src/callback.cc), [callback.h](../src/callback.h)                             | Shared callback JS-thread execution, snapshot pool and main-thread `Callback`               |
-| [callback_threadsafe.cc](../src/callback_threadsafe.cc)                                        | `ThreadSafeCallback`, TSFN delivery, `nativeContext` hooks and `drain()`                    |
+| Files                                                                                              | Responsibility                                                                              |
+| -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| [call_abi.h](../src/call_abi.h), [types.h](../src/types.h)                                         | Shared calling conventions, ABI return words and scalar conversions, without libffi headers |
+| [direct_call.h](../src/direct_call.h)                                                              | Exact fixed-signature C++ invokers                                                          |
+| [frame_call.h](../src/frame_call.h)                                                                | Register-frame calls: argument placement per ABI and one C++ signature per return type      |
+| [libffi_types.cc](../src/libffi_types.cc), [libffi_types.h](../src/libffi_types.h)                 | Primitive mapping and aggregate descriptor factories                                        |
+| [libffi_type_cache.h](../src/libffi_type_cache.h)                                                  | Concrete owned aggregate cache used by layout metadata                                      |
+| [libffi_call.cc](../src/libffi_call.cc), [libffi_call.h](../src/libffi_call.h)                     | Calling conventions, CIFs, reusable plans and worker-owned extra-call interfaces            |
+| [libffi_callback.cc](../src/libffi_callback.cc), [libffi_callback.h](../src/libffi_callback.h)     | Closure preparation, allocation and release                                                 |
+| [function.cc](../src/function.cc), [function.h](../src/function.h)                                 | `FFIFunction` lifecycle, call preparation, error state and general synchronous calls        |
+| [function_marshal.cc](../src/function_marshal.cc), [function_marshal.h](../src/function_marshal.h) | Scalar, pointer, string, aggregate and variadic marshalling helpers and return conversion   |
+| [function_fast.cc](../src/function_fast.cc)                                                        | Hot Node-API entry points (`FastCall`, `FastEntry`, `SimpleCall` and specialized entries)   |
+| [function_async.cc](../src/function_async.cc)                                                      | `PreparedCall` (inline SBO up to 8 args / 64 B return), `CallWorker` and `callOn` dispatch  |
+| [callback.cc](../src/callback.cc), [callback.h](../src/callback.h)                                 | Shared callback JS-thread execution, snapshot pool and main-thread `Callback`               |
+| [callback_threadsafe.cc](../src/callback_threadsafe.cc)                                            | `ThreadSafeCallback`, TSFN delivery, `nativeContext` hooks and `drain()`                    |
 
 CMake discovers native files with `file(GLOB_RECURSE ... CONFIGURE_DEPENDS ...)`.
 The public layouts retain their physical size/alignment; the libffi descriptor
@@ -152,8 +152,8 @@ getters, CPython write validation, mirrored synchronization and Node-API
 ownership are preserved.
 
 **libffi dependency.** The unmodified
-[libffi submodule](https://github.com/libffi/libffi/tree/v3.8.1) is at the
-[v3.8.1](https://github.com/libffi/libffi/releases/tag/v3.8.1) tag. It includes
+[libffi submodule](https://github.com/libffi/libffi/tree/v3.8.2) is at the
+[v3.8.2](https://github.com/libffi/libffi/releases/tag/v3.8.2) tag. It includes
 the Darwin GP-composite stack-slot
 [fix](https://github.com/libffi/libffi/commit/2472245a3430b9d24f085b7654e896e074bceb82)
 and its [compiler/ABI guard adjustment](https://github.com/libffi/libffi/commit/3365ad8b968a9b742922b6f1188462fe6ce142ec):
@@ -168,6 +168,15 @@ instead of one aligned like the aggregate
 [libffi/libffi#1057](https://github.com/libffi/libffi/issues/1057)), and fixes
 a use-after-free of the Apple trampoline-table closure allocator past 1024 live
 closures ([GHSA-23hx-9rxv-9qfp](https://github.com/libffi/libffi/security/advisories/GHSA-23hx-9rxv-9qfp)).
+3.8.2 reserves enough AArch64 stack for large by-value structs mixed with
+16-byte-aligned arguments
+([GHSA-wc36-xxj4-cxh5](https://github.com/libffi/libffi/security/advisories/GHSA-wc36-xxj4-cxh5)),
+passes by-value aggregates aligned beyond the stack alignment correctly on
+x86-64, i386, ARM and AArch64
+([GHSA-rwpw-56v4-44r3](https://github.com/libffi/libffi/security/advisories/GHSA-rwpw-56v4-44r3)),
+makes the static-trampoline code table immutable across `fork()`
+([GHSA-7qx4-vhpx-x6qm](https://github.com/libffi/libffi/security/advisories/GHSA-7qx4-vhpx-x6qm))
+and refuses oversized signatures instead of truncating them.
 [test_function_abi.js](../tests/node_specific/test_function_abi.js) checks the
 stack slots on every target.
 
@@ -175,11 +184,16 @@ After changing the submodule revision, run `npm run generate-ffi-headers`,
 rebuild and repeat the ABI/parity tests. Do not patch the vendored libffi
 internals.
 
-**Windows ARM64 variadic HFA limitation.** A named HFA argument containing four
-doubles (32 bytes) in a variadic call triggers an access violation in upstream
-libffi, independently of the Node wrapper. Avoid this signature until an upstream
-fix is available. Its regression is temporarily skipped only on Windows ARM64
-and still runs on other targets. Native calling behavior is unchanged.
+**Extra arguments on Windows.** As CPython 3.14, whose Windows build never
+defines `HAVE_FFI_PREP_CIF_VAR`, node-ctypes prepares the arguments beyond a
+non-empty `argtypes` with `ffi_prep_cif` on Windows and with `ffi_prep_cif_var`
+on POSIX (`kVariadicExtras` in [call_abi.h](../src/call_abi.h)). Windows never
+reaches libffi's variadic AArch64 path, so the upstream defect with HFA
+arguments of variadic calls on Windows ARM64
+([libffi/libffi#1059](https://github.com/libffi/libffi/issues/1059)) does not
+apply. The tests that call a variadic function with floating-point extras are
+skipped on Windows ARM64 (`SKIP_WINDOWS_ARM64_VARIADIC_FP`) and still run on
+other targets.
 
 `CTYPES_ENABLE_DIRECT_CALLS` remains a build-time control, default ON, for both
 the direct invokers and the register-frame calls. Fixed direct calls and workers

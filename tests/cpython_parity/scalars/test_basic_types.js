@@ -542,4 +542,20 @@ describe("TestAsParameterFromParam", function () {
       library.close();
     }
   });
+  it("test_from_param_returning_base_class_conversion", function () {
+    class Doubled extends c.c_int32 {
+      static from_param(value) {
+        return c.c_int32.from_param(value * 2);
+      }
+    }
+    const library = new c.CDLL(LIBC);
+    try {
+      const abs = library.abs;
+      abs.argtypes = [Doubled];
+      abs.restype = c.c_int32;
+      assert.equal(abs(-21), 42);
+    } finally {
+      library.close();
+    }
+  });
 });

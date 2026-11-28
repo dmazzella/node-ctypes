@@ -2,11 +2,10 @@
 
 import ctypes as c
 from ctypes.util import find_library
-import platform
 import sys
 import unittest
 
-from .._support import FIXTURE, LIBC
+from .._support import FIXTURE, LIBC, WINDOWS_ARM64
 
 
 class TestCallFastPaths(unittest.TestCase):
@@ -70,6 +69,38 @@ class TestCallFastPaths(unittest.TestCase):
         narrow.restype = c.c_bool
         self.assertIs(narrow(-2), True)
         self.assertIs(narrow(0), False)
+
+    def test_bool_return_of_any_nonzero_byte(self):
+        # The C functions return a bool byte of 2 (or 0): any non-zero byte is True.
+        none = self.fixture.fixture_bool_byte
+        none.restype = c.c_bool
+        self.assertIs(none(), True)
+        flag = self.fixture.fixture_bool_byte_from
+        flag.argtypes = [c.c_bool]
+        flag.restype = c.c_bool
+        self.assertEqual([flag(True), flag(False), flag(5)], [True, False, True])
+        pointer = self.fixture.fixture_bool_byte_pointer
+        pointer.argtypes = [c.c_void_p]
+        pointer.restype = c.c_bool
+        self.assertEqual([pointer(c.create_string_buffer(4)), pointer(None)], [True, False])
+        total = self.fixture.fixture_bool_byte_sum
+        total.argtypes = [c.c_int32, c.c_int32]
+        total.restype = c.c_bool
+        self.assertEqual([total(1, 1), total(0, 0), total(255, 1)], [True, False, False])
+        sum5 = self.fixture.fixture_bool_byte_sum5
+        sum5.argtypes = [c.c_int32, c.c_int32, c.c_int32, c.c_int32, c.c_int32]
+        sum5.restype = c.c_bool
+        self.assertEqual([sum5(1, 1, 1, 1, 1), sum5(0, 0, 0, 0, 0)], [True, False])
+        mixed = self.fixture.fixture_bool_byte_mixed
+        mixed.argtypes = [c.c_int8, c.c_double]
+        mixed.restype = c.c_bool
+        self.assertEqual([mixed(1, 2.0), mixed(0, 0.0)], [True, False])
+        untyped = c.CDLL(str(FIXTURE)).fixture_bool_byte_sum
+        untyped.restype = c.c_bool
+        self.assertEqual([untyped(3, 4), untyped(0, 0)], [True, False])
+        checked = self.fixture.fixture_bool_byte
+        checked.errcheck = lambda result, func, args: result
+        self.assertIs(checked(), True)
 
     def test_double_and_int_arguments(self):
         ldexp = self.libm.ldexp
@@ -284,9 +315,9 @@ class TestCallFastPaths(unittest.TestCase):
         self.assertEqual(vsum(None, 3, 7, 8, 9), 24)
         self.assertEqual(vsum(None, 5, -2, 4, 6, 8, 10), 26)
 
-        # CPython on Windows does not use ffi_prep_cif_var: variadic doubles
-        # go in the wrong registers on ARM64 (node-ctypes handles them).
-        if not (platform.system() == "Windows" and platform.machine().lower() in ("arm64", "aarch64")):
+        # CPython on Windows prepares extra arguments with ffi_prep_cif: on
+        # ARM64 a variadic callee does not find its doubles (WINDOWS_ARM64).
+        if not WINDOWS_ARM64:
             vdbl = self.fixture.fixture_variadic_double_sum
             vdbl.argtypes = [c.c_int32]
             vdbl.restype = c.c_double

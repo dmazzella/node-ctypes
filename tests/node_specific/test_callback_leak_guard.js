@@ -1,8 +1,8 @@
 // Retained from common/test_callback_leak_guard.js: Node-only GC diagnostics.
-// Verifica che il tracker di callback emetta un warning quando un callback
-// viene garbage-collected senza che sia stato chiamato .release().
-// Il test gira in un subprocess con --expose-gc e NODE_CTYPES_DEBUG_CALLBACKS=1
-// così non altera lo stato globale degli altri test.
+// Checks that the callback tracker emits a warning when a callback is
+// garbage-collected without .release() having been called.
+// The test runs in a subprocess with --expose-gc and NODE_CTYPES_DEBUG_CALLBACKS=1
+// so it does not alter the global state of the other tests.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";

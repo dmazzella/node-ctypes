@@ -10,7 +10,7 @@ Argument and return types are inferred from declared type classes such as
 `c_int32` and `c_size_t`. A literal tuple (`as const`) preserves argument types:
 
 ```ts
-const libc = new CDLL(null);
+const libc = new CDLL(process.platform === "win32" ? "msvcrt.dll" : null);
 const strlen = libc.func("strlen", c_size_t, [c_char_p] as const);
 const n: bigint = strlen("hello"); // typed as bigint, not any
 ```

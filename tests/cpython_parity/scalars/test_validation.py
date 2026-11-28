@@ -1,4 +1,4 @@
-"""Validation through the public ctypes memory and cast APIs."""
+"""Validation through the public ctypes memory, cast and callback APIs."""
 
 import ctypes as c
 import unittest
@@ -100,6 +100,17 @@ class TestValidation(unittest.TestCase):
             c.cast(None, c.c_int32)
         with self.assertRaises(TypeError):
             c.cast(c.create_string_buffer(4), None)
+
+    def test_callback_rejects_non_ctypes_result_type(self):
+        def convert(value):
+            return value
+
+        class Bogus:
+            pass
+
+        for restype in (convert, Bogus):
+            with self.assertRaisesRegex(TypeError, "invalid result type for callback function"):
+                c.CFUNCTYPE(restype, c.c_int32)(lambda value: value)
 
 
 if __name__ == "__main__":

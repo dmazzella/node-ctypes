@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, before, describe, it } from "node:test";
+import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import * as c from "node-ctypes";
 const w = c.wintypes;
 
@@ -20,6 +20,21 @@ describe("TestWindowsAPI", function () {
     for (const value of [0, 123, 5]) {
       c.set_last_error(value);
       assert.equal(c.get_last_error(), value);
+    }
+  });
+  it("test_last_error_is_a_signed_c_int", { skip: process.platform !== "win32" && "Windows only" }, function () {
+    const old = c.set_last_error(-2147024891);
+    try {
+      assert.equal(c.get_last_error(), -2147024891);
+      assert.equal(c.set_last_error(-(2 ** 31)), -2147024891);
+      for (const value of [0x80070005, 2 ** 31, -(2 ** 31) - 1, 2n ** 64n]) {
+        assert.throws(() => c.set_last_error(value), { name: "RangeError", message: "Python int too large to convert to C long" });
+      }
+      assert.equal(c.get_last_error(), -(2 ** 31));
+      assert.throws(() => c.set_last_error(1.5), { name: "TypeError", message: "'float' object cannot be interpreted as an integer" });
+      assert.throws(() => c.set_last_error(null), { name: "TypeError", message: "'NoneType' object cannot be interpreted as an integer" });
+    } finally {
+      c.set_last_error(old);
     }
   });
   it("test_native_get_set_last_error", { skip: process.platform !== "win32" && "Windows only" }, function () {
@@ -160,6 +175,63 @@ describe("TestWindowsAPI", function () {
   });
 });
 
+describe("TestSystemLastError", { skip: process.platform !== "win32" && "Windows only" }, function () {
+  let setError;
+  let closeHandle;
+  beforeEach(function () {
+    const k = new c.WinDLL("kernel32");
+    setError = k.SetLastError;
+    setError.argtypes = [c.c_uint32];
+    setError.restype = null;
+    closeHandle = k.CloseHandle;
+    closeHandle.argtypes = [c.c_void_p];
+    closeHandle.restype = c.c_int;
+  });
+  afterEach(function () {
+    c.set_last_error(0);
+  });
+
+  it("test_getlasterror_reads_system_value", function () {
+    c.set_last_error(5);
+    setError(87);
+    assert.equal(c.GetLastError(), 87);
+    assert.equal(c.get_last_error(), 5);
+  });
+  it("test_winerror_default_uses_system_last_error", function () {
+    c.set_last_error(87);
+    setError(5);
+    const e = c.WinError();
+    assert.equal(e.winerror, 5);
+    assert.equal(e.strerror, c.FormatError(5));
+    assert.equal(c.get_last_error(), 87);
+  });
+  it("test_formaterror_default_uses_system_last_error", function () {
+    c.set_last_error(5);
+    setError(0);
+    assert.equal(c.FormatError(), c.FormatError(0));
+  });
+  // The first native call of a new function must not overwrite the system
+  // last error after it returns.
+  it("test_failed_call_sets_system_last_error", function () {
+    closeHandle(0x1234n);
+    assert.equal(c.WinError().winerror, 6);
+    closeHandle(0x1234n);
+    assert.equal(c.GetLastError(), 6);
+  });
+  it("test_high_bit_system_last_error_is_signed", function () {
+    setError(0x80070005);
+    assert.equal(c.GetLastError(), -0x7ff8fffb);
+    setError(0x80070005);
+    const e = c.WinError();
+    assert.equal(e.winerror, -0x7ff8fffb);
+    assert.equal(e.errno, 13); // EACCES: FACILITY_WIN32 HRESULT of ERROR_ACCESS_DENIED
+    assert.equal(e.strerror, c.FormatError(5));
+    assert.ok(e.message.startsWith("[WinError -2147024891] "));
+    setError(0x80070005);
+    assert.equal(c.FormatError(), c.FormatError(-0x7ff8fffb));
+  });
+});
+
 describe("TestWinError", function () {
   it("test_fields", { skip: process.platform !== "win32" && "Windows only" }, function () {
     const error = c.WinError(2);
@@ -169,5 +241,40 @@ describe("TestWinError", function () {
     assert.ok(error.message.startsWith("[WinError 2] "));
     assert.equal(c.WinError(5).errno, 13);
     assert.equal(c.WinError(87, "bad").strerror, "bad");
+  });
+  it("test_formaterror_strips_trailing_whitespace", { skip: process.platform !== "win32" && "Windows only" }, function () {
+    for (const code of [5, 87, 334, 360, 445]) {
+      const message = c.FormatError(code);
+      assert.equal(message, message.trimEnd());
+      assert.equal(c.WinError(code).strerror, message);
+    }
+  });
+  it("test_formaterror_unknown_code_has_no_description", { skip: process.platform !== "win32" && "Windows only" }, function () {
+    assert.equal(c.FormatError(0x12345), "<no description>");
+  });
+  it("test_error_code_must_fit_c_long", { skip: process.platform !== "win32" && "Windows only" }, function () {
+    const overflow = { name: "RangeError", message: "Python int too large to convert to C long" };
+    for (const code of [0x8000500d, -(2 ** 31) - 1, 2n ** 40n]) {
+      assert.throws(() => c.WinError(code), overflow);
+      assert.throws(() => c.WinError(code, "x"), overflow);
+      assert.throws(() => c.FormatError(code), overflow);
+    }
+    assert.equal(c.WinError(-0x7fffaff3).winerror, -0x7fffaff3);
+    assert.equal(c.WinError(2 ** 31 - 1).winerror, 2 ** 31 - 1);
+    assert.throws(() => c.FormatError(1.5), { name: "TypeError", message: "'float' object cannot be interpreted as an integer" });
+  });
+  it("test_zero_code_formats_the_system_last_error", { skip: process.platform !== "win32" && "Windows only" }, function () {
+    const setError = new c.WinDLL("kernel32.dll").SetLastError;
+    setError.argtypes = [c.c_uint32];
+    setError.restype = null;
+    setError(5);
+    assert.equal(c.FormatError(0), c.FormatError(5));
+    setError(5);
+    const error = c.WinError(0);
+    assert.equal(error.winerror, 0);
+    assert.equal(error.strerror, c.FormatError(5));
+    assert.throws(() => c.FormatError(null), { name: "TypeError", message: "'NoneType' object cannot be interpreted as an integer" });
+    assert.equal(c.WinError(5).filename, null);
+    assert.equal(c.WinError(5).filename2, null);
   });
 });

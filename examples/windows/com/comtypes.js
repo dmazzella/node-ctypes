@@ -35,10 +35,14 @@ export class GUID extends Structure {
   /**
    * Python-comtypes-style construction:
    *   new GUID("{00000000-0000-0000-C000-000000000046}")
-   *   new GUID()          // empty GUID
-   *   new GUID(buffer)    // wrap an existing 16-byte buffer
+   *   new GUID()                  // empty GUID
+   *   GUID.from_buffer(buf)       // view an existing 16-byte buffer
+   *   GUID.from_buffer_copy(buf)  // copy one
    *
-   * @param {string|Buffer} [init]
+   * Other arguments initialize the fields positionally, as in ctypes
+   * (`new GUID(data1, data2, data3, data4)`); a Buffer is not wrapped.
+   *
+   * @param {string|number} [init]
    */
   constructor(init) {
     if (typeof init === "string") {
@@ -53,7 +57,7 @@ export class GUID extends Structure {
       }
       return;
     }
-    super(init);
+    super(...arguments);
   }
 
   /** Back-compat alias — prefer `new GUID(str)`. */
@@ -110,8 +114,8 @@ export function checkHR(hr, methodName) {
   if (FAILED(hr)) {
     const hex = "0x" + (hr >>> 0).toString(16).toUpperCase().padStart(8, "0");
     // The system message of the HRESULT, when Windows has one.
-    const message = WinError(hr >>> 0).message.replace(/^\[WinError -?\d+\] /, "");
-    const err = new Error(`COM error ${hex} in ${methodName || "?"}${message.startsWith("Unknown error") ? "" : `: ${message}`}`);
+    const message = WinError(hr | 0).message.replace(/^\[WinError -?\d+\] /, "");
+    const err = new Error(`COM error ${hex} in ${methodName || "?"}${message === "<no description>" ? "" : `: ${message}`}`);
     err.hresult = hr | 0;
     throw err;
   }
@@ -328,8 +332,10 @@ export class COMPointer {
    */
   QueryInterface(targetInterface) {
     const ppv = new c_void_p();
-    // vtable errcheck throws on failure; no manual check needed.
-    this.call("QueryInterface", targetInterface._iid, byref(ppv));
+    // vtable errcheck throws on failure; no manual check needed. REFIID is a
+    // pointer: the c_void_p parameter takes byref(guid), not the structure
+    // itself (CPython raises the same ArgumentError).
+    this.call("QueryInterface", byref(targetInterface._iid), byref(ppv));
     return new COMPointer(ppv.value, targetInterface);
   }
 
@@ -395,16 +401,17 @@ export function CoUninitialize() {
 /**
  * Create a COM object by CLSID and return it wrapped as a COMPointer.
  *
- * @param {string|Buffer} clsid    - CLSID as GUID string or Buffer
+ * @param {string|GUID|Buffer} clsid - CLSID as GUID string, GUID or 16-byte Buffer
  * @param {Object} interfaceDef    - Target interface definition (e.g. IShellLinkW)
  * @param {number} [clsctx=CLSCTX_INPROC_SERVER]
  * @returns {COMPointer}
  */
 export function CoCreateInstance(clsid, interfaceDef, clsctx = CLSCTX_INPROC_SERVER) {
-  const clsidGuid = typeof clsid === "string" ? new GUID(clsid) : clsid;
+  const clsidGuid = typeof clsid === "string" ? new GUID(clsid) : Buffer.isBuffer(clsid) ? GUID.from_buffer_copy(clsid) : clsid;
   const ppv = new c_void_p();
 
   // OleDLL + HRESULT: throws on failure automatically.
-  _ole32.CoCreateInstance(clsidGuid, null, clsctx, interfaceDef._iid, byref(ppv));
+  // REFCLSID / REFIID are pointers: pass byref(guid) to the c_void_p parameters.
+  _ole32.CoCreateInstance(byref(clsidGuid), null, clsctx, byref(interfaceDef._iid), byref(ppv));
   return new COMPointer(ppv.value, interfaceDef);
 }

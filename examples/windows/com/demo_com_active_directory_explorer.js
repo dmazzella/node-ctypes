@@ -681,6 +681,15 @@ icex.dwSize = sizeof(INITCOMMONCONTROLSEX);
 icex.dwICC = ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES;
 comctl32.InitCommonControlsEx(byref(icex));
 
+// The window thread is a COM single-threaded apartment for the whole process
+// (DsGetIcon uses COM). It is never uninitialized: dsuiext.dll releases the
+// COM objects of its icon cache when it is unloaded at exit, after the last
+// CoUninitialize would have unloaded their DLL (an access violation at exit).
+const ole32 = new WinDLL("ole32.dll");
+prototype(ole32.CoInitializeEx, LONG, [LPVOID, DWORD]);
+const COINIT_APARTMENTTHREADED = 0x2;
+ole32.CoInitializeEx(null, COINIT_APARTMENTTHREADED);
+
 // ═══════════════════════════════════════════════════════════════════════
 // State
 // ═══════════════════════════════════════════════════════════════════════

@@ -44,4 +44,23 @@ describe("TestApiConversions", function () {
     assert.equal(invoke(direct, 7), 7);
     assert.equal(invoke(c.cast(attribute, prototype), 8), 8);
   });
+
+  it("test_null_function_pointers", function () {
+    const prototype = c.CFUNCTYPE(c.c_int32, c.c_int32);
+    const address = lib.fixture_address;
+    address.argtypes = [prototype];
+    address.restype = c.c_size_t;
+    for (const nil of [prototype(), prototype(0), c.cast(null, prototype), c.cast(0, prototype)]) {
+      assert.equal(c.cast(nil, c.c_void_p).value, null);
+      assert.equal(address(nil), 0n);
+    }
+    assert.throws(() => prototype(null), TypeError);
+    // An address beyond the pointer width: PyLong_AsVoidPtr's OverflowError.
+    const bits = 8n * BigInt(c.sizeof(c.c_void_p));
+    const viaLong = !(process.platform === "win32" && bits === 64n);
+    assert.throws(() => prototype(2n ** bits), { name: "RangeError", message: viaLong ? "Python int too large to convert to C unsigned long" : "int too big to convert" });
+    assert.throws(() => prototype(-(2n ** (bits - 1n)) - 1n), { name: "RangeError", message: viaLong ? "Python int too large to convert to C long" : "int too big to convert" });
+    // Calling one: OSError from the SEH on Windows (CPython crashes on POSIX).
+    assert.throws(() => prototype()(1), { constructor: Error, message: /^exception: access violation writing 0x0+$/ });
+  });
 });

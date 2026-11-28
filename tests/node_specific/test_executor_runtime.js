@@ -14,6 +14,7 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import * as ctypes from "node-ctypes";
@@ -754,7 +755,7 @@ describe("Executor and the process lifetime", function () {
     assert.ok(performance.now() - started < 4000, "exit did not wait for the running call");
   });
 
-  it("works in a worker thread, which can terminate during a call", async function () {
+  it("works in a worker thread, whose terminate() waits for the running call", { timeout: 15000 }, async function () {
     // A data: module resolves only absolute specifiers.
     const source = `
       import { parentPort } from "node:worker_threads";
@@ -763,6 +764,7 @@ describe("Executor and the process lifetime", function () {
       const executor = new ctypes.Executor();
       await sleep.callOn(executor, ms(10));
       parentPort.postMessage("ready");
+      sleep.callOn(executor, ms(900));
       sleep.callOn(executor, ms(5000));
     `;
     const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(source)}`), { execArgv: [] });
@@ -773,7 +775,42 @@ describe("Executor and the process lifetime", function () {
     assert.strictEqual(message, "ready");
     const started = performance.now();
     await worker.terminate();
-    assert.ok(performance.now() - started < 4000, "terminate() did not wait for the running call");
+    // The running call is joined (its memory and callbacks belong to the worker); the queued one is dropped.
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed > 300, `terminate() returned after ${elapsed} ms, before the running call`);
+    assert.ok(elapsed < 4500, `terminate() ran the queued call too (${elapsed} ms)`);
+  });
+
+  it("worker.terminate() during callOn does not crash when the worker is the sole loader of a DLL", { timeout: 15000 }, function () {
+    // Run in a fresh child process whose main thread never loads FIXTURE so
+    // the worker is the sole module holder when terminate() joins the executor.
+    const ctypesUrl = import.meta.resolve("node-ctypes");
+    const workerSource = `
+      import { parentPort } from "node:worker_threads";
+      import * as ctypes from ${JSON.stringify(ctypesUrl)};
+      const lib = new ctypes.CDLL(${JSON.stringify(FIXTURE)});
+      const waitUs = lib.func("fixture_busy_wait_us", ctypes.c_uint32, [ctypes.c_uint32]);
+      const executor = new ctypes.Executor({ spin: 0 });
+      await waitUs.callOn(executor, 100);
+      waitUs.callOn(executor, 300_000);
+      parentPort.postMessage("running");
+    `;
+    const script = `
+      import { Worker } from "node:worker_threads";
+      const worker = new Worker(new URL("data:text/javascript," + encodeURIComponent(${JSON.stringify(workerSource)})), { execArgv: [] });
+      await new Promise((resolve, reject) => {
+        worker.once("message", resolve);
+        worker.once("error", reject);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      await worker.terminate();
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      console.log("survived");
+    `;
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], childOptions);
+    assert.strictEqual(child.error, undefined);
+    assert.strictEqual(child.status, 0, child.stderr);
+    assert.match(child.stdout, /survived/);
   });
 
   // Worker startup dominates: the suite-wide --test-timeout is too short under load.
@@ -804,5 +841,203 @@ describe("Executor and the process lifetime", function () {
       await new Promise((resolve) => setTimeout(resolve, round % 8));
       await worker.terminate();
     }
+  });
+});
+
+describe("Worker termination joins the running native call", function () {
+  const needsFixture = { skip: !existsSync(FIXTURE) && "native fixture not built" };
+  // Child processes and worker startup dominate: the suite-wide --test-timeout is too short under load.
+  const slowChild = { ...needsFixture, timeout: 90000 };
+  const CTYPES_URL = import.meta.resolve("node-ctypes");
+
+  // Runs an ES module in a fresh process (worker termination and GC must not
+  // leak into the test runner) and returns its stdout lines.
+  function runChild(source, { args = [], timeout = 30000 } = {}) {
+    const child = spawnSync(process.execPath, [...args, "--input-type=module", "-e", source], {
+      cwd: import.meta.dirname,
+      timeout,
+      encoding: "utf8",
+    });
+    assert.strictEqual(child.error, undefined, String(child.error));
+    assert.strictEqual(child.status, 0, `exit ${child.status} signal ${child.signal}\n${child.stdout}\n${child.stderr}`);
+    return child.stdout.trim().split(/\r?\n/);
+  }
+
+  const COMMON = `
+    import assert from "node:assert";
+    import { Worker } from "node:worker_threads";
+    import * as c from ${JSON.stringify(CTYPES_URL)};
+    const FIXTURE = ${JSON.stringify(FIXTURE)};
+    const LIBC = ${JSON.stringify(LIBC)};
+    const CTYPES_URL = ${JSON.stringify(CTYPES_URL)};
+  `;
+
+  // Worker body: the call runs on an Executor; `body` must post "ready" once it
+  // is running. `done` (an Int32Array on memory shared with the main thread) is
+  // set by fixture_callback_loop_done when the call completes: after
+  // terminate() it shows whether the running call was joined.
+  function terminateDuring(body, { waitMs = 200, limitMs = 10000 } = {}) {
+    return runChild(`${COMMON}
+      const workerSource = \`
+        import { parentPort, workerData } from "node:worker_threads";
+        import * as c from \${JSON.stringify(CTYPES_URL)};
+        const lib = new c.CDLL(\${JSON.stringify(FIXTURE)});
+        const libc = new c.CDLL(\${JSON.stringify(LIBC)});
+        const executor = new c.Executor({ spin: 0 });
+        // By address: an object argument would change how the call is retained.
+        const done = c.addressof(Buffer.from(workerData, 0, 4));
+        // Queued right before the call under test: once it has run, the Executor
+        // thread is taking that call, however slow the machine.
+        const memset = libc.func("memset", c.c_void_p, [c.c_void_p, c.c_int32, c.c_size_t]);
+        const started = c.addressof(Buffer.from(workerData, 4, 4));
+        const markStarted = () => memset.callOn(executor, started, 1, 1);
+        ${body.replaceAll("`", "\\`").replaceAll("${", "\\${")}
+      \`;
+      const shared = new SharedArrayBuffer(8);
+      const worker = new Worker(new URL("data:text/javascript," + encodeURIComponent(workerSource)), { execArgv: [], workerData: shared });
+      await new Promise((resolve, reject) => {
+        worker.once("message", resolve);
+        worker.once("error", reject);
+      });
+      // Wait for the call under test to run, then let it reach its steady state.
+      const startDeadline = Date.now() + 20000;
+      while (Atomics.load(new Int32Array(shared), 1) === 0) {
+        assert.ok(Date.now() < startDeadline, "the call under test never started");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      await new Promise((resolve) => setTimeout(resolve, ${waitMs}));
+      const started = performance.now();
+      const outcome = await Promise.race([worker.terminate().then(() => "terminated"), new Promise((resolve) => setTimeout(() => resolve("timeout"), ${limitMs}))]);
+      console.log(outcome);
+      console.log("done " + Atomics.load(new Int32Array(shared), 0));
+      // The worker's memory and closures are gone: churn the heap to expose a use after free.
+      const junk = [];
+      for (let i = 0; i < 4000; i++) junk.push(new Uint8Array(4096).fill(i));
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      console.log("alive");
+      process.exit(0);`);
+  }
+
+  it("does not deadlock while a running call keeps invoking a threadSafeCallback", slowChild, function () {
+    const lines = terminateDuring(`
+      const cb = c.threadSafeCallback((i) => 1, c.c_int32, [c.c_int32]);
+      const loop = lib.func("fixture_callback_loop_done", c.c_int64, [c.c_void_p, c.c_int32, c.c_void_p]);
+      const busy = lib.func("fixture_busy_wait_us", c.c_uint32, [c.c_uint32]);
+      busy.callOn(executor, 100000);
+      markStarted();
+      loop.callOn(executor, cb.pointer, 200, done);
+      parentPort.postMessage("ready");
+      // The JavaScript thread never serves the callback queue again.
+      const until = Date.now() + 60000;
+      while (Date.now() < until) {}
+    `);
+    assert.deepStrictEqual(lines, ["terminated", "done 1", "alive"]);
+  });
+
+  it("still joins a running callback loop after failed threadSafeCallback constructions", slowChild, function () {
+    const lines = terminateDuring(`
+      class Empty extends c.Structure { static _fields_ = []; }
+      for (let i = 0; i < 3; i++) {
+        try { c.threadSafeCallback(() => 0, c.c_int32, [Empty]); } catch {}
+      }
+      const cb = c.threadSafeCallback((i) => 1, c.c_int32, [c.c_int32]);
+      const loop = lib.func("fixture_callback_loop_done", c.c_int64, [c.c_void_p, c.c_int32, c.c_void_p]);
+      markStarted();
+      loop.callOn(executor, cb.pointer, 3000000, done);
+      parentPort.postMessage("ready");
+      const until = Date.now() + 60000;
+      while (Date.now() < until) {}
+    `);
+    assert.deepStrictEqual(lines, ["terminated", "done 1", "alive"]);
+  });
+
+  it("keeps a plain callback invoked from the Executor thread valid until the call ends", slowChild, function () {
+    const lines = terminateDuring(`
+      const cb = c.callback((i) => 1, c.c_int32, [c.c_int32]);
+      const loop = lib.func("fixture_callback_loop_done", c.c_int64, [c.c_void_p, c.c_int32, c.c_void_p]);
+      markStarted();
+      loop.callOn(executor, cb.pointer, 3000000, done);
+      parentPort.postMessage("ready");
+    `);
+    assert.deepStrictEqual(lines, ["terminated", "done 1", "alive"]);
+  });
+
+  it("keeps JS memory passed as a view, a cast pointer or an address valid until the call ends", slowChild, function () {
+    for (const argument of ["view", "cast", "address"]) {
+      // The running call writes into worker memory after terminate() starts.
+      const lines = terminateDuring(`
+        const N = 16 << 20;
+        const fill = lib.func("fixture_busy_fill", null, [c.c_void_p, c.c_int32, c.c_size_t, c.c_uint32, c.c_void_p]);
+        const owner = new Uint8Array(N);
+        globalThis.owner = owner;
+        const kind = ${JSON.stringify(argument)};
+        const arg = kind === "view" ? owner : kind === "cast" ? c.cast(owner, c.c_void_p) : c.addressof(Buffer.from(owner.buffer));
+        globalThis.arg = arg;
+        markStarted();
+        fill.callOn(executor, arg, 0x41, N, 400000, done);
+        fill.callOn(executor, arg, 0x42, N, 400000, done).catch(() => {});
+        parentPort.postMessage("ready");
+      `);
+      assert.deepStrictEqual(lines, ["terminated", "done 1", "alive"], argument);
+    }
+  });
+
+  it("destroys a joined call with its copied arguments instead of leaking them", slowChild, function () {
+    const lines = runChild(`${COMMON}
+      // The running call owns a 96 MB copy of its string argument.
+      const workerSource = \`
+        import { parentPort } from "node:worker_threads";
+        import * as c from \${JSON.stringify(CTYPES_URL)};
+        const lib = new c.CDLL(\${JSON.stringify(FIXTURE)});
+        const wait = lib.func("fixture_busy_wait_strlen", c.c_size_t, [c.c_char_p, c.c_uint32]);
+        const text = "x".repeat(96 << 20);
+        const executor = new c.Executor({ spin: 0 });
+        wait.callOn(executor, text, 300000).catch(() => {});
+        parentPort.postMessage("ready");
+      \`;
+      const rss = [];
+      for (let round = 0; round < 8; round++) {
+        const worker = new Worker(new URL("data:text/javascript," + encodeURIComponent(workerSource)), { execArgv: [] });
+        await new Promise((resolve, reject) => {
+          worker.once("message", resolve);
+          worker.once("error", reject);
+        });
+        await worker.terminate();
+        rss.push(process.memoryUsage().rss);
+      }
+      // A leaked call would keep its 96 MB copy: 6 rounds would add ~576 MB.
+      const growth = rss[7] - rss[1];
+      assert.ok(growth < 256 * 1024 * 1024, "rss grew by " + growth);
+      console.log("ok");`);
+    assert.deepStrictEqual(lines, ["ok"]);
+  });
+
+  it("does not wait for each thread-safe callback still queued by a running callAsync call", needsFixture, async function () {
+    // The main thread keeps the fixture loaded: the worker is not its sole loader.
+    using _host = new CDLL(FIXTURE);
+    const code = `
+      const { parentPort, workerData } = require("node:worker_threads");
+      (async () => {
+        const c = await import(${JSON.stringify(new URL("../../lib/index.js", import.meta.url).href)});
+        const lib = new c.CDLL(workerData.fixture);
+        const f = lib.func("fixture_callback_loop_done", c.c_int64, [c.c_void_p, c.c_int32, c.c_void_p]);
+        const cb = c.threadSafeCallback(() => { Atomics.add(workerData.counter, 0, 1); return 1; }, c.c_int32, [c.c_int32]);
+        const done = new Int32Array(new SharedArrayBuffer(4));
+        globalThis.keep = [cb, done];
+        f.callAsync(cb.pointer, 200000, done);
+        parentPort.postMessage("ready");
+        const start = Date.now();
+        while (Date.now() - start < 60000) {}
+      })();`;
+    const counter = new Int32Array(new SharedArrayBuffer(4));
+    const worker = new Worker(code, { eval: true, workerData: { fixture: FIXTURE, counter } });
+    await new Promise((resolve) => worker.once("message", resolve));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const start = Date.now();
+    await worker.terminate();
+    // Routing every invocation through the stopped JS thread costs about 40 us each (about 8 s here).
+    assert.ok(Date.now() - start < 4000, `terminate took ${Date.now() - start} ms`);
+    // The JS thread was busy: no callback ran, before or after terminate().
+    assert.strictEqual(Atomics.load(counter, 0), 0);
   });
 });

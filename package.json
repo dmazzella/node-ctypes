@@ -1,6 +1,6 @@
 {
   "name": "node-ctypes",
-  "version": "2.15.5",
+  "version": "2.16.0",
   "description": "Python ctypes-like FFI for Node.js using libffi",
   "author": "Damiano Mazzella",
   "license": "MIT",
@@ -39,6 +39,8 @@
     "bench:koffi": "node tests/benchmarks/benchmark_koffi.js",
     "bench:ffi": "node --experimental-ffi tests/benchmarks/benchmark_node_ffi.js",
     "bench:charts": "node tests/benchmarks/charts.js",
+    "bench:js-paths": "node tests/benchmarks/benchmark_js_paths.js",
+    "bench:js-paths:ab": "node tests/benchmarks/ab_js_paths.js",
     "docs": "typedoc",
     "docs:serve": "typedoc && npx serve docs"
   },

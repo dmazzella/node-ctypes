@@ -21,23 +21,46 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   // senza `thread_local` o variabili globali).
   uint32_t captured_last_error = 0;  // DWORD-like (unsigned) per parity Win32
   int captured_errno = 0;            // errno è int in POSIX
+  // GetLastError() di sistema lasciato dall'ultima chiamata esterna su questo
+  // environment, ripristinato prima della successiva: tra le due il codice di
+  // Node (es. il GC di V8) può cambiarlo, l'interprete di CPython no.
+  uint32_t system_last_error = 0;
 
   // Callback JS eseguiti su questo environment: una chiamata sincrona che lo vede
   // cambiare controlla che nessun buffer argomento sia stato staccato nel frattempo.
   uint64_t callback_epoch = 0;
+  // Callback JS in esecuzione su questo environment (thread JS): un callback
+  // rilasciato mentre è diverso da zero può essere ancora richiamato dal codice
+  // C in corso (es. qsort), quindi la sua closure resta fino al GC.
+  uint32_t running_callbacks = 0;
 
   // Classe JS ArgumentError (Python ctypes.ArgumentError), registrata da lib/index.js.
   Napi::FunctionReference argument_error_ctor;
-  // JS ephemerons let a hook reference its own handle without rooting a cycle.
+  // Gli ephemeron JS (WeakMap) permettono a un hook di riferirsi al proprio handle senza radicare un ciclo.
   Napi::ObjectReference errcheck_owners;
   Napi::FunctionReference errcheck_owner_set;
   Napi::FunctionReference errcheck_owner_delete;
+
+  // %TypedArray%.prototype.at e il getter DataView.prototype.byteLength, presi
+  // all'avvio: lanciano TypeError per una vista staccata o fuori dai limiti
+  // (IsUnusableEmptyMemory, solo per la memoria di lunghezza zero).
+  Napi::FunctionReference typed_array_at;
+  Napi::FunctionReference data_view_byte_length;
 
   // Pool di snapshot per argomenti aggregati nei callback (non riusati, allineati a 8 byte).
   static constexpr size_t kCallbackSnapshotPoolSize = 8192;
   Napi::Reference<Napi::ArrayBuffer> callback_snapshot_pool;
   uint8_t* callback_snapshot_data = nullptr;
   size_t callback_snapshot_offset = 0;
+
+  // Funzione d'ingresso (FFIFunction::FastEntry): il convertitore JS degli
+  // argomenti extra che sono istanze SimpleCData native e la memoria condivisa
+  // in cui scrive i loro valori C (8 byte per posizione extra), registrati da
+  // lib/index.js (setEntryExtrasConverter).
+  static constexpr size_t kEntryExtrasScratchSize = 80;
+  Napi::FunctionReference entry_extras_converter;
+  Napi::Reference<Napi::ArrayBuffer> entry_extras_scratch;
+  const std::byte* entry_extras_bits = nullptr;
 
   CTypesAddon(Napi::Env env, Napi::Object exports);
   ~CTypesAddon();
@@ -83,28 +106,90 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   // nativa sincrona in corso (ScopelessCallbacks).
   uint32_t scopeless_callbacks_ = 0;
 
+  // Oggetti da avvisare quando l'environment si chiude (thread JS) e se la
+  // chiusura è iniziata.
+  std::vector<std::weak_ptr<EnvClosingListener>> closing_listeners_;
+  // Dimensione oltre la quale AddClosingListener toglie le voci scadute:
+  // raddoppia a ogni pulizia, così N registrazioni costano O(N) in totale.
+  size_t closing_listeners_prune_at_ = 64;
+  bool env_closing_ = false;
+
+  // ArrayBuffer dei Buffer restituiti da callback c_char_p / c_wchar_p /
+  // c_void_p, tenuti vivi con l'addon (CPython: per la vita del processo),
+  // una volta ciascuno.
+  std::vector<Napi::ObjectReference> callback_results_;
+  std::unordered_set<const void*> callback_result_data_;
+
+ public:
+  // Thread JS: registra un oggetto da avvisare alla chiusura dell'environment
+  // (subito, se è già iniziata).
+  void AddClosingListener(const std::shared_ptr<EnvClosingListener>& listener) {
+    if (env_closing_) {
+      listener->OnEnvClosing();
+      return;
+    }
+    if (closing_listeners_.size() >= closing_listeners_prune_at_) {
+      std::erase_if(closing_listeners_, [](const auto& entry) { return entry.expired(); });
+      closing_listeners_prune_at_ = std::max<size_t>(64, closing_listeners_.size() * 2);
+    }
+    closing_listeners_.push_back(listener);
+  }
+
+  // Thread JS: il codice C può usare i byte di `buffer` dopo il ritorno del
+  // callback che l'ha restituito; restano vivi finché l'addon esiste.
+  void RetainCallbackResult(Napi::ArrayBuffer buffer) {
+    const void* const data = buffer.Data();
+    if (data == nullptr || callback_result_data_.contains(data)) {
+      return;
+    }
+    callback_results_.push_back(Napi::Persistent(buffer.As<Napi::Object>()));
+    callback_result_data_.insert(data);
+  }
+
+  // Thread JS, all'inizio della chiusura dell'environment (evento 'exit' del
+  // processo, Executor::Abandon prima di attendere il proprio thread) o quando
+  // un callback trova che JS
+  // non può più essere eseguito (worker.terminate() con una callAsync nel
+  // pool): i thread nativi che aspettano o aspetterebbero questo thread JS
+  // vengono sbloccati con un risultato zero.
+  void NotifyEnvClosing() {
+    if (env_closing_) {
+      return;
+    }
+    env_closing_ = true;
+    for (const auto& entry : std::exchange(closing_listeners_, {})) {
+      if (const auto listener = entry.lock()) {
+        listener->OnEnvClosing();
+      }
+    }
+  }
+
+ private:
   // Helper functions esportate (metodi membro per InstanceMethod)
   Napi::Value LoadLibrary(const Napi::CallbackInfo& info);
   Napi::Value Alloc(const Napi::CallbackInfo& info);
   Napi::Value ReadValue(const Napi::CallbackInfo& info);
   Napi::Value WriteValue(const Napi::CallbackInfo& info);
   Napi::Value SizeOf(const Napi::CallbackInfo& info);
+  Napi::Value AlignOf(const Napi::CallbackInfo& info);
   Napi::Value CreateCString(const Napi::CallbackInfo& info);
   Napi::Value ReadCString(const Napi::CallbackInfo& info);
   Napi::Value ReadWString(const Napi::CallbackInfo& info);
   Napi::Value PtrToBuffer(const Napi::CallbackInfo& info);
   Napi::Value AddressOf(const Napi::CallbackInfo& info);
   Napi::Value Memmove(const Napi::CallbackInfo& info);
+  Napi::Value Memset(const Napi::CallbackInfo& info);
   Napi::Value ReadMemory(const Napi::CallbackInfo& info);
   Napi::Value WriteMemory(const Napi::CallbackInfo& info);
   Napi::Value DyldSharedCacheContains(const Napi::CallbackInfo& info);
 
-  // Module-level captured last-error / errno accessors (parity Python ctypes)
+  // Accesso a last-error / errno catturati a livello di modulo (parity Python ctypes)
   Napi::Value GetCapturedLastError(const Napi::CallbackInfo& info);
   Napi::Value SetCapturedLastError(const Napi::CallbackInfo& info);
   Napi::Value GetCapturedErrno(const Napi::CallbackInfo& info);
   Napi::Value SetCapturedErrno(const Napi::CallbackInfo& info);
   Napi::Value SetArgumentError(const Napi::CallbackInfo& info);
+  Napi::Value SetEntryExtrasConverter(const Napi::CallbackInfo& info);
   // checkArgument(index, type, value): FFIFunction::CheckArgument.
   Napi::Value CheckArgument(const Napi::CallbackInfo& info);
 };

@@ -1,6 +1,8 @@
 #include "library.h"
 
+#include <cmath>
 #include <cstdio>
+#include <limits>
 
 #include "addon.h"
 #include "function.h"
@@ -30,6 +32,9 @@ std::string GetErrorMessage(const uint32_t errorCode) {
       std::vector<char> utf8Buffer(utf8Length);
       if (WideCharToMultiByte(CP_UTF8, 0, msgBufW, -1, utf8Buffer.data(), utf8Length, nullptr, nullptr) > 0) {
         result = std::string(utf8Buffer.data());
+        while (!result.empty() && (result.back() == ' ' || result.back() == '\r' || result.back() == '\n')) {
+          result.pop_back();
+        }
       }
     }
     LocalFree(msgBufW);
@@ -62,14 +67,33 @@ std::string WindowsError(std::string_view function, DWORD err) {
 }  // namespace
 #endif
 
-// Platform-specific implementations
+namespace {
+
+// Errore di un simbolo non trovato. Su POSIX la proprietà `dlerror` porta il
+// testo grezzo di dlerror(), che CPython usa come messaggio (AttributeError /
+// ValueError); su Windows non viene impostata.
+Napi::Error SymbolNotFoundError(Napi::Env env, const std::string& name, const std::string& error) {
+  Napi::Error result = Napi::Error::New(
+    env, std::format("Symbol '{}' not found{}", name, error.empty() ? "" : std::format(": {}", error)));
+#ifndef _WIN32
+  if (!error.empty()) {
+    const Napi::Value text = Napi::String::New(env, error);
+    result.Set("dlerror", text);
+  }
+#endif
+  return result;
+}
+
+}  // namespace
+
+// Implementazioni specifiche della piattaforma
 void* LoadSharedLibrary(const std::string& path, std::string& error, [[maybe_unused]] int mode) {
 #ifdef _WIN32
-  // Python ctypes (CDLL.__init__ + _ctypes.LoadLibrary): `mode` is winmode;
-  // -1 (winmode=None) selects LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, plus the
-  // library's own directory when the name is a path (made absolute, as
-  // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR requires). The DLL search path of the
-  // process is never changed.
+  // Python ctypes (CDLL.__init__ + _ctypes.LoadLibrary): `mode` è winmode;
+  // -1 (winmode=None) sceglie LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, più la
+  // directory della libreria quando il nome è un percorso (reso assoluto, come
+  // richiede LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR). Il percorso di ricerca delle DLL
+  // del processo non viene mai modificato.
   std::wstring name = Utf8ToWide(path);
   DWORD flags = static_cast<DWORD>(mode);
   if (mode == -1) {
@@ -90,7 +114,7 @@ void* LoadSharedLibrary(const std::string& path, std::string& error, [[maybe_unu
   }
   return static_cast<void*>(handle);
 #else
-  // Python ctypes (py_dl_open): symbols are always resolved at load time.
+  // Python ctypes (py_dl_open): i simboli sono sempre risolti al caricamento.
   void* handle = dlopen(path.empty() ? nullptr : path.c_str(), RTLD_NOW | mode);
   if (!handle) {
     error = dlerror();
@@ -109,7 +133,7 @@ void* GetSymbolAddress(void* handle, const std::string& name, std::string& error
   }
   return addr;
 #else
-  dlerror();  // Clear previous errors
+  dlerror();  // Azzera gli errori precedenti
   void* addr = dlsym(handle, name.c_str());
   const char* err = dlerror();
   if (err) {
@@ -131,8 +155,48 @@ bool CloseSharedLibrary(void* handle) {
 #endif
 }
 
+namespace {
+
+// Chiave di un'esportazione: un nome o, solo su Windows, un ordinale (number).
+bool IsExportKey(const Napi::Value& key) {
+#ifdef _WIN32
+  if (key.IsNumber()) {
+    return true;
+  }
+#endif
+  return key.IsString();
+}
+
+// Indirizzo dell'esportazione `key` (vedi IsExportKey); `name` il suo nome.
+// Un ordinale come in CPython: GetProcAddress(MAKEINTRESOURCE(n & 0xFFFF)).
+// nullptr con l'eccezione JS impostata se non c'è.
+void* LookupExport(Napi::Env env, void* handle, const Napi::Value& key, std::string& name) {
+#ifdef _WIN32
+  if (key.IsNumber()) {
+    const auto ordinal = static_cast<WORD>(key.As<Napi::Number>().Uint32Value() & 0xFFFF);
+    name = std::format("#{}", ordinal);
+    void* addr = reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(handle), MAKEINTRESOURCEA(ordinal)));
+    if (!addr) {
+      Napi::Error error = Napi::Error::New(env, std::format("function ordinal {} not found", ordinal));
+      error.Set("ordinal", Napi::Number::New(env, ordinal));
+      error.ThrowAsJavaScriptException();
+    }
+    return addr;
+  }
+#endif
+  name = key.As<Napi::String>().Utf8Value();
+  std::string error;
+  void* addr = GetSymbolAddress(handle, name, error);
+  if (!addr) {
+    SymbolNotFoundError(env, name, error).ThrowAsJavaScriptException();
+  }
+  return addr;
+}
+
+}  // namespace
+
 LibraryHandle::~LibraryHandle() {
-  if (handle_ && owned_ && !CloseSharedLibrary(handle_)) {
+  if (handle_ && owned_ && close_requested_ && !CloseSharedLibrary(handle_)) {
 #ifdef _WIN32
     std::fprintf(stderr, "node-ctypes: deferred FreeLibrary failed (%lu)\n",
                  static_cast<unsigned long>(::GetLastError()));
@@ -157,7 +221,7 @@ bool LibraryHandle::Close(std::string& error) {
   return true;
 }
 
-// Library class implementation
+// Implementazione della classe Library
 Napi::Function Library::GetClass(Napi::Env env) {
   return DefineClass(env, "Library",
                      {
@@ -168,6 +232,7 @@ Napi::Function Library::GetClass(Napi::Env env) {
                        InstanceMethod("close", &Library::Close),
                        InstanceAccessor("path", &Library::GetPath, nullptr),
                        InstanceAccessor("loaded", &Library::GetIsLoaded, nullptr),
+                       InstanceAccessor("handle", &Library::GetHandleValue, nullptr),
                      });
 }
 
@@ -189,13 +254,23 @@ Library::Library(const Napi::CallbackInfo& info)
     path_ = "";
   } else if (info[0].IsString()) {
     path_ = info[0].As<Napi::String>().Utf8Value();
+    if (path_.find('\0') != std::string::npos) {
+      // CPython: ValueError (RangeError in node-ctypes), dal nome passato a
+      // LoadLibrary su Windows e dalla conversione del percorso (os.fsencode) su POSIX.
+#ifdef _WIN32
+      Napi::RangeError::New(env, "embedded null character").ThrowAsJavaScriptException();
+#else
+      Napi::RangeError::New(env, "embedded null byte").ThrowAsJavaScriptException();
+#endif
+      return;
+    }
   } else {
     Napi::TypeError::New(env, "Library path must be a string or null").ThrowAsJavaScriptException();
     return;
   }
 
-  // Python ctypes: CDLL(name, mode, winmode=None). `mode` is the dlopen flag
-  // (RTLD_LOCAL by default), `winmode` the LoadLibraryExW flags (-1 = None).
+  // Python ctypes: CDLL(name, mode, winmode=None). `mode` è il flag di dlopen
+  // (RTLD_LOCAL per default), `winmode` i flag di LoadLibraryExW (-1 = None).
 #ifdef _WIN32
   int mode = -1;
   constexpr size_t kModeArg = 2;
@@ -205,6 +280,55 @@ Library::Library(const Napi::CallbackInfo& info)
 #endif
   if (info.Length() > kModeArg && info[kModeArg].IsNumber()) {
     mode = info[kModeArg].As<Napi::Number>().Int32Value();
+  }
+
+  // Opzione `handle` (Python ctypes: CDLL(name, handle=h)): avvolge un handle
+  // nativo già aperto senza acquisirne la proprietà (close() non scarica il modulo).
+  // Come in Python ogni valore esplicito è accettato, anche 0: su glibc
+  // RTLD_DEFAULT è ((void*)0), la ricerca globale dei simboli. Come
+  // PyLong_AsVoidPtr i valori negativi sono accettati e ridotti alla larghezza
+  // di un puntatore (RTLD_NEXT è ((void*)-1)); fuori intervallo è ValueError.
+  if (info.Length() > 3 && !info[3].IsNull() && !info[3].IsUndefined()) {
+    constexpr int64_t kMinHandle = std::numeric_limits<intptr_t>::min();
+    constexpr uint64_t kMaxHandle = std::numeric_limits<uintptr_t>::max();
+    const char* const kRangeMessage = "could not convert the _handle attribute to a pointer";
+    uint64_t raw_handle = 0;
+    if (info[3].IsBigInt()) {
+      const Napi::BigInt value = info[3].As<Napi::BigInt>();
+      bool lossless = false;
+      if (const int64_t signed_handle = value.Int64Value(&lossless); lossless && signed_handle < 0) {
+        if (signed_handle < kMinHandle) {
+          Napi::RangeError::New(env, kRangeMessage).ThrowAsJavaScriptException();
+          return;
+        }
+        raw_handle = static_cast<uint64_t>(signed_handle);
+      } else {
+        raw_handle = value.Uint64Value(&lossless);
+        if (!lossless || raw_handle > kMaxHandle) {
+          Napi::RangeError::New(env, kRangeMessage).ThrowAsJavaScriptException();
+          return;
+        }
+      }
+    } else if (info[3].IsNumber()) {
+      const double d = info[3].As<Napi::Number>().DoubleValue();
+      if (!std::isfinite(d) || d != std::trunc(d) || d <= -9007199254740992.0 || d >= 9007199254740992.0) {
+        Napi::RangeError::New(env, "Library handle must be a valid safe integer").ThrowAsJavaScriptException();
+        return;
+      }
+      const auto signed_handle = static_cast<int64_t>(d);
+      if (signed_handle < kMinHandle || (signed_handle >= 0 && static_cast<uint64_t>(signed_handle) > kMaxHandle)) {
+        Napi::RangeError::New(env, kRangeMessage).ThrowAsJavaScriptException();
+        return;
+      }
+      raw_handle = static_cast<uint64_t>(signed_handle);
+    } else {
+      Napi::TypeError::New(env, "Library handle must be a BigInt or integer").ThrowAsJavaScriptException();
+      return;
+    }
+    handle_ = reinterpret_cast<void*>(static_cast<uintptr_t>(raw_handle));
+    handle_owner_->Set(handle_, false);
+    is_loaded_ = true;
+    return;
   }
 
   std::string error;
@@ -244,20 +368,16 @@ Napi::Value Library::GetFunction(const Napi::CallbackInfo& info) {
     return env.Undefined();
   }
 
-  if (!info[0].IsString()) {
+  if (!IsExportKey(info[0])) {
     Napi::TypeError::New(env, "Function name must be a string").ThrowAsJavaScriptException();
     return env.Undefined();
   }
 
-  std::string name = info[0].As<Napi::String>().Utf8Value();
-
   // Trova il simbolo
-  std::string error;
-  void* fn_ptr = GetSymbolAddress(handle_, name, error);
+  std::string name;
+  void* fn_ptr = LookupExport(env, handle_, info[0], name);
 
   if (!fn_ptr) {
-    Napi::Error::New(env, std::format("Symbol '{}' not found{}", name, error.empty() ? "" : std::format(": {}", error)))
-      .ThrowAsJavaScriptException();
     return env.Undefined();
   }
 
@@ -267,17 +387,17 @@ Napi::Value Library::GetFunction(const Napi::CallbackInfo& info) {
   args.push_back(Napi::External<void>::New(env, fn_ptr));
   args.push_back(Napi::String::New(env, name));
 
-  // Return type
+  // Tipo di ritorno
   args.push_back(info[1]);
 
-  // Arg types (se presenti)
+  // Tipi degli argomenti (se presenti)
   if (info.Length() > 2) {
     args.push_back(info[2]);
   } else {
     args.push_back(Napi::Array::New(env, 0));
   }
 
-  // Options (se presenti)
+  // Opzioni (se presenti)
   if (info.Length() > 3) {
     args.push_back(info[3]);
   }
@@ -301,19 +421,15 @@ Napi::Value Library::GetSymbol(const Napi::CallbackInfo& info) {
     return env.Undefined();
   }
 
-  if (info.Length() < 1 || !info[0].IsString()) {
+  if (info.Length() < 1 || !IsExportKey(info[0])) {
     Napi::TypeError::New(env, "Symbol name required").ThrowAsJavaScriptException();
     return env.Undefined();
   }
 
-  std::string name = info[0].As<Napi::String>().Utf8Value();
-
-  std::string error;
-  void* sym_ptr = GetSymbolAddress(handle_, name, error);
+  std::string name;
+  void* sym_ptr = LookupExport(env, handle_, info[0], name);
 
   if (!sym_ptr) {
-    Napi::Error::New(env, std::format("Symbol '{}' not found{}", name, error.empty() ? "" : std::format(": {}", error)))
-      .ThrowAsJavaScriptException();
     return env.Undefined();
   }
 
@@ -339,6 +455,8 @@ Napi::Value Library::Close(const Napi::CallbackInfo& info) {
       if (!handle_owner_->Close(error)) {
         throw Napi::Error::New(env, error);
       }
+    } else if (handle_owner_) {
+      handle_owner_->RequestClose();
     }
     handle_owner_.reset();
     handle_ = nullptr;
@@ -378,7 +496,7 @@ Napi::Value Library::GetCallback(const Napi::CallbackInfo& info) {
     return env.Undefined();
   }
 
-  // Crea Callback object - ordine: jsFunction, returnType, argTypes
+  // Crea l'oggetto Callback - ordine: jsFunction, returnType, argTypes
   std::vector<napi_value> args;
   args.push_back(info[2]);  // jsFunction
   args.push_back(info[0]);  // returnType
@@ -403,6 +521,10 @@ Napi::Value Library::GetPath(const Napi::CallbackInfo& info) {
 
 Napi::Value Library::GetIsLoaded(const Napi::CallbackInfo& info) {
   return Napi::Boolean::New(info.Env(), is_loaded_);
+}
+
+Napi::Value Library::GetHandleValue(const Napi::CallbackInfo& info) {
+  return Napi::BigInt::New(info.Env(), static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle_)));
 }
 
 }  // namespace ctypes

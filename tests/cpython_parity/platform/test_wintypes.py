@@ -1,6 +1,7 @@
 """ctypes.wintypes aliases are importable on every platform."""
 
 import ctypes
+import sys
 from ctypes import wintypes
 import unittest
 
@@ -49,6 +50,14 @@ class TestWintypes(unittest.TestCase):
         self.assertIs(wintypes.CHAR, ctypes.c_char)
         self.assertIs(wintypes.WCHAR, ctypes.c_wchar)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_handle_and_result_aliases_added_in_3_14(self):
+        self.assertIs(wintypes.HCURSOR, ctypes.c_void_p)
+        self.assertIs(wintypes.HRESULT, ctypes.c_long)
+        for name in ("HCONV", "HCONVLIST", "HDDEDATA", "HDROP", "HSZ"):
+            self.assertIs(getattr(wintypes, name), ctypes.c_void_p)
+        self.assertIs(wintypes.HFILE, ctypes.c_int)
+
     def test_pointer_types(self):
         self.assertIs(wintypes.LPDWORD, ctypes.POINTER(wintypes.DWORD))
         self.assertIs(wintypes.PDWORD, wintypes.LPDWORD)
@@ -80,6 +89,16 @@ class TestWintypes(unittest.TestCase):
         self.assertIs(v.value, True)
         self.assertEqual(bytes(v), b"\xff\xff")
         self.assertEqual(ctypes.c_int16.from_buffer(v).value, -1)
+        self.assertEqual(wintypes.VARIANT_BOOL._type_, "v")
+        with self.assertRaisesRegex(TypeError, "^'VARIANT_BOOL' object cannot be interpreted as an integer$"):
+            ctypes.c_int16.from_param(v)
+
+    def test_variant_bool_has_no_swapped_types(self):
+        self.assertFalse(hasattr(wintypes.VARIANT_BOOL, "__ctype_be__"))
+        self.assertFalse(hasattr(wintypes.VARIANT_BOOL, "__ctype_le__"))
+        with self.assertRaisesRegex(TypeError, "^This type does not support other endian: .*VARIANT_BOOL"):
+            class Record(ctypes.BigEndianStructure):
+                _fields_ = [("value", wintypes.VARIANT_BOOL)]
 
 
 if __name__ == "__main__":

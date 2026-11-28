@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import v8 from "node:v8";
 import vm from "node:vm";
 import * as c from "node-ctypes";
 import { activeArgumentOwners, activeOwnerStack } from "../../lib/core/parameters.js";
-import { FIXTURE } from "../cpython_parity/_support.js";
+import { FIXTURE, LIBC } from "../cpython_parity/_support.js";
 
 v8.setFlagsFromString("--expose-gc");
 const gc = vm.runInNewContext("gc");
@@ -175,5 +177,133 @@ describe("Scalar argument storage", function () {
     const view = c.c_uint64.from_address(c.addressof(source));
     source.value = 9n;
     assert.equal(bind()(view, new c.c_uint64(2n), new c.c_uint64(3n), new c.c_uint64(4n)), 12n);
+  });
+});
+
+describe("Scalar argument and result conversions", { skip: !existsSync(FIXTURE) && "native fixture not built" }, function () {
+  let library;
+  before(() => {
+    library = new c.CDLL(FIXTURE);
+  });
+  after(() => library.close());
+
+  it("reads same-class SimpleCData instances natively and keeps the JS rules for other classes", async function () {
+    const f = library.fixture_scalar_i32;
+    f.argtypes = [c.c_int32];
+    f.restype = c.c_int32;
+    class MyInt extends c.c_int32 {}
+    assert.equal(f(new c.c_int32(5)), 5);
+    assert.equal(f(new c.c_int32(-7)), -7);
+    // A subclass is not read natively (its accessors may differ).
+    assert.equal(f(new MyInt(5)), 5);
+    assert.throws(() => f(new c.c_int16(3)), { name: "ArgumentError", message: "argument 1: TypeError: 'c_int16' object cannot be interpreted as an integer" });
+    assert.throws(() => f(new c.c_double(1)), { name: "ArgumentError" });
+    assert.equal(await f.callAsync(new c.c_int32(8)), 8);
+    const g = library.fixture_scalar_i64;
+    g.argtypes = [c.c_int64];
+    g.restype = c.c_int64;
+    assert.equal(g(new c.c_int64(-(2n ** 40n))), -(2n ** 40n));
+    const d = library.fixture_scalar_double;
+    d.argtypes = [c.c_double];
+    d.restype = c.c_double;
+    assert.equal(d(new c.c_double(1.5)), 1.5);
+    // errcheck still sees the original instance.
+    let seen;
+    f.errcheck = (result, func, args) => {
+      seen = args[0];
+      return result;
+    };
+    const instance = new c.c_int32(4);
+    assert.equal(f(instance), 4);
+    assert.equal(seen, instance);
+    f.errcheck = null;
+  });
+
+  it("returns every scalar kind from the direct entry of an int32 signature", function () {
+    const expect = [
+      ["fixture_scalar_i32", c.c_uint32, -1, 4294967295],
+      ["fixture_widen_i64", c.c_int64, -1, -1n],
+      ["fixture_widen_u64", c.c_uint64, -1, 2n ** 64n - 1n],
+      ["fixture_narrow_u8", c.c_uint8, -1, 255],
+      ["fixture_narrow_i16", c.c_int16, 65535, -1],
+      ["fixture_narrow_bool", c.c_bool, 2, true],
+      ["fixture_narrow_bool", c.c_bool, 0, false],
+    ];
+    for (const [symbol, restype, input, output] of expect) {
+      const f = library.func(symbol, restype, [c.c_int32]);
+      for (let i = 0; i < 3; i++) assert.strictEqual(f(input), output);
+      assert.strictEqual(f(0x100000000n + BigInt(input >>> 0)), output);
+      assert.strictEqual(f({ _as_parameter_: input }), output);
+      assert.throws(() => f(1.5), { constructor: c.ArgumentError, message: /^argument 1: TypeError: 'float' object cannot be interpreted as an integer/ });
+    }
+    const pointer = library.func("fixture_scalar_i32", c.c_void_p, [c.c_int32]);
+    assert.strictEqual(pointer(0), null);
+    assert.strictEqual(pointer(16), 16n);
+  });
+
+  it("passes NaN to a c_bool parameter as true on the direct entry, the generic call and callAsync", async function () {
+    const unary = library.func("fixture_scalar_bool", c.c_bool, [c.c_bool]);
+    assert.strictEqual(unary(NaN), true);
+    assert.strictEqual(await unary.callAsync(NaN), true);
+    const bits = library.func("fixture_bool_bits", c.c_uint8, [c.c_int32, c.c_int32]);
+    assert.equal(bits(1, 0), 1);
+    const both = library.func("fixture_promote_bool", c.c_int32, [c.c_bool]);
+    assert.equal(both(NaN), 1);
+    assert.equal(both(0), 0);
+    const truth = library.func("fixture_scalar_u8", c.c_uint8, [c.c_bool]);
+    assert.equal(await truth.callAsync(NaN), 1);
+  });
+
+  it("c_bool takes the Python truth value of Buffers and JS arrays", function () {
+    assert.equal(new c.c_bool(Buffer.alloc(0)).value, false);
+    assert.equal(new c.c_bool(Buffer.alloc(1)).value, true);
+    assert.equal(new c.c_bool([]).value, false);
+    assert.equal(new c.c_bool([0]).value, true);
+    assert.equal(new c.c_bool(c.create_string_buffer(0)).value, false);
+  });
+
+  it("c_bool reads the current bytes of mirrored native memory", function () {
+    const script = `
+      import * as c from "node-ctypes";
+      const libc = new c.CDLL(${JSON.stringify(LIBC)});
+      const malloc = libc.malloc; malloc.restype = c.c_void_p; malloc.argtypes = [c.c_size_t];
+      const memset = libc.memset; memset.restype = c.c_void_p; memset.argtypes = [c.c_void_p, c.c_int, c.c_size_t];
+      const free = libc.free; free.restype = null; free.argtypes = [c.c_void_p];
+      const lib = new c.CDLL(${JSON.stringify(FIXTURE)});
+      const truth = lib.fixture_scalar_u8; truth.restype = c.c_uint8; truth.argtypes = [c.c_bool];
+      const p = malloc(8);
+      memset(p, 0, 8);
+      const x = c.c_int32.from_address(p);
+      const before = x.value;
+      memset(p, 1, 4);
+      const out = [c.EXTERNAL_BUFFERS, before, truth(x), new c.c_bool(x).value, c.c_bool.from_param(x).value];
+      free(p);
+      console.log(JSON.stringify(out));
+    `;
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: import.meta.dirname,
+      env: { ...process.env, NODE_CTYPES_NO_EXTERNAL_BUFFERS: "1" },
+      encoding: "utf8",
+      timeout: 20000,
+    });
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout.trim()), [false, 0, 1, true, true]);
+  });
+
+  it("c_char_p copies an assigned Buffer up to its terminator, as Python bytes", function () {
+    const source = Buffer.alloc(64, 0x41);
+    const value = new c.c_char_p(source);
+    assert.equal(value.value, "A".repeat(64));
+    source.fill(0x42);
+    assert.equal(value.value, "A".repeat(64));
+    class Record extends c.Structure {
+      static _fields_ = [["s", c.c_char_p]];
+    }
+    const record = new Record();
+    record.s = Buffer.from("ab\0cd", "latin1");
+    assert.equal(record.s, "ab");
+    assert.throws(() => {
+      record.s = c.byref(new c.c_int32(1));
+    }, TypeError);
   });
 });

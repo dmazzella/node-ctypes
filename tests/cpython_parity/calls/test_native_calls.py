@@ -270,7 +270,6 @@ class TestNativeFixture(unittest.TestCase):
         self.assertEqual(results, [count * (count + 1) // 2 for count in range(1, 21)])
         self.assertEqual(total(None, 3, 1, 2, 3), 6)
 
-    @unittest.skipIf(sys.platform == "win32", "errno belongs to each C runtime on Windows")
     def test_use_errno(self):
         plain = c.CDLL(str(FIXTURE))
         with_errno = c.CDLL(str(FIXTURE), use_errno=True)
@@ -292,6 +291,26 @@ class TestNativeFixture(unittest.TestCase):
         set_private(123)
         self.assertEqual(c.get_errno(), 123)
         self.assertEqual(get_plain(), 5)
+
+    def test_errno_is_a_c_int(self):
+        old = c.set_errno(-5)
+        try:
+            self.assertEqual(c.set_errno(2**31 - 1), -5)
+            # Windows: a C long is 32 bits, and fails first.
+            too_large = "^Python int too large to convert to C long$"
+            for value, posix in ((2**31, "^signed integer is greater than maximum$"), (-(2**31) - 1, "^signed integer is less than minimum$"), (2**64, too_large)):
+                with self.assertRaisesRegex(OverflowError, too_large if sys.platform == "win32" else posix):
+                    c.set_errno(value)
+            self.assertEqual(c.get_errno(), 2**31 - 1)
+            with self.assertRaisesRegex(TypeError, "^'str' object cannot be interpreted as an integer$"):
+                c.set_errno("1")
+            with self.assertRaisesRegex(TypeError, r"^function takes exactly 1 argument \(0 given\)$"):
+                c.set_errno()
+            with self.assertRaisesRegex(TypeError, r"^function takes exactly 1 argument \(2 given\)$"):
+                c.set_errno(1, 2)
+            self.assertEqual(c.get_errno(), 2**31 - 1)
+        finally:
+            c.set_errno(old)
 
     def test_reentrant_long_strings(self):
         first = self.lib.fixture_first_char_after
@@ -341,3 +360,42 @@ class TestNativeFixture(unittest.TestCase):
         self.assertEqual(divide(), 2)
         self.assertEqual(divide(b=4), 1)
         self.assertEqual(divide(a=23, b=5), 3)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows SEH only")
+    def test_access_violation_is_an_error(self):
+        read = self.lib.fixture_fault_read
+        read.argtypes = [c.c_size_t]
+        read.restype = c.c_int32
+        for _ in range(3):
+            with self.assertRaises(OSError) as cm:
+                read(8)
+            self.assertEqual(str(cm.exception), "exception: access violation reading 0x0000000000000008")
+        write = self.lib.fixture_fault_write
+        write.argtypes = [c.c_size_t, c.c_int32]
+        write.restype = None
+        with self.assertRaises(OSError) as cm:
+            write(16, 5)
+        self.assertEqual(str(cm.exception), "exception: access violation writing 0x0000000000000010")
+        scaled = self.lib.fixture_fault_read_double
+        scaled.argtypes = [c.c_size_t, c.c_double]
+        scaled.restype = c.c_double
+        with self.assertRaises(OSError) as cm:
+            scaled(24, 1.0)
+        self.assertEqual(str(cm.exception), "exception: access violation reading 0x0000000000000018")
+        untyped = c.CDLL(str(FIXTURE)).fixture_fault_read
+        with self.assertRaises(OSError) as cm:
+            untyped(32, c.c_double(1.0), 2)
+        self.assertEqual(str(cm.exception), "exception: access violation reading 0x0000000000000020")
+        prototype = c.CFUNCTYPE(c.c_int32, c.c_size_t)
+        via_prototype = prototype(("fixture_fault_read", self.lib))
+        with self.assertRaises(OSError) as cm:
+            via_prototype(40)
+        self.assertEqual(str(cm.exception), "exception: access violation reading 0x0000000000000028")
+        read.errcheck = lambda result, func, args: result
+        with self.assertRaises(OSError) as cm:
+            read(48)
+        self.assertEqual(str(cm.exception), "exception: access violation reading 0x0000000000000030")
+        echo = self.lib.fixture_scalar_i32
+        echo.argtypes = [c.c_int32]
+        echo.restype = c.c_int32
+        self.assertEqual(echo(10), 10)

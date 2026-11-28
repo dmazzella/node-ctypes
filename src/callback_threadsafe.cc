@@ -8,6 +8,9 @@
 namespace ctypes {
 namespace {
 
+constexpr std::string_view kEnvClosingError =
+  "thread-safe callback called while its environment is closing; returned zero";
+
 uintptr_t NativeContextAddress(Napi::Env env, const Napi::Value& value) {
   if (!value.IsBigInt()) {
     throw Napi::TypeError::New(env, "Native context addresses must be nonzero pointer-sized BigInts");
@@ -34,7 +37,7 @@ void InvokeThreadSafeCallback(Napi::Env env,
     ~ActiveCall() { data->active_call = previous; }
   } active{data, std::exchange(data->active_call, call)};
 
-  InvokeCallbackOnJsThread(env, fn, data, args, ret, default_error, "ThreadSafeCallbackError", false);
+  InvokeCallbackOnJsThread(env, fn, data, args, ret, default_error, "ThreadSafeCallbackError");
 }
 
 bool DispatchThreadSafeCallback(Napi::Env env,
@@ -112,6 +115,25 @@ static_assert(!std::copyable<NativeCallbackScope> && !std::movable<NativeCallbac
 
 }  // namespace
 
+void ThreadSafeCallbackState::OnEnvClosing() noexcept {
+  std::vector<PendingCallback> waiting;
+  {
+    std::lock_guard<std::mutex> lock(pending_mutex);
+    env_closing = true;
+    waiting = pending;
+  }
+  if (!waiting.empty()) {
+    try {
+      RecordCallbackError(this, std::string(kEnvClosingError));
+    } catch (...) {
+      // Solo diagnostica: le chiamate vanno sbloccate comunque.
+    }
+  }
+  for (const auto& call : waiting) {
+    DispatchThreadSafeCallback(nullptr, Napi::Function(), this, call.get());
+  }
+}
+
 void CallThreadSafeCallback(Napi::Env env,
                             Napi::Function js_callback,
                             ThreadSafeCallbackData* data,
@@ -133,7 +155,7 @@ void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** a
   if (host_thread && !data->native_context) {
     // Percorso veloce: chiamata diretta sul thread host senza nativeContext.
     InvokeCallbackOnJsThread(data->js_function_ref.Env(), data->js_function_ref.Value(), data, args, ret,
-                             "Unknown error in thread-safe callback", "ThreadSafeCallbackError", false);
+                             "Unknown error in thread-safe callback", "ThreadSafeCallbackError");
     return;
   }
 
@@ -147,9 +169,20 @@ void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** a
                              "Unknown error in thread-safe callback", call.get());
     return;
   }
+  bool closing = false;
   {
+    // Sotto lo stesso lock di OnEnvClosing: una chiamata accodata prima della
+    // chiusura viene completata da lì, una successiva non attende.
     std::lock_guard<std::mutex> lock(data->pending_mutex);
-    data->pending.push_back(call);
+    closing = data->env_closing;
+    if (!closing) {
+      data->pending.push_back(call);
+    }
+  }
+  if (closing) {
+    RecordCallbackError(data, std::string(kEnvClosingError));
+    ZeroReturnValue(data->return_type, ret);
+    return;
   }
   // Fino alla risposta: un'attesa in linea del thread JS si interrompe.
   const AwaitingJsThread awaiting;
@@ -173,6 +206,7 @@ Napi::Function ThreadSafeCallback::GetClass(Napi::Env env) {
   return DefineClass(env, "ThreadSafeCallback",
                      {
                        InstanceMethod("getPointer", &ThreadSafeCallback::GetPointer),
+                       InstanceAccessor("pointer", &ThreadSafeCallback::GetPointer, nullptr),
                        InstanceMethod("release", &ThreadSafeCallback::Release),
                        InstanceMethod("setErrorHandler", &ThreadSafeCallback::SetErrorHandler),
                        InstanceMethod("getLastError", &ThreadSafeCallback::GetLastError),
@@ -258,28 +292,38 @@ ThreadSafeCallback::ThreadSafeCallback(const Napi::CallbackInfo& info) : Napi::O
   data_->tsfn_finalized = false;
 
   if (!data_->AllocateClosure(data_->code_ptr)) {
-    ReleaseResources();
+    ReleaseResources(true);
     Napi::Error::New(env, "Failed to allocate FFI closure").ThrowAsJavaScriptException();
     return;
   }
 
   if (!data_->PrepareClosure(LibffiThreadSafeCallbackHandler, data_.get(), data_->code_ptr)) {
-    ReleaseResources();
+    ReleaseResources(true);
     Napi::Error::New(env, "Failed to prepare FFI closure").ThrowAsJavaScriptException();
     return;
   }
 
+  if (data_->addon != nullptr) {
+    data_->addon->AddClosingListener(data_);
+  }
   Napi::Object obj = info.This().As<Napi::Object>();
   obj.Set("pointer", Napi::BigInt::New(env, reinterpret_cast<uint64_t>(data_->code_ptr)));
 }
 
 ThreadSafeCallback::~ThreadSafeCallback() {
-  ReleaseResources();
+  ReleaseResources(false);
 }
 
-void ThreadSafeCallback::ReleaseResources() {
+void ThreadSafeCallback::ReleaseResources(bool from_js) {
   if (data_ && !data_->released.exchange(true)) {
-    data_->closure.reset();
+    // Un'invocazione ancora in corso (da un altro thread, o con il codice C
+    // che può richiamare il trampolino mentre un callback JS è in esecuzione)
+    // trova il callback rilasciato e restituisce zero: la closure resta valida
+    // fino alla distruzione dello stato.
+    const bool running = from_js && data_->addon != nullptr && data_->addon->running_callbacks != 0;
+    if (!running && data_->active_calls.load(std::memory_order_acquire) == 0) {
+      data_->closure.reset();
+    }
     if (!data_->tsfn_finalized) {
       data_->tsfn.Release();
       data_->tsfn_finalized = true;
@@ -302,7 +346,12 @@ Napi::Value ThreadSafeCallback::SetErrorHandler(const Napi::CallbackInfo& info) 
     return env.Undefined();
   }
 
-  if (info.Length() < 1 || !info[0].IsFunction()) {
+  // null / undefined ripristina il warning di processo predefinito.
+  if (info.Length() < 1 || info[0].IsNull() || info[0].IsUndefined()) {
+    data_->error_handler_ref.Reset();
+    return env.Undefined();
+  }
+  if (!info[0].IsFunction()) {
     Napi::TypeError::New(env, "Error handler must be a function").ThrowAsJavaScriptException();
     return env.Undefined();
   }
@@ -365,7 +414,10 @@ Napi::Value ThreadSafeCallback::Release(const Napi::CallbackInfo& info) {
   if (data_ && data_->native_context && data_->active_calls.load(std::memory_order_acquire) != 0) {
     throw Napi::Error::New(info.Env(), "Cannot release a native-context callback while calls are active");
   }
-  ReleaseResources();
+  ReleaseResources(true);
+  // `pointer` (proprietà dell'istanza, lettura rapida) lascia il posto
+  // all'accessor del prototipo, che lancia per un callback rilasciato.
+  info.This().As<Napi::Object>().Delete("pointer");
   return info.Env().Undefined();
 }
 

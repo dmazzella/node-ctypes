@@ -270,6 +270,46 @@ class TestPrimitiveConversions(unittest.TestCase):
                 self.assertEqual(function(value, *extra), expected)
                 self.assertEqual(function(c.c_bool(value), *extra), expected)
 
+    def test_bool_truth_value_of_pointers_arrays_and_nan(self):
+        self.assertFalse(c.c_bool(c.POINTER(c.c_int32)()).value)
+        self.assertTrue(c.c_bool(c.pointer(c.c_int32(0))).value)
+        self.assertTrue(c.c_bool(float("nan")).value)
+        self.assertFalse(c.c_bool(c.c_char(b"\x00")).value)
+        self.assertTrue(c.c_bool(c.c_double(-0.0)).value)
+        self.assertFalse(c.c_bool((c.c_int32 * 0)()).value)
+        self.assertTrue(c.c_bool((c.c_int32 * 1)()).value)
+
+        class Record(c.Structure):
+            _fields_ = [("b", c.c_bool)]
+
+        record = Record()
+        record.b = float("nan")
+        self.assertTrue(record.b)
+        function = self.library.fixture_scalar_u8
+        function.restype = c.c_uint8
+        function.argtypes = [c.c_bool]
+        self.assertEqual(function(c.POINTER(c.c_int32)()), 0)
+        self.assertEqual(function(c.pointer(c.c_int32(0))), 1)
+        self.assertEqual(function(c.c_char(b"\x00")), 0)
+        self.assertEqual(function(float("nan")), 1)
+
+    def test_bool_truth_value_of_scalar_instances(self):
+        self.assertIs(c.c_bool(c.c_char(0)).value, False)
+        self.assertIs(c.c_bool(c.c_char(b"A")).value, True)
+        self.assertIs(c.c_bool(c.c_char_p(b"")).value, True)
+        self.assertIs(c.c_bool(c.c_char_p(None)).value, False)
+        self.assertIs(c.c_bool(c.c_double(-0.0)).value, True)
+        self.assertIs(c.c_bool(c.c_double(0.0)).value, False)
+
+    def test_bool_field_rejects_aggregates(self):
+        class Record(c.Structure):
+            _fields_ = [("b", c.c_bool)]
+
+        s = Record()
+        for value in (c.pointer(c.c_int32(1)), Record(), (c.c_int32 * 2)()):
+            with self.assertRaises(TypeError):
+                s.b = value
+
     def test_variadic_wchar_argument(self):
         function = self.library.fixture_variadic_wchar
         function.argtypes = [c.c_int32]

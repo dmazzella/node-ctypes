@@ -86,9 +86,44 @@ bool StoreNumberResult(const Napi::Value& result, CType type, void* destination)
   return true;
 }
 
-bool StoreJSCallbackResult(const Napi::Value& result, CType type, void* destination) {
+// Risultato oggetto di un callback c_char_p / c_wchar_p / c_void_p: il codice C
+// riceve l'indirizzo dei suoi byte e può usarlo dopo il ritorno del callback.
+// Come CPython (che tiene i bytes restituiti per tutta la vita del processo),
+// l'ArrayBuffer di un Buffer resta vivo con l'addon; le altre viste (TypedArray,
+// DataView, ArrayBuffer) non sono bytes e vengono rifiutate.
+CTYPES_NOINLINE void RetainPointerResult(const Napi::Value& result, CType type, CTypesAddon* addon) {
+  // Per CTYPES_POINTER (c_void_p) un Buffer non è mai valido: anche tramite
+  // Library.callback() va rifiutato come in callback-conversions.js. Per
+  // CTYPES_STRING / CTYPES_WSTRING il layer JS converte una stringa in Buffer.
+  // IsBuffer() è vero per ogni vista (TypedArray, DataView): i bytes sono solo
+  // un Uint8Array (Buffer compreso).
+  const bool is_view = result.IsTypedArray();
+  if (is_view && type != CType::CTYPES_POINTER && result.As<Napi::TypedArray>().TypedArrayType() == napi_uint8_array) {
+    if (addon != nullptr) {
+      addon->RetainCallbackResult(result.As<Napi::Uint8Array>().ArrayBuffer());
+    }
+    return;
+  }
+  if (!is_view && !result.IsDataView() && !result.IsArrayBuffer()) {
+    return;
+  }
+  if (type == CType::CTYPES_POINTER) {
+    throw Napi::TypeError::New(result.Env(), "cannot be converted to pointer");
+  }
+  throw Napi::TypeError::New(
+    result.Env(),
+    std::format("{} expected instead of {} instance",
+                type == CType::CTYPES_STRING ? "bytes or integer address" : "unicode string or integer address",
+                JSTypeName(result)));
+}
+
+bool StoreJSCallbackResult(const Napi::Value& result, CType type, void* destination, CTypesAddon* addon) {
   if (StoreNumberResult(result, type, destination)) [[likely]] {
     return true;
+  }
+  if ((type == CType::CTYPES_STRING || type == CType::CTYPES_WSTRING || type == CType::CTYPES_POINTER) &&
+      result.IsObject()) {
+    RetainPointerResult(result, type, addon);
   }
   const size_t size = CTypeSize(type);
   if (ReturnStorageSize(type) == size) {
@@ -197,20 +232,12 @@ void EmitCallbackWarning(Napi::Env env, const std::string& message, const char* 
   }
 }
 
-// Recupera l'eccezione JS pendente dopo una napi_call_function fallita.
-CTYPES_NOINLINE void HandleCallbackCallFailure(Napi::Env env,
-                                               CallbackBaseData* data,
-                                               void* ret,
-                                               const char* default_error,
-                                               const char* warning_type) {
-  std::string error_msg;
-  if (env.IsExceptionPending()) {
-    const Napi::Error err = env.GetAndClearPendingException();
-    error_msg = err.Message();
-  }
-  if (error_msg.empty()) {
-    error_msg = default_error;
-  }
+// Consegna il messaggio d'errore all'error handler installato (se presente) o
+// come warning di processo.
+void NotifyCallbackError(Napi::Env env,
+                         CallbackBaseData* data,
+                         const std::string& error_msg,
+                         const char* warning_type) {
   RecordCallbackError(data, error_msg);
   if (!data->error_handler_ref.IsEmpty()) {
     try {
@@ -221,6 +248,29 @@ CTYPES_NOINLINE void HandleCallbackCallFailure(Napi::Env env,
   } else {
     EmitCallbackWarning(env, error_msg, warning_type);
   }
+}
+
+// Recupera l'eccezione JS pendente dopo una napi_call_function fallita.
+CTYPES_NOINLINE void HandleCallbackCallFailure(Napi::Env env,
+                                               CallbackBaseData* data,
+                                               void* ret,
+                                               const char* default_error,
+                                               const char* warning_type) {
+  std::string error_msg;
+  if (env.IsExceptionPending()) {
+    const Napi::Error err = env.GetAndClearPendingException();
+    error_msg = err.Message();
+  } else if (data->addon != nullptr && napi_fast::CannotRunJs(env)) {
+    // worker.terminate() o chiusura: nessun JS potrà più essere eseguito. Le
+    // invocazioni successive dei threadSafeCallback dell'environment tornano
+    // subito zero invece di attendere ciascuna questo thread (una chiamata
+    // callAsync nel pool che li invoca ritarderebbe la chiusura).
+    data->addon->NotifyEnvClosing();
+  }
+  if (error_msg.empty()) {
+    error_msg = default_error;
+  }
+  NotifyCallbackError(env, data, error_msg, warning_type);
   ZeroReturnValue(data->return_type, ret);
 }
 
@@ -309,11 +359,25 @@ void InvokeCallbackOnJsThread(Napi::Env env,
                               void** args,
                               void* ret,
                               const char* default_error,
-                              const char* warning_type,
-                              bool warn_on_conversion_error) {
-  if (data->addon != nullptr) {
-    data->addon->callback_epoch++;
-  }
+                              const char* warning_type) {
+  // Callback JS in esecuzione (CTypesAddon::callback_epoch e
+  // running_callbacks): conta anche il ritorno con un'eccezione.
+  struct Running {
+    CTypesAddon* addon;
+    explicit Running(CTypesAddon* a) noexcept : addon(a) {
+      if (addon != nullptr) {
+        addon->callback_epoch++;
+        ++addon->running_callbacks;
+      }
+    }
+    ~Running() {
+      if (addon != nullptr) {
+        --addon->running_callbacks;
+      }
+    }
+    Running(const Running&) = delete;
+    Running& operator=(const Running&) = delete;
+  } running{data->addon};
   // Dentro una chiamata nativa sincrona lo scope della chiamata esterna basta
   // (ScopelessCallbacks); altrimenti, o finito il budget, uno scope proprio.
   std::optional<Napi::HandleScope> scope;
@@ -352,7 +416,7 @@ void InvokeCallbackOnJsThread(Napi::Env env,
     // Converti risultato JS -> C direttamente nel buffer di ret, senza
     // heap-allocare un vettore temporaneo e memcpy in ogni invocazione.
     if (data->return_type != CType::CTYPES_VOID) {
-      if (!StoreJSCallbackResult(Napi::Value(env, raw_result), data->return_type, ret)) [[unlikely]] {
+      if (!StoreJSCallbackResult(Napi::Value(env, raw_result), data->return_type, ret, data->addon)) [[unlikely]] {
         ZeroReturnValue(data->return_type, ret);
       }
     }
@@ -360,10 +424,7 @@ void InvokeCallbackOnJsThread(Napi::Env env,
     // Conversione di argomenti o risultato fallita (anche std::bad_alloc):
     // nessuna eccezione attraversa il frame C.
     const std::string message = e.what();
-    RecordCallbackError(data, message);
-    if (warn_on_conversion_error) {
-      EmitCallbackWarning(env, message, warning_type);
-    }
+    NotifyCallbackError(env, data, message, warning_type);
     ZeroReturnValue(data->return_type, ret);
   }
 }
@@ -388,14 +449,37 @@ void DispatchCallback(CallbackData* data, void* ret, void** args) {
     return;
   }
 
+  if (!(data->use_errno || data->use_last_error) || data->addon == nullptr) [[likely]] {
+    InvokeCallbackOnJsThread(data->js_function_ref.Env(), data->js_function_ref.Value(), data, args, ret,
+                             "Unknown error in callback", "CallbackError");
+    return;
+  }
+  // CPython _CallPythonObject: scambia errno / GetLastError() con gli slot
+  // privati prima del corpo e di nuovo dopo.
+  CTypesAddon* const addon = data->addon;
+  const auto swap_slots = [data, addon] {
+    if (data->use_errno) {
+      addon->captured_errno = std::exchange(errno, addon->captured_errno);
+    }
+#ifdef _WIN32
+    if (data->use_last_error) {
+      const auto system = static_cast<uint32_t>(::GetLastError());
+      ::SetLastError(static_cast<DWORD>(addon->captured_last_error));
+      addon->captured_last_error = system;
+    }
+#endif
+  };
+  swap_slots();
   InvokeCallbackOnJsThread(data->js_function_ref.Env(), data->js_function_ref.Value(), data, args, ret,
-                           "Unknown error in callback", "CallbackError", true);
+                           "Unknown error in callback", "CallbackError");
+  swap_slots();
 }
 
 Napi::Function Callback::GetClass(Napi::Env env) {
   return DefineClass(env, "Callback",
                      {
                        InstanceMethod("getPointer", &Callback::GetPointer),
+                       InstanceAccessor("pointer", &Callback::GetPointer, nullptr),
                        InstanceMethod("release", &Callback::Release),
                        InstanceMethod("setErrorHandler", &Callback::SetErrorHandler),
                        InstanceMethod("getLastError", &Callback::GetLastError),
@@ -422,6 +506,12 @@ Callback::Callback(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Callback>(
 
   ParseCallbackTypes(info, *data_);
   data_->buffer_allocator_ref = CallbackBufferAllocator(info, data_->use_native_snapshot_pool);
+  // info[7]: { use_errno, use_last_error } di un prototipo CFUNCTYPE / WINFUNCTYPE.
+  if (info.Length() > 7 && info[7].IsObject()) {
+    const Napi::Object flags = info[7].As<Napi::Object>();
+    data_->use_errno = flags.Get("use_errno").ToBoolean().Value();
+    data_->use_last_error = flags.Get("use_last_error").ToBoolean().Value();
+  }
 
   // Legge il quarto argomento opzionale: la stringa della convenzione di chiamata.
   CallConv conv = CallConv::CTYPES_DEFAULT;
@@ -458,12 +548,18 @@ Callback::Callback(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Callback>(
 }
 
 Callback::~Callback() {
-  ReleaseResources();
+  // La closure è liberata con data_.
+  ReleaseResources(false);
 }
 
-void Callback::ReleaseResources() {
+void Callback::ReleaseResources(bool from_js) {
   if (data_ && !data_->released.exchange(true)) {
-    data_->closure.reset();
+    // release() da una funzione JS in esecuzione (anche di un altro callback):
+    // il codice C in corso può richiamare questo trampolino, che resta valido
+    // (restituisce zero senza eseguire JS) fino al GC del callback.
+    if (from_js && (data_->addon == nullptr || data_->addon->running_callbacks == 0)) {
+      data_->closure.reset();
+    }
     if (!data_->js_function_ref.IsEmpty()) {
       data_->js_function_ref.Reset();
     }
@@ -486,7 +582,10 @@ Napi::Value Callback::GetPointer(const Napi::CallbackInfo& info) {
 }
 
 Napi::Value Callback::Release(const Napi::CallbackInfo& info) {
-  ReleaseResources();
+  ReleaseResources(true);
+  // `pointer` (proprietà dell'istanza, lettura rapida) lascia il posto
+  // all'accessor del prototipo, che lancia per un callback rilasciato.
+  info.This().As<Napi::Object>().Delete("pointer");
   return info.Env().Undefined();
 }
 
@@ -498,7 +597,12 @@ Napi::Value Callback::SetErrorHandler(const Napi::CallbackInfo& info) {
     return env.Undefined();
   }
 
-  if (info.Length() < 1 || !info[0].IsFunction()) {
+  // null / undefined ripristina il warning di processo predefinito.
+  if (info.Length() < 1 || info[0].IsNull() || info[0].IsUndefined()) {
+    data_->error_handler_ref.Reset();
+    return env.Undefined();
+  }
+  if (!info[0].IsFunction()) {
     Napi::TypeError::New(env, "Error handler must be a function").ThrowAsJavaScriptException();
     return env.Undefined();
   }

@@ -30,6 +30,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -61,18 +62,26 @@ using ssize_t = SSIZE_T;
 //   GCC/Clang: [[gnu::always_inline]] inline   (C++ attribute)
 //   MSVC:      __forceinline                   (prefisso non-standard)
 // CTYPES_NOINLINE: percorsi lenti tenuti fuori dal codice inline del percorso caldo.
+// CTYPES_INLINE_LAMBDA: dopo la lista dei parametri di una lambda ([&]()
+// CTYPES_INLINE_LAMBDA { ... }), la rende inline nel chiamante. Per la lambda
+// di InvokeForeign in SimpleCall GCC (con LTO) generava una funzione a parte:
+// ~20 ns in più per chiamata sul percorso generale (ARM64 Linux). Con MSVC la
+// lambda va comunque a GuardForeignCall (SEH), che non è inline.
 #if defined(_MSC_VER)
 // Per MSVC __forceinline resta un suggerimento: per le funzioni grandi
 // (MarshalArguments) segnala C4714 e non le rende inline.
 #pragma warning(disable : 4714)
 #define CTYPES_ALWAYS_INLINE __forceinline
 #define CTYPES_NOINLINE __declspec(noinline)
+#define CTYPES_INLINE_LAMBDA
 #elif defined(__GNUC__) || defined(__clang__)
 #define CTYPES_ALWAYS_INLINE [[gnu::always_inline]] inline
 #define CTYPES_NOINLINE [[gnu::noinline]]
+#define CTYPES_INLINE_LAMBDA __attribute__((always_inline))
 #else
 #define CTYPES_ALWAYS_INLINE inline
 #define CTYPES_NOINLINE
+#define CTYPES_INLINE_LAMBDA
 #endif
 
 namespace ctypes {
@@ -126,6 +135,20 @@ class AwaitingJsThread {
   ~AwaitingJsThread() { native_threads_awaiting_js.fetch_sub(1, std::memory_order_release); }
   AwaitingJsThread(const AwaitingJsThread&) = delete;
   AwaitingJsThread& operator=(const AwaitingJsThread&) = delete;
+};
+
+// Avvisato sul thread JavaScript quando il suo environment si chiude mentre
+// thread nativi possono ancora attenderlo (Executor::Abandon, prima del join):
+// da lì in poi chi attenderebbe il thread JavaScript deve fallire subito.
+class EnvClosingListener {
+ public:
+  virtual void OnEnvClosing() noexcept = 0;
+
+ protected:
+  EnvClosingListener() = default;
+  ~EnvClosingListener() = default;
+  EnvClosingListener(const EnvClosingListener&) = default;
+  EnvClosingListener& operator=(const EnvClosingListener&) = default;
 };
 
 }  // namespace ctypes

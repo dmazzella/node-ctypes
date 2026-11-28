@@ -1,6 +1,7 @@
 """CFUNCTYPE callbacks, using the same qsort signatures and vectors in JS."""
 
 import ctypes as c
+import sys
 import unittest
 
 from .._support import FIXTURE, LIBC
@@ -145,3 +146,135 @@ class TestCallbacks(unittest.TestCase):
         invoke.restype = c.c_int32
         self.assertEqual(invoke(cb, 10), 99 + 10 + 42)
         self.assertEqual(seen, [(99, 10, 42, True)])
+
+    def test_pointer_result_types_are_rejected(self):
+        for restype in (c.POINTER(c.c_int32), c.CFUNCTYPE(c.c_int32)):
+            with self.assertRaisesRegex(TypeError, "^invalid result type for callback function$"):
+                c.CFUNCTYPE(restype)(lambda: None)
+
+    def test_char_p_result_rejects_char_array(self):
+        lib = c.CDLL(str(FIXTURE))
+        f = lib.fixture_callback_string
+        f.argtypes = [c.c_void_p, c.c_char_p]
+        f.restype = c.c_void_p
+        CB = c.CFUNCTYPE(c.c_char_p, c.c_char_p)
+        # The conversion error is reported as unraisable and C never receives the
+        # array address; the C result itself is unspecified.
+        errors = []
+        cb = CB(lambda value: c.create_string_buffer(b"A"))
+        previous = sys.unraisablehook
+        sys.unraisablehook = lambda unraisable: errors.append(str(unraisable.exc_value))
+        try:
+            f(cb, b"in")
+        finally:
+            sys.unraisablehook = previous
+        self.assertEqual(errors, ["bytes or integer address expected instead of c_char_Array_2 instance"])
+
+    def collect_result_errors(self, calls):
+        # Callback result conversion errors are unraisable: collect their messages.
+        errors = []
+        previous = sys.unraisablehook
+        sys.unraisablehook = lambda unraisable: errors.append(str(unraisable.exc_value))
+        try:
+            results = [call() for call in calls]
+        finally:
+            sys.unraisablehook = previous
+        return results, errors
+
+    def test_simple_results_convert_c_data_as_other_objects(self):
+        results, errors = self.collect_result_errors(
+            [
+                c.CFUNCTYPE(c.c_int32)(lambda: c.c_int32(3)),
+                c.CFUNCTYPE(c.c_double)(lambda: c.c_int32(3)),
+                c.CFUNCTYPE(c.c_char)(lambda: c.c_char(b"a")),
+                c.CFUNCTYPE(c.c_char)(lambda: 300),
+                c.CFUNCTYPE(c.c_bool)(lambda: c.c_int32(2)),
+                c.CFUNCTYPE(c.c_bool)(lambda: c.c_int32(0)),
+                c.CFUNCTYPE(c.c_char)(lambda: 65),
+            ]
+        )
+        self.assertEqual(results[4:], [True, False, b"A"])
+        self.assertEqual(len(errors), 4)
+        self.assertRegex(errors[0], "^'c_[a-z0-9]+' object cannot be interpreted as an integer$")
+        self.assertRegex(errors[1], "^must be real number, not c_[a-z0-9]+$")
+        self.assertEqual(errors[2:], ["one character bytes, bytearray, or an integer in range(256) expected, not ctypes.c_char", "integer not in range(256)"])
+
+    def test_wchar_result_rejects_numbers(self):
+        # The result of a failed conversion is not set: with a 4-byte wchar_t,
+        # reading it may raise ValueError, so only the errors are compared.
+        def ignore_result(callback):
+            def call():
+                try:
+                    return callback()
+                except ValueError:
+                    return None
+
+            return call
+
+        results, errors = self.collect_result_errors(
+            [
+                ignore_result(c.CFUNCTYPE(c.c_wchar)(lambda: 65)),
+                ignore_result(c.CFUNCTYPE(c.c_wchar)(lambda: 1.5)),
+                c.CFUNCTYPE(c.c_wchar)(lambda: "Z"),
+            ]
+        )
+        self.assertEqual(results[2], "Z")
+        self.assertEqual(errors, ["a unicode character expected, not instance of int", "a unicode character expected, not instance of float"])
+
+    def test_pointer_results_take_integer_addresses(self):
+        value = c.c_int32(5)
+
+        def address_of(restype, result):
+            callback = c.CFUNCTYPE(restype)(lambda: result)
+            return lambda: c.CFUNCTYPE(c.c_void_p)(c.cast(callback, c.c_void_p).value)()
+
+        results, errors = self.collect_result_errors(
+            [
+                address_of(c.c_char_p, True),
+                address_of(c.c_char_p, False),
+                address_of(c.c_wchar_p, True),
+                address_of(c.c_void_p, True),
+                address_of(c.c_char_p, c.byref(value)),
+                address_of(c.c_wchar_p, c.byref(value)),
+                address_of(c.c_char_p, {}),
+                address_of(c.c_void_p, 1.5),
+            ]
+        )
+        self.assertEqual(results[:4], [1, None, 1, 1])
+        self.assertEqual(
+            errors,
+            [
+                "bytes or integer address expected instead of _ctypes.CArgObject instance",
+                "unicode string or integer address expected instead of _ctypes.CArgObject instance",
+                "bytes or integer address expected instead of dict instance",
+                "cannot be converted to pointer",
+            ],
+        )
+
+    def test_function_pointer_arguments_are_prototype_instances(self):
+        G = c.CFUNCTYPE(c.c_int)
+        g = G(lambda: 9)
+        self.assertIsInstance(g, G)
+        self.assertIs(type(g), G)
+        self.assertEqual(G.__name__, "CFunctionType")
+        self.assertEqual((G * 2).__name__, "CFunctionType_Array_2")
+        P = c.CFUNCTYPE(c.c_int, G)
+        self.assertNotIsInstance(g, P)
+        seen = []
+        p = P(lambda h: seen.append((isinstance(h, G), type(h) is G, h())) or 1)
+        self.assertEqual(p(g), 1)
+        self.assertEqual(seen, [(True, True, 9)])
+
+    def test_prototype_from_library(self):
+        lib = c.CDLL(str(FIXTURE))
+        P = c.CFUNCTYPE(c.c_int32, c.c_int32)
+        self.assertEqual(P.in_dll(lib, "fixture_global_function")(7), 8)
+        self.assertEqual(P(("fixture_scalar_i32", lib))(7), 7)
+        with self.assertRaises(AttributeError) as cm:
+            P(("fixture_no_such_export", lib))
+        if sys.platform == "win32":
+            self.assertEqual(str(cm.exception), "function 'fixture_no_such_export' not found")
+        with self.assertRaisesRegex(TypeError, "^item 1 in _argtypes_ has no from_param method$"):
+            c.CFUNCTYPE(5, None)
+        with self.assertRaisesRegex(TypeError, "^_restype_ must be a type, a callable, or None$"):
+            c.CFUNCTYPE("x")

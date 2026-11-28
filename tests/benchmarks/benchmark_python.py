@@ -8,6 +8,12 @@ import ctypes
 import time
 import platform
 import os
+import sys
+
+# The banners use box-drawing characters: a redirected stdout on Windows
+# defaults to the ANSI code page, which cannot encode them.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
 
 # Platform detection
 is_windows = platform.system() == "Windows"

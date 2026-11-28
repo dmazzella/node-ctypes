@@ -1,18 +1,21 @@
 # Benchmarks
 
 Side-by-side comparisons of node-ctypes with other FFI libraries, calling the
-same C functions of the shared test fixture. They measure performance only and
-are not run by the test suite. The method and the published results are in
+same C functions of the shared test fixture, and microbenchmarks of the
+node-ctypes JavaScript layer. They measure performance only and are not run by
+the test suite. The method and the published results are in
 [Performance](../../guides/performance.md).
 
-| File                                             | What it does                                                              |
-| ------------------------------------------------ | ------------------------------------------------------------------------- |
-| [benchmark_koffi.js](./benchmark_koffi.js)       | node-ctypes vs Koffi (`npm run bench:koffi`, Node 24+)                    |
-| [benchmark_node_ffi.js](./benchmark_node_ffi.js) | node-ctypes vs `node:ffi` (`npm run bench:ffi`, Node 26+)                 |
-| [runner.js](./runner.js)                         | sampling, console table, JSON (`--output`) and HTML report shared by both |
-| [charts.js](./charts.js)                         | SVG charts for the guides from a JSON report (`npm run bench:charts`)     |
-| [benchmark_python.py](./benchmark_python.py)     | standalone Python ctypes timings (`npm --prefix tests run bench:python`)  |
-| `results/`                                       | default HTML reports, ignored by Git                                      |
+| File                                             | What it does                                                                      |
+| ------------------------------------------------ | --------------------------------------------------------------------------------- |
+| [benchmark_koffi.js](./benchmark_koffi.js)       | node-ctypes vs Koffi (`npm run bench:koffi`, Node 24+)                            |
+| [benchmark_node_ffi.js](./benchmark_node_ffi.js) | node-ctypes vs `node:ffi` (`npm run bench:ffi`, Node 26+)                         |
+| [benchmark_js_paths.js](./benchmark_js_paths.js) | node-ctypes JavaScript-layer hot paths (`npm run bench:js-paths`)                 |
+| [ab_js_paths.js](./ab_js_paths.js)               | A/B of two node-ctypes builds on those paths (`npm run bench:js-paths:ab`)        |
+| [runner.js](./runner.js)                         | sampling, console table, JSON (`--output`) and HTML report of the FFI comparisons |
+| [charts.js](./charts.js)                         | SVG charts for the guides from a JSON report (`npm run bench:charts`)             |
+| [benchmark_python.py](./benchmark_python.py)     | standalone Python ctypes timings (`npm --prefix tests run bench:python`)          |
+| `results/`                                       | default HTML reports, ignored by Git                                              |
 
 ## Running a comparison
 
@@ -69,3 +72,52 @@ one run of `bench:koffi`. To replace them with a new run:
 
 A `bench:ffi` report (`--output tests/benchmarks/results/node-ffi.json`) gives
 `node-ffi-*.svg` charts in the same way; the guides do not show them yet.
+
+## JavaScript hot paths and A/B comparisons
+
+`benchmark_js_paths.js` times the JavaScript paths that the FFI comparisons do
+not reach: pointer creation and access (`pointer()`, `fromAddress`, `.address`,
+`.contents`, `p[0]`, pointer fields), pointer instances and `byref()` passed to
+`POINTER(T)` parameters, `errcheck`, `HRESULT`, `use_errno`/`use_last_error`,
+`SimpleCData` arguments, ctypes arrays (construction, `from_buffer`, arrays of
+arrays), `struct()`/`union()` creation and array-field reads, `Structure`
+array fields, callbacks receiving `POINTER(T)` arguments and prototype
+instantiation. Each case checks its result once before it is timed.
+
+```bash
+npm run build:test-fixture
+npm run bench:js-paths                          # console table
+npm run bench:js-paths -- --filter pointer,call_ # only matching cases
+npm run bench:js-paths -- --json                 # one JSON object
+```
+
+One run in one process is a smoke test, not a measurement for a decision:
+noise between processes (about ±3 ns for a synchronous call, up to ±15% for an
+asynchronous one) is large compared with the differences that matter. To decide
+whether a change of the addon or of `lib/` is acceptable, compare the two
+builds with `ab_js_paths.js`:
+
+```bash
+# A = baseline checkout (for example a git worktree), B = the working tree;
+# each lib/index.js loads the addon from its own build/ folder.
+npm run bench:js-paths:ab -- --a ../baseline/lib/index.js --b lib/index.js --pairs 5
+```
+
+The script follows this method:
+
+- each measurement runs in a fresh process, so the V8 heap, GC and libuv pool
+  of one variant do not affect the other;
+- pairs alternate the order, A then B and B then A, with at least 5 pairs per
+  order;
+- for each case it reports the median B/A ratio and its interquartile range
+  separately for each order;
+- a case more than 5% slower in **both** orders rejects variant B: a gain in
+  other cases does not compensate it;
+- a case whose interquartile range exceeds 5% is reported as noisy: add pairs
+  instead of deciding.
+
+Otherwise apply B only if its behavior is unchanged, and report the median and
+spread of each case. Measure in Release, without probes, with a runtime and
+addon native to the measured architecture: numbers taken under emulation (x64
+Node on Windows ARM64) are indicative only. On Windows ARM64 build the native
+addon with `cmake-js compile --CDFFI_ARCHITECTURE=aarch64`.

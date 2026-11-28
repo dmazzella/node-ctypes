@@ -43,6 +43,15 @@ describe("TestWintypes", function () {
     assert.equal(c.wintypes.CHAR, c.c_char);
     assert.equal(c.wintypes.WCHAR, c.c_wchar);
   });
+  it("test_handle_and_result_aliases_added_in_3_14", { skip: process.platform !== "win32" && "Windows only" }, function () {
+    const w = c.wintypes;
+    assert.equal(w.HCURSOR, c.c_void_p);
+    assert.equal(w.HRESULT, c.c_long);
+    for (const name of ["HCONV", "HCONVLIST", "HDDEDATA", "HDROP", "HSZ"]) {
+      assert.equal(w[name], c.c_void_p);
+    }
+    assert.equal(w.HFILE, c.c_int);
+  });
   it("test_pointer_types", function () {
     const w = c.wintypes;
     assert.equal(w.LPDWORD, c.POINTER(w.DWORD));
@@ -76,5 +85,21 @@ describe("TestWintypes", function () {
     assert.equal(value.value, true);
     assert.deepEqual(Array.from(c.ARRAY(c.c_uint8, 2).from_buffer(value)), [0xff, 0xff]);
     assert.equal(c.c_int16.from_buffer(value).value, -1);
+    assert.equal(c.wintypes.VARIANT_BOOL._type_, "v");
+    assert.throws(() => c.c_int16.from_param(value), { name: "TypeError", message: "'VARIANT_BOOL' object cannot be interpreted as an integer" });
+  });
+  it("test_variant_bool_has_no_swapped_types", function () {
+    // CPython: AttributeError (the 'v' type has no byte-swapped form).
+    assert.equal(c.wintypes.VARIANT_BOOL.__ctype_be__, undefined);
+    assert.equal(c.wintypes.VARIANT_BOOL.__ctype_le__, undefined);
+    assert.throws(
+      () => {
+        class Record extends c.BigEndianStructure {
+          static _fields_ = [["value", c.wintypes.VARIANT_BOOL]];
+        }
+        return new Record();
+      },
+      { name: "TypeError", message: /^This type does not support other endian: .*VARIANT_BOOL/ },
+    );
   });
 });

@@ -8,9 +8,13 @@ import assert, { strictEqual, throws } from "node:assert";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
 import { describe, it, before, after } from "node:test";
+import v8 from "node:v8";
+import vm from "node:vm";
 import * as ctypes from "node-ctypes";
 import { FIXTURE } from "../cpython_parity/_support.js";
 
+v8.setFlagsFromString("--expose-gc");
+const gc = vm.runInNewContext("gc");
 const platform = os.platform();
 
 describe("Callbacks", function () {
@@ -184,7 +188,7 @@ describe("Callbacks", function () {
   });
 
   describe("callable CFUNCTYPE runtime interfaces", function () {
-    it("preserves pointer, native owner, hook identity and idempotent disposal", function () {
+    it("preserves pointer, native owner, hook identity and idempotent disposal", async function () {
       const callback = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32)((value) => value * 2);
       try {
         assert.strictEqual(typeof callback, "function");
@@ -204,7 +208,7 @@ describe("Callbacks", function () {
         assert.strictEqual(callback(7), 14);
         callback[Symbol.dispose]();
         assert.throws(() => callback(7), /released/);
-        assert.throws(() => callback.callAsync(7), /released/);
+        await assert.rejects(callback.callAsync(7), /released/);
         assert.throws(() => ctypes.cast(callback, ctypes.c_void_p), /released/);
       } finally {
         callback.release();
@@ -418,13 +422,13 @@ describe("Callbacks", function () {
           [Point],
         );
         try {
-          // Un temporaneo di chiamata (struct da oggetto) non finisce nel pool degli snapshot.
+          // A call temporary (struct from an object) does not end up in the snapshot pool.
           strictEqual(sum({ x: 0x5a5a5a5a, y: 1 }), 0x5a5a5a5b);
           strictEqual(invoke(callback.pointer, 2, 3), 5);
           const pool = new Int32Array(saved._buffer.buffer);
           assert.ok(!pool.includes(0x5a5a5a5a));
 
-          // Il codice utente può staccare il pool di uno snapshot già ricevuto.
+          // User code can detach the pool of a snapshot it already received.
           saved._buffer.buffer.transfer();
           for (let i = 0; i < 3; i++) {
             strictEqual(invoke(callback.pointer, i, 10), i + 10);
@@ -952,6 +956,32 @@ describe("Callbacks", function () {
       strictEqual(exited.stdout.trim(), "exiting");
     });
 
+    it("process.exit() does not hang on a worker's Executor call that invokes a main-thread callback", { timeout: 60000 }, function () {
+      // process.exit() joins the worker, whose Executor joins the running call:
+      // the callbacks it invokes on the exiting main thread must return zero.
+      const ctypesUrl = import.meta.resolve("node-ctypes");
+      const workerSource = `
+        import { workerData } from "node:worker_threads";
+        import * as c from ${JSON.stringify(ctypesUrl)};
+        const lib = new c.CDLL(${JSON.stringify(FIXTURE)});
+        const loop = lib.func("fixture_callback_loop_done", c.c_int64, [c.c_void_p, c.c_int32, c.c_void_p]);
+        loop.callOn(new c.Executor({ spin: 0 }), workerData, 100000, Buffer.alloc(4));
+      `;
+      const child = runChild(
+        `import { Worker } from "node:worker_threads";
+        let calls = 0;
+        const cb = threadSafeCallback(() => {
+          if (++calls === 5) setImmediate(() => { console.log("exiting"); process.exit(0); });
+          return 1;
+        }, c_int, [c_int]);
+        new Worker(new URL("data:text/javascript," + encodeURIComponent(${JSON.stringify(workerSource)})), { execArgv: [], workerData: cb.pointer });`,
+        30000,
+      );
+      strictEqual(child.error, undefined, "the process did not exit");
+      strictEqual(child.status, 0, child.stderr);
+      strictEqual(child.stdout.trim(), "exiting");
+    });
+
     it("delivers calls from a native thread while unreferenced", async function () {
       const received = [];
       let done;
@@ -995,5 +1025,278 @@ describe("Callbacks", function () {
         cb.release();
       }
     });
+  });
+});
+
+describe("Callback error reporting", function () {
+  let lib;
+  before(function () {
+    lib = new ctypes.CDLL(FIXTURE);
+  });
+  after(function () {
+    lib.close();
+  });
+
+  it("callback() offers the getLastError and setErrorHandler API of threadSafeCallback()", function () {
+    const cb = ctypes.callback(
+      (value) => {
+        if (value === 3) throw new Error("callback failed");
+        return value;
+      },
+      ctypes.c_int32,
+      [ctypes.c_int32],
+    );
+    try {
+      assert.deepStrictEqual(Object.keys(cb), ["pointer", "release", "_callback"]);
+      strictEqual(cb.getLastError(), null);
+      const errors = [];
+      cb.setErrorHandler((message) => errors.push(message));
+      const caller = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32)(cb.pointer);
+      strictEqual(caller(2), 2);
+      strictEqual(caller(3), 0);
+      assert.deepStrictEqual(errors, ["callback failed"]);
+      strictEqual(cb.getLastError(), "callback failed");
+      throws(() => cb.setErrorHandler(42), TypeError);
+    } finally {
+      cb.release();
+    }
+  });
+
+  it("setErrorHandler(null) restores the default warning", async function () {
+    for (const make of [ctypes.callback, ctypes.threadSafeCallback]) {
+      const cb = make(
+        () => {
+          throw new Error("boom");
+        },
+        ctypes.c_int32,
+        [],
+      );
+      const warnings = [];
+      const onWarning = (warning) => warnings.push(warning.message);
+      process.on("warning", onWarning);
+      try {
+        const handled = [];
+        cb.setErrorHandler((message) => handled.push(message));
+        const caller = ctypes.CFUNCTYPE(ctypes.c_int32)(cb.pointer);
+        strictEqual(caller(), 0);
+        cb.setErrorHandler(undefined);
+        throws(() => cb.setErrorHandler(5), TypeError);
+        cb.setErrorHandler(null);
+        strictEqual(caller(), 0);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepStrictEqual(handled, ["boom"], make.name);
+        assert.ok(
+          warnings.some((message) => message.includes("boom")),
+          `${make.name}: ${JSON.stringify(warnings)}`,
+        );
+      } finally {
+        process.off("warning", onWarning);
+        cb.release();
+      }
+    }
+  });
+
+  it("names the Python type of a callback result of the wrong type", async function () {
+    const loop = lib.func("fixture_callback_loop", ctypes.c_int64, [ctypes.c_void_p, ctypes.c_int32]);
+    const warnings = [];
+    const onWarning = (warning) => {
+      if (warning.message.includes("as an integer")) warnings.push(warning.message);
+    };
+    process.on("warning", onWarning);
+    try {
+      for (const result of ["s", null]) {
+        const cb = ctypes.callback(() => result, ctypes.c_int32, [ctypes.c_int32]);
+        strictEqual(loop(cb.pointer, 1), 0n);
+        cb.release();
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      process.off("warning", onWarning);
+    }
+    assert.deepStrictEqual(warnings, ["'str' object cannot be interpreted as an integer", "'NoneType' object cannot be interpreted as an integer"]);
+  });
+
+  it("threadSafeCallback reports a result conversion error to its error handler", function () {
+    const seen = [];
+    const cb = ctypes.threadSafeCallback(() => "bad_int", ctypes.c_int32, [ctypes.c_int32]);
+    cb.setErrorHandler((msg) => seen.push(msg));
+    try {
+      const caller = lib.func("fixture_scalar_callback", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32]);
+      strictEqual(caller(cb.pointer, 5), 0);
+      strictEqual(seen.length, 1);
+      assert.match(seen[0], /cannot be interpreted as an integer/);
+    } finally {
+      cb.release();
+    }
+  });
+
+  it("accepts the use_errno / use_last_error options of a prototype", function () {
+    const cb = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, { use_errno: true, use_last_error: true })((value) => value + 1);
+    try {
+      strictEqual(ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32)(cb.pointer)(1), 2);
+    } finally {
+      cb.release();
+    }
+  });
+
+  it("creates and releases many thread-safe callbacks", function () {
+    const callbacks = [];
+    for (let i = 0; i < 2000; i++) callbacks.push(ctypes.threadSafeCallback(() => i, ctypes.c_int32, []));
+    for (const cb of callbacks) cb.release();
+    const last = ctypes.threadSafeCallback(() => 5, ctypes.c_int32, [ctypes.c_int32]);
+    const loop = lib.func("fixture_callback_loop", ctypes.c_int64, [ctypes.c_void_p, ctypes.c_int32]);
+    strictEqual(loop(last.pointer, 3), 15n);
+    last.release();
+  });
+});
+
+describe("Callback pointer results", function () {
+  let lib;
+  before(function () {
+    lib = new ctypes.CDLL(FIXTURE);
+  });
+  after(function () {
+    lib.close();
+  });
+
+  async function collect() {
+    for (let i = 0; i < 3; i++) {
+      gc();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const junk = [];
+    for (let i = 0; i < 32; i++) junk.push(new Uint8Array(1 << 16).fill(0x5a));
+    return junk;
+  }
+
+  it("keeps a Buffer returned for a c_char_p prototype readable by C for the process lifetime, with a RuntimeWarning", async function () {
+    const F = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_char_p);
+    const f = lib.fixture_callback_string;
+    f.restype = ctypes.c_void_p;
+    f.argtypes = [F, ctypes.c_char_p];
+    const warnings = [];
+    const onWarning = (warning) => warnings.push(warning);
+    process.on("warning", onWarning);
+    try {
+      const cb = F(() => Buffer.alloc(1 << 16, 0x41));
+      const address = f(cb, "in");
+      await collect();
+      strictEqual(ctypes.string_at(address, 8), "AAAAAAAA");
+      await new Promise(setImmediate);
+      assert.ok(warnings.some((warning) => warning.name === "RuntimeWarning" && warning.message === "memory leak in callback function."));
+    } finally {
+      process.off("warning", onWarning);
+    }
+  });
+
+  it("keeps a Buffer returned for a CType.STRING result readable by C after a garbage collection, with a RuntimeWarning", async function () {
+    const f = lib.func("fixture_callback_string", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p]);
+    const warnings = [];
+    const onWarning = (warning) => warnings.push(warning.message);
+    process.on("warning", onWarning);
+    try {
+      const bytes = Buffer.alloc(1 << 16).fill(0x41);
+      bytes[bytes.length - 1] = 0;
+      const cb = ctypes.callback(() => bytes, ctypes.CType.STRING, [ctypes.c_char_p]);
+      const result = f(cb.pointer, "in");
+      strictEqual(ctypes.string_at(result, 8).toString(), "AAAAAAAA");
+      await collect();
+      strictEqual(ctypes.string_at(result, 8).toString(), "AAAAAAAA");
+      cb.release();
+      await new Promise(setImmediate);
+      assert.ok(warnings.includes("memory leak in callback function."));
+    } finally {
+      process.off("warning", onWarning);
+    }
+  });
+
+  it("rejects memory views returned for c_char_p, c_void_p and c_wchar_p prototypes, so C never receives collectable memory", function () {
+    const cases = [
+      [ctypes.c_char_p, "fixture_callback_string", () => new Uint8Array(4), "bytes or integer address expected instead of Uint8Array instance"],
+      [ctypes.c_void_p, "fixture_callback_pointer", () => Buffer.alloc(4), "cannot be converted to pointer"],
+      [ctypes.c_wchar_p, "fixture_callback_wstring", () => new DataView(new ArrayBuffer(4)), "unicode string or integer address expected instead of DataView instance"],
+    ];
+    for (const [type, name, make, message] of cases) {
+      const F = ctypes.CFUNCTYPE(type, type);
+      const f = lib[name];
+      f.restype = ctypes.c_void_p;
+      f.argtypes = [F, type];
+      const errors = [];
+      const cb = F(make);
+      cb.setErrorHandler((error) => errors.push(error));
+      strictEqual(f(cb, null), null);
+      assert.deepStrictEqual(errors, [message]);
+    }
+  });
+
+  it("rejects memory views returned for CType.STRING, WSTRING and POINTER results", function () {
+    const f = lib.func("fixture_callback_string", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p]);
+    for (const [restype, make, message] of [
+      [ctypes.CType.STRING, () => new Uint8Array([65, 0]), "bytes or integer address expected instead of Uint8Array instance"],
+      [ctypes.CType.STRING, () => new DataView(new ArrayBuffer(2)), "bytes or integer address expected instead of DataView instance"],
+      [ctypes.CType.WSTRING, () => Buffer.from("A\0"), "unicode string or integer address expected instead of bytes instance"],
+      [ctypes.CType.POINTER, () => Buffer.alloc(8), "cannot be converted to pointer"],
+    ]) {
+      const errors = [];
+      const cb = ctypes.callback(make, restype, [ctypes.c_char_p]);
+      cb.setErrorHandler((error) => errors.push(error));
+      try {
+        const result = f(cb.pointer, "in");
+        if (restype === ctypes.CType.STRING) strictEqual(result, null);
+      } finally {
+        cb.release();
+      }
+      assert.deepStrictEqual(errors, [message]);
+    }
+  });
+
+  it("callback() rejects a POINTER result type", function () {
+    throws(() => ctypes.callback(() => null, ctypes.POINTER(ctypes.c_int32), []), { name: "TypeError", message: "invalid result type for callback function" });
+  });
+
+  it("raw Library.callback() rejects a Buffer returned for CType.POINTER", function () {
+    const rawLib = new ctypes.Library(FIXTURE);
+    const f = rawLib.func("fixture_callback_pointer", ctypes.CType.POINTER, [ctypes.CType.POINTER, ctypes.CType.POINTER]);
+    const errors = [];
+    const cb = rawLib.callback(ctypes.CType.POINTER, [ctypes.CType.POINTER], () => Buffer.from("abc\0"));
+    cb.setErrorHandler((error) => errors.push(error));
+    try {
+      strictEqual(f.call(cb.pointer, null), null);
+    } finally {
+      cb.release();
+      rawLib.close();
+    }
+    assert.deepStrictEqual(errors, ["cannot be converted to pointer"]);
+  });
+
+  it("raw Library.callback() takes only byte views (Buffer, Uint8Array) as a CType.STRING result", function () {
+    const rawLib = new ctypes.Library(FIXTURE);
+    const f = rawLib.func("fixture_callback_string", ctypes.CType.POINTER, [ctypes.CType.POINTER, ctypes.CType.STRING]);
+    try {
+      for (const [make, message] of [
+        [() => new Float32Array(2), "bytes or integer address expected instead of Float32Array instance"],
+        [() => new Uint16Array(2), "bytes or integer address expected instead of Uint16Array instance"],
+        [() => new DataView(new ArrayBuffer(4)), "bytes or integer address expected instead of DataView instance"],
+      ]) {
+        const errors = [];
+        const cb = rawLib.callback(ctypes.CType.STRING, [ctypes.CType.STRING], make);
+        cb.setErrorHandler((error) => errors.push(error));
+        try {
+          strictEqual(f.call(cb.pointer, null), null);
+        } finally {
+          cb.release();
+        }
+        assert.deepStrictEqual(errors, [message]);
+      }
+      const bytes = new Uint8Array([65, 66, 0]);
+      const cb = rawLib.callback(ctypes.CType.STRING, [ctypes.CType.STRING], () => bytes);
+      try {
+        strictEqual(ctypes.string_at(f.call(cb.pointer, null)), "AB");
+      } finally {
+        cb.release();
+      }
+    } finally {
+      rawLib.close();
+    }
   });
 });

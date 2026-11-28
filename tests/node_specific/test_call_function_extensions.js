@@ -8,7 +8,7 @@ import assert from "node:assert";
 import os from "node:os";
 import { describe, it, before, after } from "node:test";
 import * as ctypes from "node-ctypes";
-
+import { SKIP_WINDOWS_ARM64_VARIADIC_FP } from "../cpython_parity/_support.js";
 const platform = os.platform();
 
 describe("Functions and Callbacks", function () {
@@ -188,14 +188,15 @@ describe("Functions and Callbacks", function () {
 
       const buf = ctypes.create_string_buffer(256);
 
-      // Test 1: String formatting
-      let written = sprintf(buf, "Hello %s!", "World");
+      // Test 1: String formatting. As in CPython, a %s argument beyond argtypes
+      // needs bytes: a JS string would be passed as wchar_t *.
+      let written = sprintf(buf, "Hello %s!", new ctypes.c_char_p("World"));
       assert(written > 0, "sprintf should return positive byte count");
       const str1 = buf.toString("utf8", 0, buf.indexOf(0));
       assert.strictEqual(str1, "Hello World!");
 
       // Test 2: Mixed int and string
-      written = sprintf(buf, "Number: %d, String: %s", 42, "test");
+      written = sprintf(buf, "Number: %d, String: %s", 42, Buffer.from("test\0"));
       assert(written > 0);
       const str2 = buf.toString("utf8", 0, buf.indexOf(0));
       assert.strictEqual(str2, "Number: 42, String: test");
@@ -207,10 +208,13 @@ describe("Functions and Callbacks", function () {
       assert.strictEqual(str3, "10 + 20 = 30");
 
       // Test 4: Float formatting
-      written = sprintf(buf, "Pi is approximately %.2f", 3.14159);
-      assert(written > 0);
-      const str4 = buf.toString("utf8", 0, buf.indexOf(0));
-      assert.strictEqual(str4, "Pi is approximately 3.14");
+      // As in CPython, a float beyond argtypes needs an explicit c_double.
+      if (!SKIP_WINDOWS_ARM64_VARIADIC_FP) {
+        written = sprintf(buf, "Pi is approximately %.2f", new ctypes.c_double(3.14159));
+        assert(written > 0);
+        const str4 = buf.toString("utf8", 0, buf.indexOf(0));
+        assert.strictEqual(str4, "Pi is approximately 3.14");
+      }
     });
   });
 
@@ -331,9 +335,10 @@ describe("find_library", function () {
   });
 
   it("CDLL(find_library('c')) supports explicit close", function () {
+    // CPython 3.14: find_library("c") is None on Windows (no loadable CRT).
     const name = find_library("c");
-    if (process.platform === "win32") assert.strictEqual(name, "msvcrt.dll");
-    const lib = new CDLL(name);
+    if (process.platform === "win32") assert.strictEqual(name, null);
+    const lib = new CDLL(process.platform === "win32" ? "msvcrt.dll" : name);
     assert.ok(lib);
     const absolute = lib.func("abs", ctypes.c_int, [ctypes.c_int]);
     assert.strictEqual(absolute(-3), 3);
@@ -407,12 +412,12 @@ describe("paramflags (in/out/default)", { skip: process.platform !== "win32" }, 
       { dir: "in", name: "hWnd" },
       { dir: "out", name: "pid" },
     ]);
-    assert.throws(() => fn(), /missing required arg.*hWnd/);
+    assert.throws(() => fn(), /required argument 'hWnd' missing/);
   });
 
   it("rejects 'out' on non-POINTER argtype", function () {
     const user32 = new WinDLL("user32.dll");
     const proto = WINFUNCTYPE(c_uint32, c_uint32);
-    assert.throws(() => proto.bind(user32, "IsWindow", [{ dir: "out", name: "x" }]), /not a POINTER/);
+    assert.throws(() => proto.bind(user32, "IsWindow", [{ dir: "out", name: "x" }]), { name: "TypeError", message: "'out' parameter 1 must be a pointer type, not c_uint32" });
   });
 });

@@ -14,11 +14,16 @@ class LibraryHandle {
     handle_ = handle;
     owned_ = owned;
   }
+  // Richiede lo scaricamento differito quando tutti i riferimenti sono rilasciati
+  // (solo dopo close() esplicito: il GC da solo non scarica mai la libreria,
+  // come in CPython).
+  void RequestClose() noexcept { close_requested_ = true; }
   bool Close(std::string& error);
 
  private:
   void* handle_ = nullptr;
   bool owned_ = false;
+  bool close_requested_ = false;
 };
 
 // Wrapper per librerie dinamiche (dlopen/LoadLibrary)
@@ -55,6 +60,7 @@ class Library : public Napi::ObjectWrap<Library> {
   // Proprietà
   Napi::Value GetPath(const Napi::CallbackInfo& info);
   Napi::Value GetIsLoaded(const Napi::CallbackInfo& info);
+  Napi::Value GetHandleValue(const Napi::CallbackInfo& info);
 
  private:
   void* handle_;

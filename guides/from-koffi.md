@@ -28,13 +28,14 @@ node-ctypes has no prototype parser: signatures are type objects (`c_int`,
 `POINTER(T)`, structure classes), as in Python.
 
 **Variadic functions.** Koffi needs the type before each extra argument
-(`printf(fmt, 'int', 6, 'double', 8.5)`). node-ctypes infers the type from
-the value, with the C promotions; a ctypes instance fixes it
-(`new c_double(4)`):
+(`printf(fmt, 'int', 6, 'double', 8.5)`). node-ctypes follows CPython: an
+extra JavaScript integer is a C `int`, a JavaScript string a `wchar_t *`, and
+other values need a ctypes instance that fixes the type (`new c_double(8.5)`,
+`new c_char_p("text")` for a `char *`):
 
 ```javascript
 const printf = libc.func("printf", c_int, [c_char_p]);
-printf("Integer %d, double %g, str %s\n", 6, 8.5, "THE END");
+printf("Integer %d, double %g, str %s\n", 6, new c_double(8.5), new c_char_p("THE END"));
 ```
 
 Variadic functions can also be called with `callAsync()`.

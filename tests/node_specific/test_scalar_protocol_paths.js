@@ -249,8 +249,8 @@ describe("Node scalar representation and protocol paths", function () {
           checked++;
           return value;
         };
-        assert.throws(() => fn(-1), /HRESULT 0xFFFFFFFF/);
-        await assert.rejects(fn.callAsync(-1), /HRESULT 0xFFFFFFFF/);
+        assert.throws(() => fn(-1), { winerror: -1, message: "[WinError -1] Windows Error 0xffffffff" });
+        await assert.rejects(fn.callAsync(-1), { winerror: -1, message: "[WinError -1] Windows Error 0xffffffff" });
         assert.equal(checked, 0);
         assert.equal(fn(7), 7);
       } finally {
@@ -261,7 +261,7 @@ describe("Node scalar representation and protocol paths", function () {
 
   it("prototype callers apply explicit HRESULT validation too", function () {
     const fn = c.CFUNCTYPE(c.HRESULT, c.c_int32)(["fixture_scalar_i32", lib]);
-    assert.throws(() => fn(-1), /HRESULT 0xFFFFFFFF/);
+    assert.throws(() => fn(-1), { winerror: -1, message: "[WinError -1] Windows Error 0xffffffff" });
     assert.equal(fn(7), 7);
   });
 
@@ -383,4 +383,25 @@ describe("Node scalar representation and protocol paths", function () {
       assert.equal(value.value, 2);
     });
   }
+
+  it("default from_param treats undefined as None and callback() wrappers as function pointers", function () {
+    assert.throws(() => c.c_int.from_param(undefined), { name: "TypeError", message: "'NoneType' object cannot be interpreted as an integer" });
+    assert.equal(c.c_bool.from_param(undefined).value, false);
+    const wrapper = c.callback(() => 0, c.c_int, []);
+    try {
+      assert.throws(() => c.c_int64.from_param(wrapper), { name: "TypeError", message: "'CFunctionType' object cannot be interpreted as an integer" });
+      assert.throws(() => c.c_double.from_param(wrapper), { name: "TypeError", message: "must be real number, not CFunctionType" });
+      assert.equal(c.c_bool.from_param(wrapper).value, true);
+    } finally {
+      wrapper.release();
+    }
+  });
+
+  it("from_buffer offsets accept BigInt and boolean Python ints", function () {
+    const source = Buffer.from([1, 0, 0, 0, 2, 0, 0, 0]);
+    assert.equal(c.c_int32.from_buffer(source, 4n).value, 2);
+    assert.equal(c.c_int32.from_buffer_copy(source, 4n).value, 2);
+    assert.equal(c.c_int8.from_buffer_copy(source, true).value, 0);
+    assert.throws(() => c.c_int8.from_buffer(source, 2n ** 70n), { name: "RangeError", message: "Python int too large to convert to C ssize_t" });
+  });
 });

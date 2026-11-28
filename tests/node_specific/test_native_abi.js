@@ -91,7 +91,7 @@ describe("native ABI across Node callback and async modes", { skip: !existsSync(
   for (const mode of ["ordinary", "thread-safe", "worker"]) {
     // CPython calls the handler through its type (tp_call): an instance-level
     // __call__ is ignored, so own call/apply properties must be ignored too.
-    it(`${mode} callbacks invoke the handler directly with exact arity, undefined receiver and C-data result conversion`, async function () {
+    it(`${mode} callbacks invoke the handler directly with exact arity, undefined receiver and C-data arguments`, async function () {
       class Subclassed extends c.c_int32 {}
       for (const type of [c.c_int32, Subclassed]) {
         for (const values of [[], [3], [3, 4], [3, 4, 5], [1, 2, 3, 4, 5, 6, 7, 8, 9]]) {
@@ -101,7 +101,8 @@ describe("native ABI across Node callback and async modes", { skip: !existsSync(
             assert.equal(this, undefined);
             const received = type === c.c_int32 ? args : args.map((arg) => (assert.ok(arg instanceof Subclassed), arg.value));
             assert.deepEqual(received, values);
-            return new c.c_int32(received.reduce((sum, value) => sum + value, 0));
+            // CPython: an integer result must be an int, not a C-data instance.
+            return received.reduce((sum, value) => sum + value, 0);
           };
           handler.call = () => 99;
           handler.apply = () => 99;

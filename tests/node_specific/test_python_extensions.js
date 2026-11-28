@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import v8 from "node:v8";
+import vm from "node:vm";
 import * as ctypes from "node-ctypes";
-import { LIBC } from "../cpython_parity/_support.js";
+import { LIBC, SKIP_WINDOWS_ARM64_VARIADIC_FP } from "../cpython_parity/_support.js";
+
+v8.setFlagsFromString("--expose-gc");
+const gc = vm.runInNewContext("gc");
+if (typeof globalThis.gc !== "function") globalThis.gc = gc;
 const { CDLL, Structure, Union, POINTER, pointer, ARRAY, sizeof, alignment, CFUNCTYPE, ArgumentError, create_string_buffer, create_unicode_buffer, c_buffer, c_int, c_char, c_wchar, c_char_p, c_void_p, c_size_t } = ctypes;
 const platform = process.platform;
 
@@ -30,8 +36,8 @@ describe("JavaScript extensions to the Python-shaped API", function () {
     for (const [v, message] of [
       ["", "one character bytes, bytearray, or an integer in range(256) expected, not a string of length 0"],
       ["ab", "one character bytes, bytearray, or an integer in range(256) expected, not a string of length 2"],
-      [Buffer.from("ab"), "one character bytes, bytearray, or an integer in range(256) expected, not Buffer of length 2"],
-      [{}, "one character bytes, bytearray, or an integer in range(256) expected, not Object"],
+      [Buffer.from("ab"), "one character bytes, bytearray, or an integer in range(256) expected, not bytes of length 2"],
+      [{}, "one character bytes, bytearray, or an integer in range(256) expected, not dict"],
       [256, "integer not in range(256)"],
       [-1, "integer not in range(256)"],
     ]) {
@@ -40,7 +46,7 @@ describe("JavaScript extensions to the Python-shaped API", function () {
     for (const [v, message] of [
       ["", "a unicode character expected, not a string of length 0"],
       ["ab", "a unicode character expected, not a string of length 2"],
-      [{}, "a unicode character expected, not instance of Object"],
+      [{}, "a unicode character expected, not instance of dict"],
     ]) {
       assert.throws(() => new c_wchar(v), { name: "TypeError", message });
     }
@@ -141,7 +147,7 @@ describe("JavaScript extensions to the Python-shaped API", function () {
     assert.strictEqual(s.p.contents.value, 77);
   });
 
-  it("SimpleCData instances keep their type beyond argtypes", async function () {
+  it("SimpleCData instances keep their type beyond argtypes", { skip: SKIP_WINDOWS_ARM64_VARIADIC_FP }, async function () {
     const sprintf = libc.func("sprintf", c_int, [c_char_p, c_char_p]);
     const buf = Buffer.alloc(128);
     sprintf(buf, "%.1f %d %lld|", new ctypes.c_double(2.0), new c_int(-3), new ctypes.c_longlong(1n << 40n));
@@ -160,8 +166,8 @@ describe("JavaScript extensions to the Python-shaped API", function () {
     const labs = libc.func("labs", ctypes.c_long, [ctypes.c_long]);
     const abs = libc.func("abs", c_int, [c_int]);
     for (const [value, name] of [
-      ["1", "string"],
-      [{}, "Object"],
+      ["1", "str"],
+      [{}, "dict"],
       [Symbol("x"), "symbol"],
       [() => 1, "function"],
     ]) {
@@ -201,14 +207,18 @@ describe("JavaScript extensions to the Python-shaped API", function () {
     assert.strictEqual(ctypes.cast(p, c_void_p).value, p.address);
   });
 
-  it("contents accepts instances of other types of the same size, not smaller ones", function () {
+  it("contents accepts instances of other types, but never reads past their memory", function () {
     const p = POINTER(ctypes.c_uint32).create();
     p.contents = new c_int(-1);
     assert.strictEqual(p.contents.value, 4294967295);
-    // Python reads 8 bytes from the 4 of the c_int here.
+    // Python accepts the smaller instance and reads 8 bytes from the 4 of the
+    // c_int; Node accepts it too but the read is a RangeError.
+    const q = POINTER(ctypes.c_double).create();
+    q.contents = new c_int(5);
+    assert.throws(() => q.contents, RangeError);
     assert.throws(() => {
-      POINTER(ctypes.c_double).create().contents = new c_int(5);
-    }, TypeError);
+      q[0] = 1.5;
+    }, RangeError);
   });
 
   it("rejects values that are not pointers (no implicit NULL)", function () {
@@ -217,7 +227,7 @@ describe("JavaScript extensions to the Python-shaped API", function () {
     memset.argtypes = [c_void_p, c_int, c_size_t];
     for (const [v, name] of [
       [() => 0, "function"],
-      [{}, "Object"],
+      [{}, "dict"],
       [Symbol("x"), "symbol"],
     ]) {
       assert.throws(
@@ -227,15 +237,52 @@ describe("JavaScript extensions to the Python-shaped API", function () {
     }
   });
 
-  it("c_void_p accepts strings (as bytes) and typed arrays", function () {
+  it("c_void_p accepts bytes, strings (as wchar_t *) and typed arrays", function () {
     const memcpy = libc.memcpy;
     memcpy.restype = c_void_p;
     memcpy.argtypes = [c_void_p, c_void_p, c_size_t];
     const dst = Buffer.alloc(3);
-    memcpy(dst, "abc", 3);
+    memcpy(dst, Buffer.from("abc"), 3);
     assert.strictEqual(dst.toString(), "abc");
+    // As CPython's c_void_p.from_param(str), a string is a c_wchar_p.
+    const wide = Buffer.alloc(8);
+    memcpy(wide, "ab", 8);
+    assert.deepStrictEqual(wide.subarray(0, 2 * ctypes.sizeof(ctypes.c_wchar)), Buffer.from(ctypes.sizeof(ctypes.c_wchar) === 2 ? "a\0b\0" : "a\0\0\0b\0\0\0", "latin1"));
     const floats = new Float32Array(2);
     memcpy(floats, new Float32Array([1.5, 2.5]), 8);
     assert.deepStrictEqual([...floats], [1.5, 2.5]);
+  });
+
+  it("tuple assignments with too many items throw TypeError or RangeError (CPython: RuntimeError) and change nothing", function () {
+    class Inner extends Structure {
+      static _fields_ = [
+        ["a", ctypes.c_int32],
+        ["b", ctypes.c_int32],
+      ];
+    }
+    class Outer extends Structure {
+      static _fields_ = [
+        ["u", Inner],
+        ["nums", ARRAY(ctypes.c_int32, 3)],
+      ];
+    }
+    const o = new Outer([1, 2], [3, 4, 5]);
+    assert.throws(() => {
+      o.u = [1, 2, 3];
+    }, TypeError);
+    assert.throws(() => {
+      o.nums = [1, 2, 3, 4];
+    }, RangeError);
+    const m = ARRAY(ARRAY(ctypes.c_int32, 3), 2)([1, 2, 3], [4, 5, 6]);
+    assert.throws(() => {
+      m[0] = [1, 2, 3, 4];
+    }, RangeError);
+    assert.deepStrictEqual([o.u.a, o.u.b, ...o.nums, ...m[0]], [1, 2, 3, 4, 5, 1, 2, 3]);
+  });
+
+  it("from_param of a simple type returns an instance of the type (CPython: a cparam object)", function () {
+    const converted = ctypes.c_int32.from_param(42);
+    assert.ok(converted instanceof ctypes.c_int32);
+    assert.strictEqual(converted.value, 42);
   });
 });

@@ -467,14 +467,17 @@ try {
     24,
   );
 
+  // Without argtypes, CPython ctypes converts only integers (to C int): a double must be
+  // passed as a c_double instance. The instances are created once, outside the timed call.
   const inferredArgs = [7, 1.5, 3];
-  const inferred = bindExtra("fixture_inferred_mixed", c.c_double, [], inferredArgs, 322);
+  const inferredCArgs = [7, new c.c_double(1.5), 3];
+  const inferred = bindExtra("fixture_inferred_mixed", c.c_double, [], inferredCArgs, 322);
   const otherInferred = other.func("double fixture_inferred_mixed(int32_t first, double second, int32_t third)");
   add(
     "inferred mixed (without argtypes)",
     "Inferred calls",
     "number",
-    () => inferred(...inferredArgs),
+    () => inferred(...inferredCArgs),
     () => otherInferred(...inferredArgs),
     322,
   );
@@ -508,18 +511,19 @@ try {
     385,
   );
   const doubleValues = Array.from({ length: 10 }, (_, i) => i + 0.25);
-  const variadicDouble = bindExtra("fixture_variadic_double_sum", c.c_double, [c.c_int32], [10, ...doubleValues], 47.5);
+  const doubleCValues = doubleValues.map((value) => new c.c_double(value));
+  const variadicDouble = bindExtra("fixture_variadic_double_sum", c.c_double, [c.c_int32], [10, ...doubleCValues], 47.5);
   const otherVariadicDouble = other.func("double fixture_variadic_double_sum(int32_t count, ...)");
   const otherDoubleArgs = doubleValues.flatMap((value) => ["double", value]);
   add(
     "variadic doubles (10 values)",
     "Variadic calls",
     "number",
-    () => variadicDouble(10, ...doubleValues),
+    () => variadicDouble(10, ...doubleCValues),
     () => otherVariadicDouble(10, ...otherDoubleArgs),
     47.5,
   );
-  addAsync("inferred mixed", "number", inferred, otherInferred, inferredArgs, 322);
+  addAsync("inferred mixed", "number", inferred, otherInferred, inferredCArgs, 322, inferredArgs);
   if (typeof otherVariadic.async === "function") {
     addAsync("variadic sum", "number", variadic, otherVariadic, [null, 3, 7, 8, 9], 24, [null, 3, "int", 7, "int", 8, "int", 9]);
   } else {
@@ -545,7 +549,7 @@ try {
       "The i32 C-loop row performs 64 completed callbacks inside one native invocation. Times are ns/op per 64-callback batch, not per callback; the int64 sum is normalized to Number in both APIs.",
       "Callback trampolines use libffi, independently of the C caller's outgoing backend. Aggregate arguments are by-value snapshots with equivalent field values, using ctypes objects versus Koffi plain objects. Thread-safe sync rows run on the host thread; async rows include foreign-thread delivery and scheduling. The bytes33 callback result is normalized to Number in both APIs.",
       "node-ctypes uses owned, non-reused pooled snapshots for ordinary aggregate/derived-scalar callback arguments and prototype-backed struct/array views. Native raw callbacks and over-aligned snapshots retain the Node-API allocator. Snapshot bytes and object identity/lifetime remain independent across reentry and later calls.",
-      "Inferred rows omit node-ctypes argtypes, while Koffi uses an explicit fixed signature for the same C function. Variadic rows include Koffi's explicit extra type tags.",
+      "Inferred rows omit node-ctypes argtypes, while Koffi uses an explicit fixed signature for the same C function. Doubles in inferred and variadic node-ctypes rows are c_double instances created once, as CPython requires; Koffi variadic rows include explicit extra type tags.",
       "Async compares fixed, inferred and variadic calls at concurrency 1 and 8, including Promise completion; the libraries use different worker pools.",
     ],
   });

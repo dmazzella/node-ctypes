@@ -2,6 +2,7 @@
 
 #ifdef _WIN32
 #include <intrin.h>
+#include <process.h>
 #else
 #include <pthread.h>
 #if defined(__x86_64__) || defined(__i386__)
@@ -154,9 +155,9 @@ void ExecutorLoop(std::shared_ptr<ExecutorQueue> queue, std::string name, std::u
     lock.lock();
     queue->busy = false;
     if (queue->abandoned) {
-      // Environment chiuso durante la chiamata: la PreparedCall si può
-      // distruggere solo sul thread JS, che non esiste più (leak intenzionale).
-      static_cast<void>(job.call.release());
+      // Environment chiuso durante la chiamata: Abandon() attende l'uscita di
+      // questo thread e distrugge la chiamata sul thread JS.
+      queue->done.push_back(std::move(job));
       return;
     }
     const uint64_t job_id = job.id;
@@ -178,7 +179,81 @@ void ExecutorLoop(std::shared_ptr<ExecutorQueue> queue, std::string name, std::u
   }
 }
 
+// Ingresso del thread di NativeThread: noexcept, come std::thread un'eccezione
+// non gestita termina il processo.
+#ifdef _WIN32
+unsigned __stdcall NativeThreadEntry(void* arg) noexcept {
+#else
+void* NativeThreadEntry(void* arg) noexcept {
+#endif
+  const std::unique_ptr<std::function<void()>> body(static_cast<std::function<void()>*>(arg));
+  (*body)();
+  return 0;
+}
+
 }  // namespace
+
+NativeThread::NativeThread(std::function<void()> body) {
+  auto payload = std::make_unique<std::function<void()>>(std::move(body));
+#ifdef _WIN32
+  // Riserva (non impegna) kStackSize byte di stack, come i thread di libuv.
+  const uintptr_t handle = _beginthreadex(nullptr, static_cast<unsigned>(kStackSize), &NativeThreadEntry, payload.get(),
+                                          STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+  if (handle == 0) {
+    throw std::system_error(errno, std::generic_category(), "_beginthreadex");
+  }
+  handle_ = reinterpret_cast<HANDLE>(handle);
+#else
+  pthread_attr_t attr;
+  int error = pthread_attr_init(&attr);
+  if (error == 0) {
+    error = pthread_attr_setstacksize(&attr, kStackSize);
+    if (error == 0) {
+      error = pthread_create(&handle_, &attr, &NativeThreadEntry, payload.get());
+    }
+    pthread_attr_destroy(&attr);
+  }
+  if (error != 0) {
+    throw std::system_error(error, std::generic_category(), "pthread_create");
+  }
+#endif
+  payload.release();
+  started_ = true;
+}
+
+NativeThread::~NativeThread() {
+  if (started_) {
+    std::terminate();
+  }
+}
+
+NativeThread::NativeThread(NativeThread&& other) noexcept
+  : handle_(std::exchange(other.handle_, {})), started_(std::exchange(other.started_, false)) {}
+
+NativeThread& NativeThread::operator=(NativeThread&& other) noexcept {
+  if (started_) {
+    std::terminate();
+  }
+  handle_ = std::exchange(other.handle_, {});
+  started_ = std::exchange(other.started_, false);
+  return *this;
+}
+
+void NativeThread::join() {
+  if (!started_) {
+    throw std::system_error(std::make_error_code(std::errc::invalid_argument), "join");
+  }
+#ifdef _WIN32
+  ::WaitForSingleObject(handle_, INFINITE);
+  ::CloseHandle(handle_);
+#else
+  if (const int error = pthread_join(handle_, nullptr); error != 0) {
+    throw std::system_error(error, std::generic_category(), "pthread_join");
+  }
+#endif
+  handle_ = {};
+  started_ = false;
+}
 
 void DeliverExecutorCompletions(Napi::Env env, Napi::Function, ExecutorQueue* queue, void* data) {
   if (env == nullptr) {
@@ -224,7 +299,8 @@ Napi::Function Executor::GetClass(Napi::Env env) {
                      });
 }
 
-Executor::Executor(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Executor>(info), env_(info.Env()) {
+Executor::Executor(const Napi::CallbackInfo& info)
+  : Napi::ObjectWrap<Executor>(info), env_(info.Env()), addon_(info.Env().GetInstanceData<CTypesAddon>()) {
   Napi::Env env = info.Env();
   info.This().As<Napi::Object>().TypeTag(&kTypeTag);
 
@@ -290,7 +366,7 @@ void Executor::Start(Napi::Env env) {
   }
   try {
     const std::u16string wide_name = Napi::String::New(env, name_).Utf16Value();
-    thread_ = std::thread(ExecutorLoop, queue_, name_, wide_name);
+    thread_ = NativeThread([queue = queue_, name = name_, wide_name] { ExecutorLoop(queue, name, wide_name); });
   } catch (const std::system_error& e) {
     {
       std::lock_guard lock(queue_->mutex);
@@ -327,29 +403,34 @@ void Executor::EnvCleanup(Executor* executor) {
 }
 
 // Chiusura dell'environment (uscita del processo o terminazione del worker):
-// le chiamate in coda vengono scartate senza essere eseguite; se una è in
-// esecuzione il thread viene staccato e termina da solo.
+// le chiamate in coda vengono scartate senza essere eseguite; quella in
+// esecuzione viene sempre attesa con join(), prima che l'isolate liberi la
+// memoria JS e le closure che può usare. Per non bloccarsi, i callback
+// thread-safe dell'environment invocati da qui in poi (o già in attesa del
+// thread JS) restituiscono subito zero.
 void Executor::Abandon() {
   std::deque<ExecutorJob> waiting;
-  std::vector<ExecutorJob> done;
-  bool busy = false;
   {
     std::lock_guard lock(queue_->mutex);
     queue_->abandoned = true;
     queue_->stopping = true;
     queue_->deliver = nullptr;
     waiting.swap(queue_->waiting);
-    done.swap(queue_->done);
-    busy = queue_->busy;
   }
   queue_->wake.notify_all();
-  if (busy) {
-    thread_.detach();
-  } else {
-    if (thread_.joinable()) {
-      thread_.join();
-    }
-    channel_.Release();
+  if (addon_ != nullptr) {
+    addon_->NotifyEnvClosing();
+  }
+  if (thread_.joinable()) {
+    thread_.join();
+  }
+  channel_.Release();
+  // Le chiamate concluse, compresa quella in esecuzione: distrutte qui, sul
+  // thread JS, senza completarle.
+  std::vector<ExecutorJob> done;
+  {
+    std::lock_guard lock(queue_->mutex);
+    done.swap(queue_->done);
   }
   abandoned_ = true;
   started_ = false;

@@ -156,7 +156,7 @@ describe("library lifetime", function () {
     lib.close();
     assert.throws(() => abs(-1), /Library is closed/);
     assert.throws(() => absPtr(-1), /Library is closed/);
-    assert.throws(() => abs.callAsync(-1), /Library is closed/);
+    await assert.rejects(abs.callAsync(-1), /Library is closed/);
   });
 
   it("close() is rejected while a call to one of its functions is running", function () {
@@ -230,6 +230,22 @@ describe("reentrant calls", function () {
       libc.close();
     }
   });
+
+  it("a reentrant call from an InferVariadic getter does not overwrite SimpleCall string buffers", { skip: !existsSync(FIXTURE) && "native fixture not built" }, function () {
+    using lib = new CDLL(FIXTURE);
+    // Declare only the first argument so the second goes through SimpleCall's InferVariadic path.
+    const fn = lib._lib.func("fixture_first_char_after", ctypes.CType.INT32, [ctypes.CType.STRING]);
+    let innerResult = -1;
+    class ReenteringPtr extends c_void_p {
+      get value() {
+        innerResult = fn.call("inner", null);
+        return null;
+      }
+    }
+    const outerResult = fn.call("outer", new ReenteringPtr());
+    assert.strictEqual(innerResult, "i".charCodeAt(0));
+    assert.strictEqual(outerResult, "o".charCodeAt(0));
+  });
 });
 
 describe("threadSafeCallback collected without release()", function () {
@@ -276,13 +292,13 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
         static from_param() {
           const buffer = owner;
           owner = null;
-          return ctypes.cast(new c_void_p(buffer), ctypes.POINTER(c_uint8));
+          return ctypes.cast(ctypes.cast(buffer, c_void_p), ctypes.POINTER(c_uint8));
         }
       }
       class Collect extends c_void_p {
         static from_param() {
           const nested = lib.func("fixture_address", c_size_t, [c_void_p]);
-          nested(new c_void_p(Buffer.alloc(32)));
+          nested(ctypes.cast(Buffer.alloc(32), c_void_p));
           for (let i = 0; i < 10; i++) gc();
           // Failure stops conversion before C could read the pointer.
           assert.ok(weak.deref(), "the first converted argument lost its owner");
@@ -311,7 +327,7 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
             static from_param() {
               const buffer = owner;
               owner = null;
-              return ctypes.cast(new c_void_p(buffer), ctypes.POINTER(c_uint8));
+              return ctypes.cast(ctypes.cast(buffer, c_void_p), ctypes.POINTER(c_uint8));
             }
           }
           const reject = () => {
@@ -323,12 +339,26 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
             static from_param(value) {
               if (!fail) return value;
               if (stage === "from_param") return reject();
-              return { get _as_parameter_() { return reject(); } };
+              return {
+                get _as_parameter_() {
+                  return reject();
+                },
+              };
             }
           }
           const fn = bind(binding, "fixture_owner_check", c_int32, [Temporary, Later]);
-          const cb = threadSafeCallback(() => { calls++; return 17; }, c_int32, []);
-          fn.errcheck = (result) => { checks++; return result; };
+          const cb = threadSafeCallback(
+            () => {
+              calls++;
+              return 17;
+            },
+            c_int32,
+            [],
+          );
+          fn.errcheck = (result) => {
+            checks++;
+            return result;
+          };
           try {
             const check = (error) => error instanceof ctypes.ArgumentError && error.cause === sentinel && /argument 2:/.test(error.message);
             if (mode === "async") await assert.rejects(async () => fn.callAsync(0, cb.pointer), check);
@@ -362,7 +392,7 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
             events.push(`convert ${index}`);
             const buffer = owners[index];
             owners[index] = null;
-            return ctypes.cast(new c_void_p(buffer), ctypes.POINTER(c_uint8));
+            return ctypes.cast(ctypes.cast(buffer, c_void_p), ctypes.POINTER(c_uint8));
           }
         }
         class Reenter extends c_void_p {
@@ -385,7 +415,10 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
         assert.strictEqual(nested, 66);
         assert.deepStrictEqual(events, ["convert 0", "outer getter", "convert 1", "inner getter"]);
         await collectGarbage();
-        assert.ok(references.every((reference) => reference.deref() === undefined), "completed reentrant calls retained owners");
+        assert.ok(
+          references.every((reference) => reference.deref() === undefined),
+          "completed reentrant calls retained owners",
+        );
       });
 
       it(`${binding} ${mode}: native callback reentrancy preserves and releases both owners`, async function () {
@@ -401,31 +434,35 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
             events.push(`convert ${index}`);
             const buffer = owners[index];
             owners[index] = null;
-            return ctypes.cast(new c_void_p(buffer), ctypes.POINTER(c_uint8));
+            return ctypes.cast(ctypes.cast(buffer, c_void_p), ctypes.POINTER(c_uint8));
           }
         }
         const fn = bind(binding, "fixture_owner_check", c_int32, [Temporary, c_void_p]);
-        const cb = threadSafeCallback(() => {
-          if (inside) {
-            events.push("inner callback");
+        const cb = threadSafeCallback(
+          () => {
+            if (inside) {
+              events.push("inner callback");
+              for (let i = 0; i < 4; i++) gc();
+              assert.ok(references[1].deref(), "the nested native call lost its owner");
+              return readValue(addresses[1], c_uint8);
+            }
+            events.push("outer callback");
+            inside = true;
+            let nested;
+            try {
+              nested = fn(1, cb.pointer);
+            } finally {
+              inside = false;
+            }
             for (let i = 0; i < 4; i++) gc();
-            assert.ok(references[1].deref(), "the nested native call lost its owner");
-            return readValue(addresses[1], c_uint8);
-          }
-          events.push("outer callback");
-          inside = true;
-          let nested;
-          try {
-            nested = fn(1, cb.pointer);
-          } finally {
-            inside = false;
-          }
-          for (let i = 0; i < 4; i++) gc();
-          assert.ok(references[0].deref(), "the nested native call released the outer owner");
-          assert.strictEqual(readValue(addresses[0], c_uint8), 65);
-          assert.strictEqual(nested, 66);
-          return nested + 1;
-        }, c_int32, []);
+            assert.ok(references[0].deref(), "the nested native call released the outer owner");
+            assert.strictEqual(readValue(addresses[0], c_uint8), 65);
+            assert.strictEqual(nested, 66);
+            return nested + 1;
+          },
+          c_int32,
+          [],
+        );
         cb._callback.setErrorHandler((message) => errors.push(message));
         try {
           assert.strictEqual(mode === "async" ? await fn.callAsync(0, cb.pointer) : fn(0, cb.pointer), 67);
@@ -435,7 +472,10 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
           cb.release();
         }
         await collectGarbage();
-        assert.ok(references.every((reference) => reference.deref() === undefined), "completed native calls retained owners");
+        assert.ok(
+          references.every((reference) => reference.deref() === undefined),
+          "completed native calls retained owners",
+        );
       });
     }
   }
@@ -467,7 +507,7 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
       static from_param() {
         const buffer = owner;
         owner = null;
-        return ctypes.cast(new c_void_p(buffer), ctypes.POINTER(c_uint8));
+        return ctypes.cast(ctypes.cast(buffer, c_void_p), ctypes.POINTER(c_uint8));
       }
     }
     const fn = lib.func("fixture_address", ctypes.POINTER(c_uint8), [Temporary]);
@@ -505,7 +545,7 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
           const cases = [];
           function queue(name, fn) {
             const owner = Buffer.alloc(4096);
-            const pointer = c.cast(new c.c_void_p(owner), Ptr);
+            const pointer = c.cast(c.cast(owner, c.c_void_p), Ptr);
             const expected = c.addressof(owner);
             const promise = fn(pointer).then(result => assert.equal(result, expected, name + " returned another address"));
             cases.push({ name, weak: new WeakRef(owner), promise });
@@ -524,7 +564,7 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
             static from_param() {
               const owner = Buffer.alloc(4096);
               convertedWeak = new WeakRef(owner);
-              return c.cast(new c.c_void_p(owner), Ptr);
+              return c.cast(c.cast(owner, c.c_void_p), Ptr);
             }
           }
           const converted = lib.func("fixture_address", c.c_size_t, [Converted]);
@@ -561,7 +601,7 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
           let bufferWeak;
           const bufferPromise = byValue.callAsync({ get _buffer() {
             const owner = Buffer.alloc(4096); bufferWeak = new WeakRef(owner);
-            return new c.c_void_p(owner)._buffer;
+            return c.cast(owner, c.c_void_p)._buffer;
           } });
           cases.push({ name: "materialized struct buffer", weak: bufferWeak, promise: bufferPromise });
           const PointerArray = new c.StructType();
@@ -618,7 +658,7 @@ describe("owners of pointer views", function () {
   it("a derived pointer snapshots a mutable c_void_p owner's memory", async function () {
     function create() {
       const target = new c_int32(48);
-      const owner = new c_void_p(target._buffer);
+      const owner = ctypes.cast(target._buffer, c_void_p);
       const p = ctypes.cast(owner, Ptr);
       const derived = Ptr.fromAddress(p.address, p);
       owner.value = null;
@@ -657,7 +697,7 @@ describe("owners of pointer views", function () {
   it("assignments through address-backed aliases update the owner's references", async function () {
     function assign() {
       const holder = new Record();
-      const alias = ctypes.cast(new c_void_p(holder._buffer), ctypes.POINTER(Record));
+      const alias = ctypes.cast(ctypes.cast(holder._buffer, c_void_p), ctypes.POINTER(Record));
       const target = new c_int32(61);
       alias.contents.p = ctypes.pointer(target);
       return { holder, weak: new WeakRef(target._buffer) };
@@ -674,7 +714,7 @@ describe("owners of pointer views", function () {
   it("address-backed pointer slots keep assigned objects until overwritten", async function () {
     function assign() {
       const slots = ctypes.array(Ptr, 1)();
-      const p = ctypes.cast(new c_void_p(slots._buffer), ctypes.POINTER(Ptr));
+      const p = ctypes.cast(ctypes.cast(slots._buffer, c_void_p), ctypes.POINTER(Ptr));
       const target = new c_int32(73);
       p[0] = ctypes.pointer(target);
       return { slots, weak: new WeakRef(target._buffer) };
@@ -728,15 +768,26 @@ describe("owners of pointer views", function () {
     return { result, weak };
   };
 
-  for (const kind of ["structure", "union", "functional", "array", "double pointer"]) {
-    it(`${kind} keeps the owner snapshot when the source field changes or disappears`, async function () {
+  it("double pointer keeps the owner snapshot of the element it read", async function () {
+    let { result, weak } = escapedPointer("double pointer");
+    await collectGarbage();
+    assert.ok(weak.deref(), "the pointer's known owner was collected");
+    assert.strictEqual(result[0], 42);
+    result = null;
+    await collectGarbage();
+    assert.strictEqual(weak.deref(), undefined, "the escaped pointer retained its owner after collection");
+  });
+
+  // As in CPython, a pointer read from a field or an array element is a live
+  // view of that slot: clearing the slot makes it NULL, and the slot no longer
+  // keeps the previous pointee alive.
+  for (const kind of ["structure", "union", "functional", "array"]) {
+    it(`${kind} pointer read from a slot follows the slot when it is cleared`, async function () {
       let { result, weak } = escapedPointer(kind);
-      await collectGarbage();
-      assert.ok(weak.deref(), "the pointer's known owner was collected");
-      assert.strictEqual(result[0], 42);
+      assert.throws(() => result[0], { name: "RangeError", message: "NULL pointer access" });
       result = null;
       await collectGarbage();
-      assert.strictEqual(weak.deref(), undefined, "the escaped pointer retained its owner after collection");
+      assert.strictEqual(weak.deref(), undefined, "the cleared slot retained its previous pointee");
     });
   }
 
@@ -745,7 +796,7 @@ describe("owners of pointer views", function () {
       function escape() {
         const target = new c_int32(37);
         const weak = new WeakRef(target._buffer);
-        const p = ctypes.cast(new c_void_p(target._buffer), Ptr);
+        const p = ctypes.cast(ctypes.cast(target._buffer, c_void_p), Ptr);
         const instance = kind === "element" ? ctypes.POINTER(ctypes.array(c_int32, 1)).fromAddress(p.address, p)[0] : p.contents;
         const result = kind === "buffer" ? instance._buffer.subarray(0) : kind === "typed array" ? new Uint8Array(instance._buffer.buffer) : instance;
         return { result, weak };
@@ -825,12 +876,48 @@ describe("Buffer arguments detached during a native call", function () {
     const views = [(backing) => Buffer.from(backing), (backing) => new Uint32Array(backing), (backing) => new DataView(backing), (backing) => backing];
     for (const view of views) {
       const backing = new ArrayBuffer(16);
-      // Il risultato arriva dopo il codice sincrono: il distacco è sempre durante la chiamata.
+      // The result arrives after the synchronous code: the detach always happens during the call.
       const pending = address.callAsync(view(backing));
       backing.transfer();
       await assert.rejects(pending, { message: /^buffer argument: memory was detached/ });
     }
     const kept = new ArrayBuffer(16);
     assert.ok((await address.callAsync(kept)) > 0n);
+  });
+
+  it("a structure passed by value is a copy: detaching its memory during the call is not an error", { skip: !existsSync(FIXTURE) && "native fixture not built" }, async function () {
+    using fixture = new CDLL(FIXTURE);
+    class Point extends ctypes.Structure {
+      static _fields_ = [
+        ["x", ctypes.c_int32],
+        ["y", ctypes.c_int32],
+      ];
+    }
+    // Synchronous: a callback detaches the memory while the C function runs.
+    const reenter = fixture.func("fixture_point_reenter", ctypes.c_int32, [Point, c_void_p]);
+    for (const create of [callback, threadSafeCallback]) {
+      const point = new Point(3, 4);
+      const detach = create(() => void point._buffer.buffer.transfer(), ctypes.c_void, []);
+      try {
+        assert.strictEqual(reenter(point, detach), 7);
+        assert.ok(point._buffer.buffer.detached);
+      } finally {
+        detach.release();
+      }
+    }
+    // Asynchronous: detached before the call completes, as a fixed argument
+    // and before variadic extras.
+    const sum = fixture.func("fixture_point_sum", ctypes.c_int32, [Point]);
+    const point = new Point(3, 4);
+    const pending = sum.callAsync(point);
+    point._buffer.buffer.transfer();
+    assert.strictEqual(await pending, 7);
+    const extra = fixture.fixture_point_sum_extra;
+    extra.argtypes = [Point, ctypes.c_int32];
+    extra.restype = ctypes.c_int32;
+    const first = new Point(1, 2);
+    const extraPending = extra.callAsync(first, 1, 10);
+    first._buffer.buffer.transfer();
+    assert.strictEqual(await extraPending, 13);
   });
 });

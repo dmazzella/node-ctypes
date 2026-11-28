@@ -2183,7 +2183,9 @@ function onCommand(controlId, notification, control) {
       const name = create_unicode_buffer(260);
       const info = new BROWSEINFOW();
       info.hwndOwner = hwndMain;
-      info.pszDisplayName = name;
+      // A c_wchar_p (LPWSTR) field takes a c_wchar_p instance, as in CPython:
+      // cast() points it at the buffer and keeps the buffer alive with info.
+      info.pszDisplayName = cast(name, LPWSTR);
       info.lpszTitle = "Choose a folder to show in the Files page";
       info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
       const pidl = shell32.SHBrowseForFolderW(byref(info));

@@ -5,29 +5,35 @@
 namespace ctypes {
 
 Napi::Value FFIFunction::CallAsyncChecked(const Napi::CallbackInfo& info) {
+  std::unique_ptr<StructExtras> structs;
+  const TypedExtras typed = TakeTypedExtras(structs, std::max(info.Length(), size_t{1}) - 1);
   if (info.Length() < 1 || !info[0].IsFunction()) {
     throw Napi::TypeError::New(info.Env(), "a result handler function is required");
   }
   const Napi::Function errcheck = info[0].As<Napi::Function>();
-  return CallAsyncArguments(FunctionArguments{info, 1}, &errcheck);
+  return CallAsyncArguments(FunctionArguments{info, 1}, &errcheck, nullptr, typed);
 }
 
 Napi::Value FFIFunction::CallOn(const Napi::CallbackInfo& info) {
+  std::unique_ptr<StructExtras> structs;
+  const TypedExtras typed = TakeTypedExtras(structs, std::max(info.Length(), size_t{1}) - 1);
   if (info.Length() < 1 || !info[0].IsObject()) {
     throw Napi::TypeError::New(info.Env(), "callOn requires a call target");
   }
   const Napi::Object call = info[0].As<Napi::Object>();
   const Napi::Function errcheck = SnapshotErrcheck();
-  return CallAsyncArguments(FunctionArguments{info, 1, false}, errcheck.IsEmpty() ? nullptr : &errcheck, &call);
+  return CallAsyncArguments(FunctionArguments{info, 1, false}, errcheck.IsEmpty() ? nullptr : &errcheck, &call, typed);
 }
 
 Napi::Value FFIFunction::CallOnChecked(const Napi::CallbackInfo& info) {
+  std::unique_ptr<StructExtras> structs;
+  const TypedExtras typed = TakeTypedExtras(structs, std::max(info.Length(), size_t{2}) - 2);
   if (info.Length() < 2 || !info[0].IsObject() || !info[1].IsFunction()) {
     throw Napi::TypeError::New(info.Env(), "a call target and a result handler function are required");
   }
   const Napi::Object call = info[0].As<Napi::Object>();
   const Napi::Function errcheck = info[1].As<Napi::Function>();
-  return CallAsyncArguments(FunctionArguments{info, 2, true}, &errcheck, &call);
+  return CallAsyncArguments(FunctionArguments{info, 2, true}, &errcheck, &call, typed);
 }
 
 // ============================================================================
@@ -36,12 +42,16 @@ Napi::Value FFIFunction::CallOnChecked(const Napi::CallbackInfo& info) {
 // ============================================================================
 
 Napi::Value FFIFunction::CallAsync(const Napi::CallbackInfo& info) {
+  std::unique_ptr<StructExtras> structs;
+  const TypedExtras typed = TakeTypedExtras(structs, info.Length());
   const Napi::Function errcheck = SnapshotErrcheck();
-  return CallAsyncArguments(FunctionArguments{info}, errcheck.IsEmpty() ? nullptr : &errcheck);
+  return CallAsyncArguments(FunctionArguments{info}, errcheck.IsEmpty() ? nullptr : &errcheck, nullptr, typed);
 }
 
 template <typename Target>
-std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& info, const Napi::Function* errcheck) {
+std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& info,
+                                                      const Napi::Function* errcheck,
+                                                      TypedExtras typed) {
   Napi::Env env = info.Env();
 
   size_t argc;
@@ -52,20 +62,32 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
   const LibraryCallScope library_scope(library_, env);
   const size_t expected_argc = arg_types_.size();
 
-  // ---- Validate argc (shared with Call sync, done above) -----------
-  //       fatto da ValidateAndResolveArgc sopra.
+  // ---- Validazione di argc (condivisa con Call sincrona) -----------
+  //       fatta da ValidateAndResolveArgc sopra.
 
-  // ---- Infer types for extra variadic args -------------------------
+  // ---- Tipi dedotti degli argomenti extra variadici ----------------
   // =====================================================================
   // Tipi per argomenti extra variadic (inferiti dai valori JS)
   // =====================================================================
   std::vector<CType> extra_types;
   std::vector<Napi::Value> extra_values;
+  const std::span<const std::shared_ptr<StructInfo>> extra_structs =
+    is_variadic ? typed.Structs(argc - expected_argc) : std::span<const std::shared_ptr<StructInfo>>{};
   if (is_variadic) {
     extra_types.reserve(argc - expected_argc);
     extra_values.reserve(argc - expected_argc);
     for (size_t i = expected_argc; i < argc; i++) {
-      const VariadicValue extra = InferVariadic(info[i]);
+      const size_t position = i - expected_argc;
+      // Struttura passata per valore (vedi StructExtras): i suoi byte, convertiti dal wrapper JS.
+      if (position < extra_structs.size() && extra_structs[position]) [[unlikely]] {
+        extra_types.push_back(CType::CTYPES_STRUCT);
+        extra_values.push_back(info[i]);
+        continue;
+      }
+      // Tipo dichiarato dal wrapper JS (istanza SimpleCData): nessuna deduzione.
+      const CType declared = typed.At(position);
+      const VariadicValue extra =
+        declared != CType::CTYPES_VOID ? VariadicValue{declared, info[i]} : InferVariadic(info[i], i);
       extra_types.push_back(extra.type);
       extra_values.push_back(extra.value);
     }
@@ -75,7 +97,7 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
   LibffiAsyncCallState libffi;
 
   if (is_variadic) {
-    if (!PrepareAsyncFFI(env, argc, extra_types, libffi)) {
+    if (!PrepareAsyncFFI(env, argc, extra_types, extra_structs, libffi)) {
       return nullptr;
     }
   } else if (!fixed_invoker_ && !PrepareFFI(env)) {
@@ -83,7 +105,7 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
   }
 
   // =====================================================================
-  // ---- Marshal JS → C (main thread), with Buffer pinning
+  // ---- Conversione JS → C (thread principale), con i Buffer tenuti vivi
   //              e fixup post-move per le stringhe --------------------
   //
   // Tutto va su heap. Tracciamo string offsets per fixup post-move
@@ -101,8 +123,9 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
   std::vector<std::pair<size_t, size_t>> string_fixups;
   std::vector<std::pair<size_t, size_t>> wstring_fixups;
   std::vector<Napi::ObjectReference> buffer_refs;
+  std::vector<Napi::ObjectReference> copied_refs;
   std::vector<std::vector<uint8_t>> large_arg_buffers;
-  std::vector<size_t> large_arg_indices;  // tracks which arg slots use large_arg_buffers (in order)
+  std::vector<size_t> large_arg_indices;  // slot degli argomenti che usano large_arg_buffers (in ordine)
 
   // Stima spazio stringhe
   {
@@ -126,14 +149,23 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
 
     CType type = (i < expected_argc) ? arg_types_[i] : extra_types[i - expected_argc];
     const Napi::Value val = (i < expected_argc) ? info[i] : extra_values[i - expected_argc];
-    if (i >= expected_argc && info[i].IsObject()) {
+    // Un'istanza SimpleCData variadica sostituita dal suo valore resta viva
+    // (con i suoi _objects) per tutta la chiamata, come in Python.
+    if (i >= expected_argc && info[i].IsObject() && !val.StrictEquals(info[i])) {
       buffer_refs.push_back(Napi::Persistent(info[i].As<Napi::Object>()));
     }
+    // Ogni argomento oggetto resta vivo fino al completamento (un riferimento
+    // solo): la memoria delle viste è usata in place, come nelle chiamate
+    // sincrone. La memoria di una struttura o di un array per valore è invece
+    // copiata qui: resta viva (i suoi puntatori possono riferirsi ad altra
+    // memoria JS che tiene viva), ma staccarla (transfer()) non invalida il
+    // risultato e Complete() non la controlla.
     if (val.IsObject()) {
-      buffer_refs.push_back(Napi::Persistent(val.As<Napi::Object>()));
+      (IsByValueAggregate(type) && MemoryBytes(val) ? copied_refs : buffer_refs)
+        .push_back(Napi::Persistent(val.As<Napi::Object>()));
     }
 
-    // Fast path: primitive types (shared implementation)
+    // Percorso rapido: tipi primitivi (implementazione condivisa)
     try {
       if (MarshalPrimitive(val, type, slot)) {
         continue;
@@ -142,34 +174,22 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
       throw ArgumentErrorFor(env, i, e);
     }
 
+    // c_void_p.from_param(str) di CPython: una stringa JS passa come wchar_t*.
     if (type == CType::CTYPES_POINTER && val.IsString()) {
-      type = CType::CTYPES_STRING;
+      type = CType::CTYPES_WSTRING;
     }
 
     try {
       switch (type) {
         case CType::CTYPES_POINTER: {
-          void* ptr = nullptr;
-          if (val.IsNull() || val.IsUndefined()) {
-            ptr = nullptr;
-          } else if (val.IsObject()) {
-            ptr = ObjectData(val, type);
-          } else if (val.IsBigInt()) {
-            bool lossless;
-            ptr = reinterpret_cast<void*>(val.As<Napi::BigInt>().Uint64Value(&lossless));
-          } else if (val.IsNumber()) {
-            ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(val.As<Napi::Number>().Int64Value()));
-          } else if (val.IsBoolean()) {
-            ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(val.As<Napi::Boolean>().Value()));
-          } else {
-            ThrowWrongType(val, type);
-          }
+          void* const ptr = PointerArg(val, val.Type(), type);
           memcpy(slot, &ptr, sizeof(ptr));
           break;
         }
 
         case CType::CTYPES_STRING: {
-          if (val.IsString()) {
+          const napi_valuetype kind = val.Type();
+          if (kind == napi_string) {
             const size_t offset = async_string_buffer.size();
             napi_fast::AppendUtf8(val.As<Napi::String>(), async_string_buffer);
 
@@ -179,36 +199,26 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
 
             // Registra per fixup post-move
             string_fixups.emplace_back(i, offset);
-          } else if (val.IsObject()) {
-            const char* ptr = static_cast<const char*>(ObjectData(val, type));
-            memcpy(slot, &ptr, sizeof(ptr));
-          } else if (val.IsBigInt()) {
-            // Raw pointer address (parity CTYPES_POINTER)
-            bool lossless;
-            uint64_t addr = val.As<Napi::BigInt>().Uint64Value(&lossless);
-            const char* ptr = reinterpret_cast<const char*>(addr);
-            memcpy(slot, &ptr, sizeof(ptr));
-          } else if (val.IsNumber()) {
-            const char* ptr =
-              reinterpret_cast<const char*>(static_cast<uintptr_t>(val.As<Napi::Number>().Int64Value()));
-            memcpy(slot, &ptr, sizeof(ptr));
-          } else if (val.IsNull() || val.IsUndefined()) {
-            const char* null_ptr = nullptr;
-            memcpy(slot, &null_ptr, sizeof(null_ptr));
           } else {
-            ThrowWrongType(val, type);
+            // Memoria, indirizzo o NULL, come nel percorso sincrono.
+            const void* const ptr = PointerArg(val, kind, type);
+            memcpy(slot, &ptr, sizeof(ptr));
           }
           break;
         }
 
         case CType::CTYPES_WSTRING: {
-          if (val.IsString()) {
+          const napi_valuetype kind = val.Type();
+          if (kind == napi_string) {
             std::u16string u16str = val.As<Napi::String>().Utf16Value();
+            if (i >= expected_argc) {
+              ThrowIfEmbeddedNull(env, u16str);
+            }
             size_t wchar_size = sizeof(wchar_t);
             size_t byte_len = (u16str.length() + 1) * wchar_size;
 
-            // Align offset for wchar_t to avoid unaligned access
-            // (critical on ARM, perf penalty on x86)
+            // Offset allineato a wchar_t per evitare accessi non allineati
+            // (critici su ARM, più lenti su x86)
             size_t offset = async_string_buffer.size();
             constexpr size_t wchar_align = alignof(wchar_t);
             offset = (offset + wchar_align - 1) & ~(wchar_align - 1);
@@ -221,24 +231,10 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
             memcpy(slot, &str_ptr, sizeof(str_ptr));
 
             wstring_fixups.emplace_back(i, offset);
-          } else if (val.IsObject()) {
-            const wchar_t* ptr = static_cast<const wchar_t*>(ObjectData(val, type));
-            memcpy(slot, &ptr, sizeof(ptr));
-          } else if (val.IsBigInt()) {
-            // Raw pointer address (parity CTYPES_POINTER)
-            bool lossless;
-            uint64_t addr = val.As<Napi::BigInt>().Uint64Value(&lossless);
-            const wchar_t* ptr = reinterpret_cast<const wchar_t*>(addr);
-            memcpy(slot, &ptr, sizeof(ptr));
-          } else if (val.IsNumber()) {
-            const wchar_t* ptr =
-              reinterpret_cast<const wchar_t*>(static_cast<uintptr_t>(val.As<Napi::Number>().Int64Value()));
-            memcpy(slot, &ptr, sizeof(ptr));
-          } else if (val.IsNull() || val.IsUndefined()) {
-            const wchar_t* null_ptr = nullptr;
-            memcpy(slot, &null_ptr, sizeof(null_ptr));
           } else {
-            ThrowWrongType(val, type);
+            // Memoria, indirizzo o NULL, come nel percorso sincrono.
+            const void* const ptr = PointerArg(val, kind, type);
+            memcpy(slot, &ptr, sizeof(ptr));
           }
           break;
         }
@@ -257,10 +253,14 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
                 break;
               }
             }
-            if (!MarshalStructArg(env, val, i, arg_struct_infos_[i], slot, &arg_value_placeholder, large_arg_buffers,
-                                  &large_arg_indices, &buffer_refs)) {
-              return nullptr;
-            }
+            MarshalStructArg(env, val, i, arg_struct_infos_[i], slot, &arg_value_placeholder, large_arg_buffers,
+                             &large_arg_indices, &buffer_refs, &copied_refs);
+          } else if (i >= expected_argc && i - expected_argc < extra_structs.size() &&
+                     extra_structs[i - expected_argc]) {
+            // Struttura extra: copiata come una struttura dichiarata (i layout restano
+            // vivi con la firma, LibffiAsyncSignature::structs).
+            MarshalStructArg(env, val, i, extra_structs[i - expected_argc], slot, &arg_value_placeholder,
+                             large_arg_buffers, &large_arg_indices, &buffer_refs, &copied_refs);
           } else {
             MarshalOther(val, type, slot);
           }
@@ -269,10 +269,8 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
 
         case CType::CTYPES_ARRAY: {
           if (i < expected_argc && arg_array_infos_[i]) {
-            if (!MarshalArrayArg(env, val, i, arg_array_infos_[i], slot, &arg_value_placeholder, large_arg_buffers,
-                                 &large_arg_indices, &buffer_refs)) {
-              return nullptr;
-            }
+            MarshalArrayArg(env, val, i, arg_array_infos_[i], slot, &arg_value_placeholder, large_arg_buffers,
+                            &large_arg_indices, &buffer_refs);
           } else {
             MarshalOther(val, type, slot);
           }
@@ -289,8 +287,14 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
   }
 
   // =====================================================================
-  // ---- PreparedCall: owns the converted arguments until completion ----
+  // ---- PreparedCall: possiede gli argomenti convertiti fino alla fine ----
   // =====================================================================
+
+  // Memoria per valore (copiata) dopo quella usata in place: solo tenuta viva.
+  const size_t checked_refs = buffer_refs.size();
+  for (Napi::ObjectReference& ref : copied_refs) {
+    buffer_refs.push_back(std::move(ref));
+  }
 
   const size_t inline_copy_bytes = inline_large_arg_index != PreparedCall::kNoInlineLargeArg
                                      ? inline_arg_storage.size()
@@ -299,8 +303,8 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
     env, this, is_variadic ? nullptr : fixed_invoker_, fn_ptr_, return_type_, return_struct_info_, return_array_info_,
     argc, std::span(inline_arg_storage).first(inline_copy_bytes), std::move(heap_arg_storage),
     std::move(async_string_buffer), std::move(string_fixups), std::move(wstring_fixups), std::move(buffer_refs),
-    std::move(libffi), std::move(large_arg_buffers), std::move(large_arg_indices), inline_large_arg_index, errcheck,
-    info.HasResultHandler());
+    checked_refs, std::move(libffi), std::move(large_arg_buffers), std::move(large_arg_indices), inline_large_arg_index,
+    errcheck, info.HasResultHandler());
 }
 
 // callAsync(): un worker del pool libuv. callOn(): la coda dell'Executor
@@ -309,7 +313,8 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
 // che hanno ciascuna il proprio. Conversioni, errcheck e risultato sono gli stessi.
 Napi::Value FFIFunction::CallAsyncArguments(const FunctionArguments& info,
                                             const Napi::Function* errcheck,
-                                            const Napi::Object* target) {
+                                            const Napi::Object* target,
+                                            TypedExtras typed) {
   Napi::Env env = info.Env();
   Executor* executor = nullptr;
   if (target != nullptr) {
@@ -321,7 +326,7 @@ Napi::Value FFIFunction::CallAsyncArguments(const FunctionArguments& info,
 
   const bool keep_args = errcheck != nullptr && !info.HasResultHandler();
   if (executor != nullptr) {
-    std::unique_ptr<PreparedCall> call = PrepareAsyncCall<PreparedCall>(info, errcheck);
+    std::unique_ptr<PreparedCall> call = PrepareAsyncCall<PreparedCall>(info, errcheck, typed);
     if (!call) {
       return env.Undefined();
     }
@@ -346,7 +351,7 @@ Napi::Value FFIFunction::CallAsyncArguments(const FunctionArguments& info,
   }
 
   // callAsync: CallWorker incorpora PreparedCall per valore (una sola allocazione heap).
-  std::unique_ptr<CallWorker> worker = PrepareAsyncCall<CallWorker>(info, errcheck);
+  std::unique_ptr<CallWorker> worker = PrepareAsyncCall<CallWorker>(info, errcheck, typed);
   if (!worker) {
     return env.Undefined();
   }
@@ -360,7 +365,7 @@ Napi::Value FFIFunction::CallAsyncArguments(const FunctionArguments& info,
 }
 
 // ============================================================================
-// PreparedCall / CallWorker implementations (nested classes)
+// Implementazioni di PreparedCall / CallWorker (classi annidate)
 // ============================================================================
 
 FFIFunction::PreparedCall::PreparedCall(Napi::Env env,
@@ -377,6 +382,7 @@ FFIFunction::PreparedCall::PreparedCall(Napi::Env env,
                                         std::vector<std::pair<size_t, size_t>>&& string_fixups,
                                         std::vector<std::pair<size_t, size_t>>&& wstring_fixups,
                                         std::vector<Napi::ObjectReference>&& buffer_refs,
+                                        size_t checked_refs,
                                         LibffiAsyncCallState&& libffi,
                                         std::vector<std::vector<uint8_t>>&& large_arg_buffers,
                                         std::vector<size_t>&& large_arg_indices,
@@ -396,6 +402,7 @@ FFIFunction::PreparedCall::PreparedCall(Napi::Env env,
     string_fixups_(std::move(string_fixups)),
     wstring_fixups_(std::move(wstring_fixups)),
     buffer_refs_(std::move(buffer_refs)),
+    checked_refs_(checked_refs),
     large_arg_buffers_(std::move(large_arg_buffers)),
     large_arg_indices_(std::move(large_arg_indices)),
     return_ptr_(nullptr),
@@ -456,7 +463,7 @@ void FFIFunction::PreparedCall::FixupPointers() {
     values[i] = base + (i * ARG_SLOT_SIZE);
   }
 
-  // 2. Fixup large struct/array args: point to inline SBO or overflow buffers
+  // 2. Struct/array grandi: puntano allo storage inline (SBO) o ai buffer di overflow
   if (inline_large_arg_index_ != kNoInlineLargeArg) {
     values[inline_large_arg_index_] = inline_arg_storage_.data() + kInlineLargeArgOffset;
   }
@@ -496,8 +503,8 @@ FFIFunction::PreparedCall::~PreparedCall() {
   if (ffi_function_->library_ != nullptr) {
     ffi_function_->library_->EndCall();
   }
-  // Unpin the FFIFunction instance. A destructor must not throw: while the
-  // environment is shutting down Node-API can refuse the call.
+  // Rilascia l'istanza FFIFunction. Un distruttore non deve lanciare: durante
+  // la chiusura dell'environment Node-API può rifiutare la chiamata.
   try {
     ffi_function_->Unref();
   } catch (...) {
@@ -510,13 +517,19 @@ void FFIFunction::PreparedCall::Run(bool measure_duration) noexcept {
   try {
     const SavedErrorState saved = SwapErrorStateIn(capture_last_error_, capture_errno_, last_error_in_, errno_in_);
     void** args = argc_ == 0 ? nullptr : (argc_ <= kInlineArgs ? inline_arg_values_.data() : arg_values_.data());
-    if (invoker_) {
-      invoker_(fn_ptr_, args, return_ptr_);
-    } else {
-      InvokeLibffi(*this, fn_ptr_, return_ptr_, args);
-    }
+    InvokeForeign(fault_, [&] {
+      if (invoker_) {
+        invoker_(fn_ptr_, args, return_ptr_);
+      } else {
+        InvokeLibffi(*this, fn_ptr_, return_ptr_, args);
+      }
+    });
     // Snapshot su questo thread, subito dopo la chiamata (come CaptureErrorState).
     SwapErrorStateOut(capture_last_error_, capture_errno_, saved, last_error_, last_errno_);
+    if (fault_.code != 0) [[unlikely]] {
+      failed_ = true;
+      failure_ = "exception";
+    }
   } catch (...) {
     failed_ = true;
     failure_ = "Native function threw an exception";
@@ -531,25 +544,27 @@ void FFIFunction::PreparedCall::Reject(Napi::Value reason) {
 }
 
 void FFIFunction::PreparedCall::Complete(Napi::Env env, bool open_scope) {
-  // *** MAIN THREAD ***
+  // *** THREAD PRINCIPALE ***
   std::optional<Napi::HandleScope> scope;
   if (open_scope) {
     scope.emplace(env);
   }
 
   if (failed_) {
-    deferred_.Reject(Napi::Error::New(env, failure_).Value());
+    deferred_.Reject(fault_.code != 0 ? ForeignFaultError(env, fault_).Value()
+                                      : Napi::Error::New(env, failure_).Value());
     return;
   }
 
-  // get_last_error() / get_errno() see this call, also inside errcheck.
+  // get_last_error() / get_errno() vedono questa chiamata, anche dentro errcheck.
   if (capture_last_error_ || capture_errno_) {
     ffi_function_->PublishErrorState(last_error_, last_errno_);
   }
 
-  // Il thread nativo ha usato la memoria dei buffer per tutta la chiamata: se
-  // uno è stato staccato nel frattempo il risultato non è affidabile.
-  for (const Napi::ObjectReference& ref : buffer_refs_) {
+  // La memoria delle viste è stata usata in place: se una vista è stata
+  // staccata nel frattempo, il codice nativo può aver letto o scritto memoria
+  // già liberata e il risultato non è affidabile.
+  for (const Napi::ObjectReference& ref : std::span(buffer_refs_).first(checked_refs_)) {
     if (IsDetachedView(ref.Value())) {
       deferred_.Reject(Napi::Error::New(env, std::format("buffer argument: {}", kDetachedArgumentMessage)).Value());
       return;
@@ -583,7 +598,7 @@ void FFIFunction::PreparedCall::Complete(Napi::Env env, bool open_scope) {
 }
 
 void FFIFunction::CallWorker::Execute() {
-  // *** WORKER THREAD - Nessun accesso a V8! ***
+  // *** THREAD DEL WORKER - Nessun accesso a V8! ***
   call_.Run(false);
   if (call_.Failed()) {
     SetError(call_.FailureMessage());
@@ -595,6 +610,10 @@ void FFIFunction::CallWorker::OnOK() {
 }
 
 void FFIFunction::CallWorker::OnError(const Napi::Error& error) {
+  if (call_.Fault().code != 0) {
+    call_.Reject(ForeignFaultError(Env(), call_.Fault()).Value());
+    return;
+  }
   call_.Reject(error.Value());
 }
 

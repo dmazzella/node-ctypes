@@ -2,6 +2,7 @@
 
 #include "addon.h"
 #include "call_abi.h"
+#include "foreign_fault.h"
 #include "frame_call.h"
 #include "layout.h"
 #include "libffi_call.h"
@@ -24,9 +25,12 @@ static constexpr size_t SMALL_STRING_BUFFER = 1024;                 // Stack buf
 // Valore restituito da libffi o da un fixed invoker: byte grezzi, letti con
 // LoadAs<T> (leggere un membro non attivo di una union è indefinito in C++).
 // Ogni invoker usa lo slot AbiWord, con i tipi interi piu' stretti estesi.
+// Contiene anche un long double (16 byte su Linux x86-64 e AArch64).
 struct ReturnValue {
-  alignas(8) std::array<std::byte, 8> bytes{};
+  alignas(
+    std::max<size_t>(8, alignof(long double))) std::array<std::byte, std::max<size_t>(8, sizeof(long double))> bytes{};
 };
+static_assert(sizeof(ReturnValue) >= sizeof(AbiWord) && sizeof(ReturnValue) >= sizeof(long double));
 
 // Firme concrete dedotte o variadiche, con CIF/plan libffi lazy.
 struct ExtraCallCache : LibffiExtraCallState {
@@ -35,6 +39,10 @@ struct ExtraCallCache : LibffiExtraCallState {
   size_t extra_count = 0;
   std::array<CType, kMaxSimpleArgs> extra_types{};  // Tipi degli argomenti extra (inline fino a kMaxSimpleArgs)
   std::vector<CType> extra_types_overflow;          // Usato solo oltre kMaxSimpleArgs argomenti extra
+  // Layout delle strutture passate per valore oltre gli argtypes, per
+  // posizione extra (nullptr per gli altri argomenti); vuoto senza strutture.
+  // Fa parte della firma: due classi con lo stesso CType non condividono il CIF.
+  std::vector<std::shared_ptr<StructInfo>> extra_structs;
   bool valid = false;
   // Chiamate in corso che usano la firma: una chiamata rientrante (da un
   // callback) non può ricostruire lo slot mentre la chiamata esterna lo usa.
@@ -52,14 +60,14 @@ struct ExtraCallCache : LibffiExtraCallState {
 // conservata tra le chiamate); una chiamata rientrante usa il proprio.
 struct CallScratch {
   std::vector<char> strings;                             // stringhe oltre il buffer inline
-  std::vector<std::pair<size_t, size_t>> string_fixups;  // (slot, offset in strings)
+  std::vector<std::pair<size_t, size_t>> string_fixups;  // (slot, offset dentro strings)
   std::vector<uint8_t> arg_storage;                      // slot oltre MAX_INLINE_ARGS
   std::vector<void*> arg_values;
   std::vector<std::vector<uint8_t>> large_args;  // struct/array > ARG_SLOT_SIZE
   std::vector<uint8_t> return_buffer;            // struct/array > sizeof(ReturnValue)
 
   void Reset() {
-    // CallContext counts used bytes; keep initialized storage to avoid zeroing it again.
+    // CallContext conta i byte usati; lo storage resta inizializzato per non azzerarlo di nuovo.
     if (strings.capacity() > 10 * 1024 * 1024) {
       strings.clear();
       strings.shrink_to_fit();
@@ -74,6 +82,61 @@ struct CallScratch {
 struct VariadicValue {
   CType type;
   Napi::Value value;
+};
+
+// Strutture e union passate per valore oltre gli argtypes (_setStructExtras),
+// come StructUnionType_paramfunc di CPython: il layout per posizione extra,
+// nullptr per gli altri argomenti, senza nullptr finali.
+using StructExtras = std::vector<std::shared_ptr<StructInfo>>;
+
+// Tipi C degli argomenti extra dichiarati dal wrapper JS (_setTypedExtras):
+// per un'istanza SimpleCData oltre gli argtypes il JavaScript passa il valore C
+// come primitivo e il suo tipo C, già promosso come un argomento variadico del
+// C, 5 bit per posizione extra. CTYPES_VOID: tipo dedotto dal valore
+// (InferVariadic), come senza il codice.
+struct TypedExtras {
+  static constexpr size_t kBits = 5;
+  static constexpr size_t kMaxPositions = 10;
+  uint64_t code = 0;
+  // Dalla funzione d'ingresso (ConvertEntryExtras): i valori C nella memoria
+  // condivisa del convertitore JS, 8 byte per posizione extra, invece degli
+  // argomenti JS. nullptr: il valore è l'argomento JS (un primitivo).
+  const std::byte* bits = nullptr;
+  // Layout delle strutture extra della chiamata (vedi StructExtras), posseduti
+  // dall'ingresso che li ha presi; nullptr senza strutture extra.
+  const StructExtras* structs = nullptr;
+
+  // Le strutture extra, limitate agli `count` argomenti extra della chiamata.
+  [[nodiscard]] std::span<const std::shared_ptr<StructInfo>> Structs(size_t count) const noexcept {
+    if (structs == nullptr) {
+      return {};
+    }
+    return std::span(*structs).first(std::min(count, structs->size()));
+  }
+
+  // Il layout della struttura extra in `extra_index`, nullptr per gli altri argomenti.
+  [[nodiscard]] const StructInfo* StructAt(size_t extra_index) const noexcept {
+    return structs != nullptr && extra_index < structs->size() ? (*structs)[extra_index].get() : nullptr;
+  }
+
+  [[nodiscard]] constexpr CType At(size_t extra_index) const noexcept {
+    if (code == 0 || extra_index >= kMaxPositions) {
+      return CType::CTYPES_VOID;
+    }
+    const auto type = static_cast<CType>((code >> (kBits * extra_index)) & ((1u << kBits) - 1));
+    switch (type) {
+      case CType::CTYPES_INT32:
+      case CType::CTYPES_UINT32:
+      case CType::CTYPES_INT64:
+      case CType::CTYPES_UINT64:
+      case CType::CTYPES_SIZE_T:
+      case CType::CTYPES_SSIZE_T:
+      case CType::CTYPES_DOUBLE:
+        return type;
+      default:
+        return CType::CTYPES_VOID;
+    }
+  }
 };
 
 // Valori di sistema di errno / GetLastError() salvati prima di una chiamata
@@ -123,7 +186,7 @@ concept ArgumentList =
   std::same_as<T, Napi::CallbackInfo> || std::same_as<T, FunctionArguments> || std::same_as<T, RawArguments>;
 
 #if defined(_MSC_VER)
-// The inline return/string buffers require alignas(16); class padding is intentional.
+// I buffer inline di ritorno e stringhe richiedono alignas(16); il padding della classe è voluto.
 #pragma warning(push)
 #pragma warning(disable : 4324)
 #endif
@@ -157,7 +220,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   //   1. MarshalArguments      — loop di marshalling per-argomento
   //   2. SelectReturnPtr       — gestisce il return buffer per struct/array grandi
   //   3. CaptureErrorState     — snapshot di errno/GetLastError post-ffi_call
-  //   4. FinalizeCall          — convert return + errcheck
+  //   4. FinalizeCall          — conversione del ritorno + errcheck
   // La selezione della firma extra resta nel frame della chiamata per
   // mantenere vivi gli array SBO dei tipi e dei valori dedotti.
   // ==========================================================================
@@ -175,6 +238,8 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
     // su stack o heap nel frame di Call()). Valido solo se need_reprep.
     const CType* extra_types_ptr = nullptr;
     const Napi::Value* extra_values = nullptr;
+    // Layout delle strutture extra (dello slot della firma), per posizione extra.
+    std::span<const std::shared_ptr<StructInfo>> extra_structs{};
     uint8_t* arg_storage = nullptr;
     void** arg_values = nullptr;
     void* return_ptr = nullptr;
@@ -195,11 +260,11 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   Napi::Value GetAddress(const Napi::CallbackInfo& info);
   Napi::Value SetErrcheck(const Napi::CallbackInfo& info);
 
-  // Static helpers shared between sync Call() and async CallWorker
-  [[nodiscard]] static CType InferTypeFromJS(const Napi::Value& val);
+  // Helper statici condivisi tra Call() sincrona e le chiamate asincrone
+  [[nodiscard]] static CType InferTypeFromJS(const Napi::Value& val, size_t arg_index = 0);
   [[nodiscard]] static CType VariadicNumberType(double d);
   // Tipo e valore di un argomento oltre gli argtypes.
-  [[nodiscard]] static VariadicValue InferVariadic(const Napi::Value& val);
+  [[nodiscard]] static VariadicValue InferVariadic(const Napi::Value& val, size_t arg_index = 0);
   [[nodiscard]] static Napi::Value ConvertReturn(Napi::Env env,
                                                  void* return_data,
                                                  CType type,
@@ -222,35 +287,40 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   // eseguito dopo modifica l'originale (un Buffer per c_char). La memoria
   // passata per indirizzo (Buffer per un intero a 64 bit) resta il valore originale.
   [[nodiscard]] static Napi::Value CheckArgument(Napi::Env env, size_t index, CType type, const Napi::Value& val);
-  [[nodiscard]] static bool MarshalStructArg(Napi::Env env,
-                                             const Napi::Value& val,
-                                             size_t arg_index,
-                                             const std::shared_ptr<StructInfo>& struct_info,
-                                             uint8_t* slot,
-                                             void** arg_value_ptr,
-                                             std::vector<std::vector<uint8_t>>& large_buffers,
-                                             std::vector<size_t>* large_indices,
-                                             std::vector<Napi::ObjectReference>* owners = nullptr);
-  [[nodiscard]] static bool MarshalArrayArg(Napi::Env env,
-                                            const Napi::Value& val,
-                                            size_t arg_index,
-                                            const std::shared_ptr<ArrayInfo>& array_info,
-                                            uint8_t* slot,
-                                            void** arg_value_ptr,
-                                            std::vector<std::vector<uint8_t>>& large_buffers,
-                                            std::vector<size_t>* large_indices,
-                                            std::vector<Napi::ObjectReference>* owners = nullptr);
+  static void MarshalStructArg(Napi::Env env,
+                               const Napi::Value& val,
+                               size_t arg_index,
+                               const std::shared_ptr<StructInfo>& struct_info,
+                               uint8_t* slot,
+                               void** arg_value_ptr,
+                               std::vector<std::vector<uint8_t>>& large_buffers,
+                               std::vector<size_t>* large_indices,
+                               std::vector<Napi::ObjectReference>* owners = nullptr,
+                               std::vector<Napi::ObjectReference>* copied = nullptr);
+  static void MarshalArrayArg(Napi::Env env,
+                              const Napi::Value& val,
+                              size_t arg_index,
+                              const std::shared_ptr<ArrayInfo>& array_info,
+                              uint8_t* slot,
+                              void** arg_value_ptr,
+                              std::vector<std::vector<uint8_t>>& large_buffers,
+                              std::vector<size_t>* large_indices,
+                              std::vector<Napi::ObjectReference>* owners = nullptr);
 
  private:
   using FixedInvoker = void (*)(void* fn, void** args, void* ret);
 
   bool PrepareCall(Napi::Env env);
   void PrepareFFITypes();
-  bool PrepareFFI(Napi::Env env);
-  bool PrepareAsyncFFI(Napi::Env env, size_t argc, std::span<const CType> extra_types, LibffiAsyncCallState& state);
+  [[nodiscard]] bool PrepareFFI(Napi::Env env);
+  [[nodiscard]] bool PrepareAsyncFFI(Napi::Env env,
+                                     size_t argc,
+                                     std::span<const CType> extra_types,
+                                     std::span<const std::shared_ptr<StructInfo>> extra_structs,
+                                     LibffiAsyncCallState& state);
 
-  // Entry point of the per-instance `call` function: the FFIFunction* is the
-  // function's N-API data, so the hot path skips the napi_unwrap of InstanceMethod.
+  // Ingresso della funzione `call` propria dell'istanza: l'FFIFunction* è il
+  // dato N-API della funzione, quindi il percorso caldo evita il napi_unwrap di InstanceMethod.
   // Capacità iniziale secondo la firma: 2, 4, 8, 16 o 32 (kMaxSimpleArgs) slot.
   // napi_get_cb_info scrive undefined negli slot oltre argc.
   template <size_t Capacity>
@@ -268,12 +338,32 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   template <size_t Capacity>
   static napi_value ScalarFrameEntry(napi_env env, napi_callback_info info);
   static napi_value UnaryStringEntry(napi_env env, napi_callback_info info);
+  // VerifiedView: `_callView` del wrapper JS, che ha appena letto byteLength
+  // diverso da zero (vedi napi_fast::TryVerifiedViewData); altrimenti `call`.
+  template <bool VerifiedView>
   static napi_value UnaryPointerCall(napi_env env, napi_callback_info info);
   static napi_value DirectPointerCall(napi_env env, napi_callback_info info);
+  // Percorso generico di UnaryPointerCall e DirectPointerCall, con gli
+  // argomenti extra già presi (TakeTypedExtras): SimpleCall o CallFromInfo.
+  napi_value PointerCallFallback(napi_env env,
+                                 napi_callback_info info,
+                                 std::span<napi_value> args,
+                                 size_t argc,
+                                 TypedExtras typed);
+  // UnaryPointerCall con argomenti extra in attesa: li prende e passa a PointerCallFallback.
+  CTYPES_NOINLINE napi_value PendingPointerCall(napi_env env,
+                                                napi_callback_info info,
+                                                std::span<napi_value> args,
+                                                size_t argc);
+  // Come PointerCallFallback, per una chiamata con strutture extra
+  // (TypedExtras::structs): la sola istanza di SimpleCall che le converte,
+  // fuori linea, così le altre restano invariate.
+  CTYPES_NOINLINE napi_value
+  StructExtrasCall(napi_env env, napi_callback_info info, std::span<napi_value> args, size_t argc, TypedExtras typed);
   template <size_t Count>
   static napi_value MixedEntry(napi_env env, napi_callback_info info);
   napi_value CallEntryFallback(napi_env env, napi_callback_info info);
-  Napi::Value CallFromInfo(const Napi::CallbackInfo& info);
+  Napi::Value CallFromInfo(const Napi::CallbackInfo& info, TypedExtras typed = {});
   static Napi::Value FastCheckedCall(const Napi::CallbackInfo& info);
   void InstallFastCall(Napi::Env env);
   void SetupFixedCall();
@@ -290,30 +380,81 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   // Entry: dalla funzione d'ingresso, false anche per un oggetto o una
   // funzione, e allora *needs_js è true (il wrapper JS deve convertirlo).
   // Sempre espansa: con più chiamanti gcc ne farebbe una copia fuori linea
-  // (+10% sulle chiamate brevi).
-  template <ArgumentList Args, bool HasErrcheck = true, bool Entry = false>
+  // (+10% sulle chiamate brevi). WithStructExtras: converte anche le strutture
+  // extra di `typed` (solo da StructExtrasCall); senza, typed.structs è nullptr.
+  template <ArgumentList Args, bool HasErrcheck = true, bool Entry = false, bool WithStructExtras = false>
   [[nodiscard]] CTYPES_ALWAYS_INLINE bool SimpleCall(const Args& info,
                                                      Napi::Value& result,
                                                      const Napi::Function* errcheck,
-                                                     bool* needs_js = nullptr);
+                                                     bool* needs_js = nullptr,
+                                                     TypedExtras typed = {});
   template <ArgumentList Args, bool HasErrcheck>
   [[nodiscard]] CTYPES_NOINLINE bool TryExtraFrameCall(Napi::Env env,
                                                        const Args& info,
                                                        size_t argc,
                                                        size_t expected_argc,
                                                        Napi::Value& result,
-                                                       const Napi::Function* errcheck);
+                                                       const Napi::Function* errcheck,
+                                                       TypedExtras typed);
   // Copia una stringa lunga in scratch_.strings da heap_offset; std::nullopt
   // se il valore non è una stringa.
   [[nodiscard]] std::optional<size_t> CopyStringToScratch(const Napi::Value& val, size_t heap_offset);
+  // c_wchar_p di SimpleCall in inline_strings_ da string_offset (aggiornato);
+  // false se l'argomento richiede Call().
+  [[nodiscard]] bool InlineWideArgument(const Napi::Value& val, uint8_t* slot, size_t& string_offset);
   template <typename Args, bool HasErrcheck = true>
     requires(std::same_as<Args, Napi::CallbackInfo> || std::same_as<Args, FunctionArguments>)
-  Napi::Value InvokeCall(const Args& info, const Napi::Function* errcheck);
-  Napi::Value CallArguments(const FunctionArguments& info, const Napi::Function* errcheck);
+  Napi::Value InvokeCall(const Args& info, const Napi::Function* errcheck, TypedExtras typed = {});
+  Napi::Value CallArguments(const FunctionArguments& info, const Napi::Function* errcheck, TypedExtras typed = {});
   // Sul pool libuv, o sull'Executor di `call` (callOn).
   Napi::Value CallAsyncArguments(const FunctionArguments& info,
                                  const Napi::Function* errcheck,
-                                 const Napi::Object* call = nullptr);
+                                 const Napi::Object* call = nullptr,
+                                 TypedExtras typed = {});
+  // Il codice di _setTypedExtras e i layout di _setStructExtras valgono solo
+  // per la chiamata che il wrapper JS fa subito dopo: li prende (azzerandoli)
+  // ogni ingresso che riceve argomenti convertiti dal JavaScript, prima di
+  // qualunque codice JS. `structs` possiede i layout per tutta la chiamata
+  // (una chiamata rientrante prende i propri); quelli registrati
+  // (_registerStructExtras) restano della funzione. `argc`: gli argomenti
+  // convertiti ricevuti; uno stato per un altro numero di argomenti (una
+  // chiamata mai partita, es. lo spread oltre il limite dello stack) è scartato.
+  [[nodiscard]] TypedExtras TakeTypedExtras(std::unique_ptr<StructExtras>& structs, size_t argc) noexcept {
+    structs = std::move(pending_struct_extras_);
+    const StructExtras* const registered = std::exchange(pending_struct_set_, nullptr);
+    const uint64_t code = std::exchange(pending_typed_extras_, 0);
+    if (const size_t tag = std::exchange(pending_extras_argc_, kAnyExtrasArgc); tag != argc && tag != kAnyExtrasArgc)
+      [[unlikely]] {
+      structs.reset();
+      return {};
+    }
+    return {code, nullptr, structs != nullptr ? structs.get() : registered};
+  }
+  // Stato in attesa per una chiamata con `argc` argomenti: quello rimasto da
+  // una chiamata con un altro numero di argomenti è scartato.
+  void TagPendingExtras(size_t argc) noexcept {
+    if (pending_extras_argc_ != argc) {
+      pending_typed_extras_ = 0;
+      pending_struct_extras_.reset();
+      pending_struct_set_ = nullptr;
+      pending_extras_argc_ = argc;
+    }
+  }
+  static napi_value SetTypedExtras(napi_env env, napi_callback_info info);
+  // _setStructExtras(layouts): per posizione extra il StructType nativo di una
+  // struttura passata per valore, undefined per gli altri argomenti.
+  Napi::Value SetStructExtras(const Napi::CallbackInfo& info);
+  // _registerStructExtras(layouts): registra una volta i layout di
+  // _setStructExtras e ne restituisce l'indice, che _setTypedExtras(code,
+  // argc, indice) usa per ogni chiamata senza ricostruirli; -1 se la funzione
+  // ne ha già kMaxStructExtraSets (il wrapper JS usa allora _setStructExtras).
+  Napi::Value RegisterStructExtras(const Napi::CallbackInfo& info);
+  // Funzione d'ingresso: i valori C degli argomenti extra che sono istanze
+  // SimpleCData native, dal convertitore JS (CTypesAddon::entry_extras_converter),
+  // senza passare dal wrapper JS. std::nullopt: un argomento extra richiede il
+  // wrapper (altri oggetti, sottoclassi, oltre TypedExtras::kMaxPositions).
+  template <ArgumentList Args>
+  [[nodiscard]] std::optional<TypedExtras> ConvertEntryExtras(const Args& info, size_t argc, size_t expected_argc);
   [[nodiscard]] Napi::Function SnapshotErrcheck() const {
     return errcheck_callback_.IsEmpty() ? Napi::Function() : errcheck_callback_.Value();
   }
@@ -321,8 +462,10 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   // Un callback JS eseguito durante la chiamata può aver staccato un buffer
   // argomento: confronta l'epoch prima/dopo e solo allora controlla gli argomenti.
   [[nodiscard]] uint64_t CallbackEpoch() const noexcept { return addon_ != nullptr ? addon_->callback_epoch : 0; }
-  template <ArgumentList Args>
-  static void ThrowIfArgumentDetached(const Args& info);
+  // Gli argomenti per cui `by_value(i)` è falso: la memoria di una struttura o
+  // di un array per valore è copiata prima della chiamata.
+  template <ArgumentList Args, std::predicate<size_t> ByValue>
+  static void ThrowIfArgumentDetached(const Args& info, ByValue by_value);
   // Solo gli argomenti segnati in `memory` (bit i: argomento i), le viste e
   // gli ArrayBuffer passati a SimpleCall.
   template <ArgumentList Args>
@@ -347,10 +490,12 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
                                             size_t& out_argc,
                                             bool& out_is_variadic) const;
 
-  // Uno slot con la stessa firma, uno libero o, se sono tutti in uso, `fallback`.
+  // Uno slot con la stessa firma (tipi e layout delle strutture extra), uno
+  // libero o, se sono tutti in uso, `fallback`.
   [[nodiscard]] ExtraCallCache* AcquireExtraCall(size_t argc,
                                                  std::span<const CType> extra_types,
-                                                 std::optional<ExtraCallCache>& fallback);
+                                                 std::optional<ExtraCallCache>& fallback,
+                                                 std::span<const std::shared_ptr<StructInfo>> extra_structs = {});
   [[nodiscard]] bool PrepareExtraFFI(Napi::Env env, ExtraCallCache& entry);
 
  public:
@@ -386,6 +531,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
                  std::vector<std::pair<size_t, size_t>>&& string_fixups,
                  std::vector<std::pair<size_t, size_t>>&& wstring_fixups,
                  std::vector<Napi::ObjectReference>&& buffer_refs,
+                 size_t checked_refs,
                  LibffiAsyncCallState&& libffi,
                  std::vector<std::vector<uint8_t>>&& large_arg_buffers,
                  std::vector<size_t>&& large_arg_indices,
@@ -401,6 +547,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
     void Run(bool measure_duration = true) noexcept;
     [[nodiscard]] bool Failed() const noexcept { return failed_; }
     [[nodiscard]] const std::string& FailureMessage() const noexcept { return failure_; }
+    [[nodiscard]] const ForeignFault& Fault() const noexcept { return fault_; }
     // Funzione chiamata e durata della chiamata nativa (misurata da Run()):
     // l'Executor ne ricava quanto attendere in linea le chiamate successive.
     [[nodiscard]] const void* Function() const noexcept { return fn_ptr_; }
@@ -434,14 +581,17 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
     std::vector<std::pair<size_t, size_t>> string_fixups_;
     std::vector<std::pair<size_t, size_t>> wstring_fixups_;
     std::vector<Napi::ObjectReference> buffer_refs_;
-    std::vector<std::vector<uint8_t>> large_arg_buffers_;  // overflow for struct/array > ARG_SLOT_SIZE
-    std::vector<size_t> large_arg_indices_;                // which arg slots use large_arg_buffers_ (in order)
-    std::vector<uint8_t> return_buffer_;                   // for struct/array returns > kInlineReturnSize
-    void* return_ptr_;                                     // inline_return_storage_.data() o return_buffer_.data()
+    // I primi checked_refs_ riferimenti sono memoria usata in place, controllata in
+    // Complete(); gli altri (aggregati per valore, copiati) sono solo tenuti vivi.
+    size_t checked_refs_;
+    std::vector<std::vector<uint8_t>> large_arg_buffers_;  // overflow per struct/array > ARG_SLOT_SIZE
+    std::vector<size_t> large_arg_indices_;  // slot degli argomenti che usano large_arg_buffers_ (in ordine)
+    std::vector<uint8_t> return_buffer_;     // per ritorni struct/array > kInlineReturnSize
+    void* return_ptr_;                       // inline_return_storage_.data() o return_buffer_.data()
     Napi::Promise::Deferred deferred_;
     Napi::FunctionReference errcheck_ref_;
     bool result_handler_;
-    Napi::ObjectReference args_ref_;  // JS arguments, for errcheck(result, func, args)
+    Napi::ObjectReference args_ref_;  // argomenti JS, per errcheck(result, func, args)
     // use_last_error / use_errno: snapshot sul thread nativo subito dopo la chiamata.
     bool capture_last_error_;
     bool capture_errno_;
@@ -457,6 +607,8 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
     // Eccezione nativa durante Run(): la Promise viene rifiutata.
     bool failed_ = false;
     std::string failure_;
+    // Eccezione SEH della funzione chiamata (vedi ForeignFault).
+    ForeignFault fault_;
   };
 
  private:
@@ -464,7 +616,9 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   // (PreparedCall per Executor, o CallWorker con PreparedCall incorporata in
   // un'unica allocazione per callAsync).
   template <typename Target>
-  [[nodiscard]] std::unique_ptr<Target> PrepareAsyncCall(const FunctionArguments& info, const Napi::Function* errcheck);
+  [[nodiscard]] std::unique_ptr<Target> PrepareAsyncCall(const FunctionArguments& info,
+                                                         const Napi::Function* errcheck,
+                                                         TypedExtras typed);
 
   // Esegue una PreparedCall incorporata per valore su un worker del pool libuv
   // (callAsync): una sola allocazione heap per invocazione.
@@ -507,6 +661,28 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   // proprietà della funzione d'ingresso) e se ogni chiamata va a lui.
   Napi::FunctionReference entry_fallback_;
   bool entry_defer_ = false;
+  // Codice di _setTypedExtras per la prossima chiamata (vedi TakeTypedExtras).
+  uint64_t pending_typed_extras_ = 0;
+  // Layout di _setStructExtras per la prossima chiamata (vedi TakeTypedExtras).
+  std::unique_ptr<StructExtras> pending_struct_extras_;
+  // Layout registrati con _registerStructExtras, per indice: mai rimossi né
+  // modificati, quindi un puntatore a uno di essi resta valido finché la
+  // funzione esiste. pending_struct_set_: quello scelto da _setTypedExtras per
+  // la prossima chiamata (vedi TakeTypedExtras).
+  static constexpr size_t kMaxStructExtraSets = 8;
+  std::vector<std::unique_ptr<const StructExtras>> struct_extra_sets_;
+  const StructExtras* pending_struct_set_ = nullptr;
+  // Argomenti convertiti della chiamata a cui appartiene lo stato in attesa
+  // (secondo argomento dei setter); kAnyExtrasArgc: qualunque.
+  static constexpr size_t kAnyExtrasArgc = SIZE_MAX;
+  size_t pending_extras_argc_ = kAnyExtrasArgc;
+  // Funzione d'ingresso: chiamate con extra oggetto che vanno subito al wrapper
+  // JS senza il convertitore, dopo che il convertitore ha rifiutato un extra
+  // (Buffer, array, byref...). La finestra raddoppia a ogni rifiuto
+  // consecutivo e si azzera al primo successo: solo prestazioni, i due
+  // percorsi danno lo stesso risultato.
+  uint16_t entry_convert_skip_ = 0;
+  uint16_t entry_convert_window_ = 0;
 
   // Tipi
   CType return_type_;
@@ -539,15 +715,17 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
 
   // ============================================================
   // Cache delle firme concrete con argomenti oltre gli argtypes
+  // Allocata pigramente alla prima chiamata variadica/extra (~5 KB risparmiati
+  // per ogni funzione non variadica).
   // ============================================================
-  std::array<ExtraCallCache, MAX_CACHED_EXTRA_CALLS> extra_call_cache_;
+  std::unique_ptr<std::array<ExtraCallCache, MAX_CACHED_EXTRA_CALLS>> extra_call_cache_;
   ExtraCallCache* last_extra_cache_ = nullptr;  // Ultimo slot usato (lookup O(1) sul caso monomorfico)
-  size_t next_cache_slot_;                      // Round-robin replacement
+  size_t next_cache_slot_;                      // Sostituzione round-robin
 
   // ============================================================
-  // Error checking callback (Python ctypes errcheck)
+  // Callback di controllo degli errori (errcheck di Python ctypes)
   // ============================================================
-  Napi::FunctionReference errcheck_callback_;  // weak; the environment's JS WeakMap owns the callback
+  Napi::FunctionReference errcheck_callback_;  // debole: il callback appartiene alla WeakMap JS dell'environment
 
   // Helper per applicare errcheck callback
   Napi::Value ApplyErrcheck(Napi::Env env,
@@ -576,8 +754,8 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   uint32_t last_error_;  // DWORD-like (unsigned), parity Win32
   int last_errno_;       // errno è int in POSIX
 
-  // Cached addon pointer (avoid GetInstanceData<>() map lookup on every call).
-  // CTypesAddon lives in env instance data; lifetime >= this object's lifetime.
+  // Puntatore all'addon in cache (evita la ricerca di GetInstanceData<>() a ogni chiamata).
+  // CTypesAddon vive nei dati d'istanza dell'environment, più a lungo di questo oggetto.
   CTypesAddon* addon_;
   // Sul thread JS: al massimo una firma corta inattiva, mai prestata a due chiamate.
   std::unique_ptr<LibffiAsyncSignature> idle_async_signature_;

@@ -559,6 +559,18 @@ class TestAsParameterFromParam(unittest.TestCase):
                 f("x")
             self.assertEqual(str(cm.exception), "argument 1: ValueError: no strings")
 
+    def test_from_param_returning_base_class_conversion(self):
+        class Doubled(c_int32):
+            @classmethod
+            def from_param(cls, value):
+                return c_int32.from_param(value * 2)
+
+        library = ctypes.CDLL(LIBC)
+        abs_ = library.abs
+        abs_.argtypes = [Doubled]
+        abs_.restype = c_int32
+        self.assertEqual(abs_(-21), 42)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -280,14 +280,17 @@ try {
     8,
   );
 
+  // Without argtypes, CPython ctypes converts only integers (to C int): a double must be
+  // passed as a c_double instance. The instance is created once, outside the timed call.
   const inferredArgs = [7, 1.5, 3];
+  const inferredCArgs = [7, new c.c_double(1.5), 3];
   const inferred = lib.func("fixture_inferred_mixed", c.c_double, []);
   const otherInferred = other.getFunction("fixture_inferred_mixed", { return: "f64", arguments: ["i32", "f64", "i32"] });
   add(
     "inferred mixed (without argtypes)",
     "Inferred calls",
     "number",
-    () => inferred(...inferredArgs),
+    () => inferred(...inferredCArgs),
     () => otherInferred(...inferredArgs),
     322,
   );
@@ -313,7 +316,7 @@ try {
       "Wide i64 values return BigInt in both APIs. Callback registration is outside the timed loop.",
       "The i32 C-loop row performs 64 completed callbacks inside one native invocation. Times are ns/op per 64-callback batch, not per callback.",
       "The thread-safe callback row measures node-ctypes host-thread dispatch against a node:ffi callback on the same thread, not cross-thread handoff.",
-      "Inferred rows omit node-ctypes argtypes, while node:ffi uses an explicit fixed signature for the same C function; node:ffi does not infer the argument types.",
+      "Inferred rows omit node-ctypes argtypes, while node:ffi uses an explicit fixed signature for the same C function; node:ffi does not infer the argument types. The node-ctypes double is a c_double instance created once, as CPython requires.",
     ],
     unsupported: ["aggregate arguments/results and callbacks, variadic signatures and async calls: no equivalent documented node:ffi API.", "Variadic functions are not emulated with fixed signatures."],
   });

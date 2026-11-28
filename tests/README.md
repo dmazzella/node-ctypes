@@ -8,6 +8,7 @@ cpython_parity/
   calls/
   lifetime/
   platform/
+  stdlib/
 node_specific/
 python_specific/
 fixtures/
@@ -17,7 +18,8 @@ check_parity.js
 ```
 
 - [cpython_parity/](./cpython_parity/) contains neighboring Python/JavaScript
-  pairs for public contracts, grouped by domain.
+  pairs for public contracts, grouped by domain;
+  [stdlib/](#cpython-stdlib-suites) ports CPython's own `test_ctypes` suites.
 - [node_specific/](./node_specific/) retains additional Node API paths,
   functional definitions, Buffer/TypedArray representations, async scheduling,
   weak caches, resource release and V8 collection checks.
@@ -30,6 +32,40 @@ check_parity.js
   system function with a coincidentally similar register layout.
 - [types/](./types/) checks declarations. [benchmarks/](./benchmarks/README.md)
   measures performance separately from correctness.
+
+## CPython stdlib suites
+
+[cpython_parity/stdlib/](./cpython_parity/stdlib/) ports the CPython 3.14
+`Lib/test/test_ctypes` suites, adapted from the Personal rework of
+node-ctypes: the 49 applicable modules of the 58 upstream `test_*.py`, one
+`test_<module>` pair per upstream module. Six pairs are named
+`test_stdlib_<module>` because a domain pair already uses the name:
+`test_stdlib_arrays`, `test_stdlib_as_parameter`, `test_stdlib_callbacks`,
+`test_stdlib_functions`, `test_stdlib_pointers` and `test_stdlib_wintypes`.
+The other 9 upstream suites test CPython internals and are not ported:
+`test_c_simple_type_meta` (Python metaclasses), `test_internals`,
+`test_objects` and `test_refcounts` (`sys.getrefcount` and the internal
+`_objects`), `test_macholib` (macOS `ctypes.macholib`), `test_pep3118`
+(PEP 3118 `memoryview` format strings), `test_pickling` (`pickle`),
+`test_python_api` (`ctypes.pythonapi` / `py_object`) and
+`test_win32_com_foreign_func` (CPython COM foreign functions and
+`COMError`).
+
+Their native entry points are the `_ctypes_test` exports of the shared
+fixture (`ctypes_test_generated.h` holds the generated-structure vectors).
+The Python twins stay the upstream assertions. The JS twins follow the
+language adaptations below; where a JS case asserts a documented
+node-ctypes convention instead of the CPython value (a `bytes` result read
+as a JS string, a `create_unicode_buffer()` length in bytes, …), a comment
+on the case cites the section it follows
+(``// `bytes` results are JS strings (guides/python.md#differences).``).
+
+A case that fails on a known gap carries `{ todo: "<ID>: <reason>" }`, where
+the ID is `M-…` for a missing CPython API and `D-…` for a divergence to fix.
+It still runs against both runtimes, and check_parity.js lists it by ID
+("Tracked gaps") instead of comparing it as a skip. Remove the option with
+the fix; any other literal `todo` is still a one-sided skip. There are no
+tracked gaps at present.
 
 ## Paired contracts
 
@@ -50,6 +86,11 @@ describe("TestExample", function () {
 });
 ```
 
+Put each case in the `test_<topic>` pair of its domain (`calls/test_paramflags`,
+`pointers/test_from_param`, ...), also for regression guards of a fix. File,
+class and method names describe the behavior they check; never name them after
+a review round, an issue cluster or an item ID.
+
 Use literal case IDs. Put input matrices inside named cases rather than
 generating test names. Keep inputs, actual C entry points, signatures, side
 effects, rejection cases and getter order/counts aligned.
@@ -57,9 +98,21 @@ effects, rejection cases and getter order/counts aligned.
 [check_parity.js](./check_parity.js) uses the existing TypeScript parser and
 Python's `ast` to reject missing file partners, missing Python package markers,
 duplicate or one-sided class/method IDs, invalid syntax and Node-only shortcuts
-in the canonical suites. Matching IDs are a structural guard, **not proof that
+in the canonical suites. It also rejects a case skipped unconditionally on one
+side only (`it.skip`, a literal `{ skip }`/`{ todo }` option or a top-level
+`context.skip()` against `@unittest.skip`, a top-level `self.skipTest()` or
+`raise SkipTest`; platform/version conditions are not compared), Python
+`test_*` methods defined conditionally inside a class body (use a skip
+decorator) and Python classes with test methods that do not inherit
+`unittest.TestCase`. Matching IDs are a structural guard, **not proof that
 the assertions mean the same thing**. Both suites must execute against their
 real runtimes.
+
+Python `ValueError` and `IndexError` raised by ctypes map to `RangeError` in
+JavaScript; other exception names are the same. A case whose behavior is a
+divergence documented in [Python ctypes parity](../guides/python.md#differences)
+stays in `node_specific/` with a comment, instead of a pair that asserts
+different values on the two sides.
 
 Establish the CPython result before correcting Node. A verified divergence
 needs a regression case and a producer fix, not a new skip or TODO. Preserve
@@ -78,33 +131,37 @@ Prefer the shared API:
 - `pointer`, `byref`, `cast`, `addressof`, `sizeof`, `alignment`, `from_buffer`,
   `from_buffer_copy`, `from_address` and `in_dll`.
 
-Keep `struct()`, `union()`, `array()`, `CDLL.func()`, `callAsync()` and inspection
-of private `_buffer`/`_structDef` metadata outside parity. Cleanup of a Node-owned
+Keep `struct()`, `union()`, `array()`, `CDLL.func()`, `callAsync()`, `callOn()` and
+inspection of private `_buffer`/`_structDef` metadata outside parity. `.create()`
+(of a `POINTER(T)`, array or aggregate type), `fromBuffer()` and `fromAddress()`
+are Node extensions too: use `POINTER(T)()`, `POINTER(T)(obj)`, `ARRAY(T, n)()`
+and `cast(address, POINTER(T))` in pairs. The guard rejects these calls,
+including element access such as `fn["callAsync"]`. Cleanup of a Node-owned
 handle is allowed; testing its Node-only release semantics belongs in the
 Node-specific suite.
 
 Required language adaptations are explicit:
 
-| Python                             | JavaScript                                         |
-| ---------------------------------- | -------------------------------------------------- |
-| `T(value)` for a C-data class      | `new T(value)`                                     |
-| `(T * n)(...)`                     | `ARRAY(T, n)(...)`                                 |
-| tuples                             | arrays                                             |
-| keyword arguments                  | named argument objects                             |
-| arbitrary-precision integers       | numbers or BigInt, without loss of precision       |
-| byte storage                       | Buffer                                             |
-| `None` pointer input / void result | `null` / `undefined`                               |
-| `POINTER(T)()`                     | `POINTER(T).create()`                              |
-| `bool(pointer)`                    | `!pointer.isNull`, or a NULL-result check          |
-| `type(pointer)`                    | the pointer's `_pointerType` descriptor            |
-| `T.field.offset`                   | `T.fields.find(f => f.name === "field").offset`    |
-| `del fn.errcheck`                  | `fn.errcheck = null`                               |
-| `argtypes = None`                  | `argtypes = null`, represented as an empty JS list |
-| array slicing / negative indexing  | `slice` / `at`                                     |
+| Python                             | JavaScript                                                               |
+| ---------------------------------- | ------------------------------------------------------------------------ |
+| `T(value)` for a C-data class      | `new T(value)`                                                           |
+| `(T * n)(...)`                     | `ARRAY(T, n)(...)`                                                       |
+| tuples                             | arrays                                                                   |
+| keyword arguments                  | named argument objects                                                   |
+| arbitrary-precision integers       | numbers or BigInt, without loss of precision                             |
+| byte storage                       | Buffer                                                                   |
+| `None` pointer input / void result | `null` / `undefined`                                                     |
+| `POINTER(T)()`                     | `POINTER(T)()`                                                           |
+| `bool(pointer)`                    | `!pointer.isNull`, or a NULL-result check                                |
+| `type(pointer)`                    | `pointer.constructor` (`POINTER(T)`)                                     |
+| `T.field.offset`                   | `T.field.offset` (`T.fields` for names that clash with JS class members) |
+| `lib[name]`                        | `lib.__getitem__(name)`                                                  |
+| `del fn.errcheck`                  | `fn.errcheck = null`                                                     |
+| `argtypes = None`                  | `argtypes = null`, represented as an empty JS list                       |
+| array slicing / negative indexing  | `slice` / `at`                                                           |
 
 Byte-valued character results and UTF-8 `c_char_p` text use the documented JS
-string representation. Explicitly sized `string_at` preserves raw bytes as a
-Latin1 string; `Buffer.from(result, "latin1")` recovers the exact byte sequence.
+string representation. `string_at` preserves raw bytes as a Latin1 string; `Buffer.from(result, "latin1")` recovers the exact byte sequence.
 The small `bytes(value)` helper in [_support.js](./cpython_parity/_support.js)
 implements Python's raw C-data byte observation through public memory APIs.
 C-string Buffer inputs must have valid terminators.
@@ -216,7 +273,7 @@ native storage widths: `c_long` and `c_ulong` always produce `BigInt`, including
 32-bit C longs on Windows. Their 32-bit boundary values are exercised on every
 host, with 64-bit extremes added only when the native type supports them.
 
-The libffi submodule is at the v3.8.1 tag. The stack-tag probe and the
+The libffi submodule is at the v3.8.2 tag. The stack-tag probe and the
 large-aggregate dereferencing variants after a narrow stack scalar run on every
 target, Darwin ARM64 included, and a 16-aligned aggregate is passed after an
 odd number of stack slots.
@@ -240,10 +297,12 @@ Keep the final ordinary build direct-enabled. Run TypeScript declarations,
 Python reference parity and TypeDoc validation using the commands above.
 Native CI is still required to certify other operating systems/architectures.
 
-On Windows ARM64, a 32-byte HFA argument containing four doubles in a variadic
-call triggers an upstream libffi access violation. Its regression is temporarily
-skipped only on Windows ARM64; other targets retain the full sync/async test.
-Native calling behavior and the vendored libffi are unchanged.
+On Windows ARM64 the tests that call a variadic C function with floating-point
+arguments beyond `argtypes` are skipped (`SKIP_WINDOWS_ARM64_VARIADIC_FP` in
+[cpython_parity/\_support.js](./cpython_parity/_support.js) and
+[\_support.py](./cpython_parity/_support.py)): as CPython on Windows, node-ctypes
+prepares extra arguments with `ffi_prep_cif`, so a variadic callee does not find
+them. Other targets retain the full sync/async tests.
 
 [benchmark_koffi.js](./benchmarks/benchmark_koffi.js) retains the matched
 scalar/CFUNCTYPE, narrow GP/FP stack, struct/HFA/large-value, inferred/variadic
@@ -265,3 +324,10 @@ Aggregate values/callbacks, true variadic signatures and async calls remain
 not compared rather than emulated. For example,
 `npm run bench:ffi -- --filter "narrow,C-loop,inferred" --output node-ffi.json`
 selects the stack, C-loop and inferred workloads with the same sampling rules.
+
+[benchmark_js_paths.js](./benchmarks/benchmark_js_paths.js) times the node-ctypes
+JavaScript layer (pointers, arrays, struct()/union() fields, errcheck, HRESULT,
+use_errno, SimpleCData and pointer arguments, callbacks with POINTER arguments).
+Decide on a change with [ab_js_paths.js](./benchmarks/ab_js_paths.js), which
+compares two builds in fresh process pairs in both orders; see the
+[benchmarks README](./benchmarks/README.md#javascript-hot-paths-and-ab-comparisons).

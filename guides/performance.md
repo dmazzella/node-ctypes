@@ -150,22 +150,22 @@ callee, and leave its contents unchanged until every call using it has settled.
 
 ![Async calls (scheduling included): node-ctypes and Koffi times](images/koffi-async-calls.svg)
 
-| Case                                         | node-ctypes (ns) | Koffi (ns) | Ratio |
-| -------------------------------------------- | ---------------: | ---------: | ----: |
-| async HFA double4 return (1 in flight)       |             7209 |       6266 | 1.15x |
-| async HFA double4 return (8 in flight)       |             3049 |       2990 | 1.02x |
-| async HFA double4 argument (1 in flight)     |             7051 |       6230 | 1.13x |
-| async HFA double4 argument (8 in flight)     |             3070 |       2923 | 1.05x |
-| async thread-safe callback i32 (1 in flight) |            13672 |      12624 | 1.08x |
-| async thread-safe callback i32 (8 in flight) |             5358 |       5243 | 1.02x |
-| async inferred mixed (1 in flight)           |             6521 |       5993 | 1.09x |
-| async inferred mixed (8 in flight)           |             3029 |       2922 | 1.04x |
-| async i32 (1 in flight)                      |             6144 |       5982 | 1.03x |
-| async i32 (8 in flight)                      |             2867 |       2851 | 1.01x |
-| async double5 return (1 in flight)           |             7334 |       6432 | 1.14x |
-| async double5 return (8 in flight)           |             3054 |       3018 | 1.01x |
-| async double5 argument (1 in flight)         |             7041 |       6301 | 1.12x |
-| async double5 argument (8 in flight)         |             3115 |       2939 | 1.06x |
+| Case                                         | node-ctypes (ns) | Koffi (ns) |   Ratio |
+| -------------------------------------------- | ---------------: | ---------: | ------: |
+| async HFA double4 return (1 in flight)       |             7209 |       6266 |   1.15x |
+| async HFA double4 return (8 in flight)       |             3049 |       2990 |   1.02x |
+| async HFA double4 argument (1 in flight)     |             7051 |       6230 |   1.13x |
+| async HFA double4 argument (8 in flight)     |             3070 |       2923 |   1.05x |
+| async thread-safe callback i32 (1 in flight) |            13672 |      12624 |   1.08x |
+| async thread-safe callback i32 (8 in flight) |             5358 |       5243 |   1.02x |
+| async inferred mixed (1 in flight)           |          48112 ¹ |    44257 ¹ | 1.09x ¹ |
+| async inferred mixed (8 in flight)           |           6698 ¹ |     6319 ¹ | 1.06x ¹ |
+| async i32 (1 in flight)                      |             6144 |       5982 |   1.03x |
+| async i32 (8 in flight)                      |             2867 |       2851 |   1.01x |
+| async double5 return (1 in flight)           |             7334 |       6432 |   1.14x |
+| async double5 return (8 in flight)           |             3054 |       3018 |   1.01x |
+| async double5 argument (1 in flight)         |             7041 |       6301 |   1.12x |
+| async double5 argument (8 in flight)         |             3115 |       2939 |   1.06x |
 
 ### Memory access
 
@@ -197,21 +197,34 @@ callee, and leave its contents unchanged until every call using it has settled.
 
 ![Variadic calls: node-ctypes and Koffi times](images/koffi-variadic-calls.svg)
 
-| Case                         | node-ctypes (ns) | Koffi (ns) | Ratio |
-| ---------------------------- | ---------------: | ---------: | ----: |
-| variadic sum (3 integers)    |            77.70 |      89.85 | 0.86x |
-| variadic doubles (10 values) |           110.35 |     274.79 | 0.40x |
+| Case                         | node-ctypes (ns) | Koffi (ns) |   Ratio |
+| ---------------------------- | ---------------: | ---------: | ------: |
+| variadic sum (3 integers)    |            77.70 |      89.85 |   0.86x |
+| variadic doubles (10 values) |         375.65 ¹ |   327.87 ¹ | 1.15x ¹ |
 
 ### Inferred calls
 
 ![Inferred calls: node-ctypes and Koffi times](images/koffi-inferred-calls.svg)
 
-| Case                              | node-ctypes (ns) | Koffi (ns) | Ratio |
-| --------------------------------- | ---------------: | ---------: | ----: |
-| inferred mixed (without argtypes) |            52.81 |      41.21 | 1.28x |
-| declared mixed (argtypes control) |            38.92 |      41.14 | 0.95x |
-| inferred stack (10 integers)      |            88.18 |      57.64 | 1.53x |
-| declared stack (argtypes control) |            68.75 |      57.58 | 1.19x |
+| Case                              | node-ctypes (ns) | Koffi (ns) |   Ratio |
+| --------------------------------- | ---------------: | ---------: | ------: |
+| inferred mixed (without argtypes) |         191.52 ¹ |    59.52 ¹ | 3.22x ¹ |
+| declared mixed (argtypes control) |            38.92 |      41.14 |   0.95x |
+| inferred stack (10 integers)      |            88.18 |      57.64 |   1.53x |
+| declared stack (argtypes control) |            68.75 |      57.58 |   1.19x |
+
+¹ Measured after the CPython alignment in the
+[Unreleased](../CHANGELOG.md#unreleased) changes, on a different machine:
+2026-11-26, native ARM64 Linux under WSL 1 on Windows ARM64, Node.js 26.13.1,
+Koffi 3.3.8, external buffers. Both columns and the ratio come from that run:
+compare its ratio, not its times, with the other rows. Without `argtypes`,
+and for variadic extras, a JavaScript number is now a C `int` as in CPython,
+so these rows pass each double as a `c_double` instance created once outside
+the timed call; the 2.15.5 values (52.81 ns inferred, 6521 / 3029 ns async,
+110.35 ns variadic doubles) measured plain numbers inferred as `double` and
+are not comparable. The charts still show the 2.15.5 values. Run
+`npm run bench:koffi -- --filter "inferred mixed,variadic doubles"` to measure
+them on your machine.
 
 Asynchronous rows include Promise completion; the two libraries use
 different worker pools. Koffi 3.3.8 has no asynchronous entry for variadic
@@ -279,10 +292,11 @@ inference overhead, not equivalent automatic-inference APIs.
 To measure the cost of omitting `argtypes`, run
 `npm run bench:koffi -- --filter "without argtypes,inferred stack,argtypes control"`.
 Compare the **node-ctypes** times within each pair: both bindings call the same
-C function with the same values and return type. In a separate paired measurement
-on Windows, Ubuntu and Alpine, omitting the types for `(int32, double, int32)`
-took 14–18% longer in the repeat run. The ten-integer case did not show a
-consistent penalty across platforms.
+C function with the same values and return type. The inferred pair passes its
+double as a `c_double` instance, as CPython requires without `argtypes`; the
+14–18% penalty measured for 2.15.5 (a plain number inferred as `double`) does
+not apply to it. The ten-integer case did not show a consistent penalty across
+platforms.
 
 The node:ffi bool row passes numeric `1` and compares normalized Number results:
 node:ffi represents bool arguments/results as uint8 values, whereas node-ctypes

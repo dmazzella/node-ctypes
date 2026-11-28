@@ -1,5 +1,5 @@
-// Object conversion and swapped wchar arrays are Node extensions.
-// CPython rejects c_wchar arrays in non-native-endian containers.
+// Object conversion is a Node extension. As CPython, c_wchar arrays are
+// rejected in non-native-endian containers.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import * as c from "node-ctypes";
@@ -35,7 +35,7 @@ describe("Node endian object conversion, wide strings and mirrored buffers", fun
       assert.equal(c.array(c.c_uint16, 2), A);
     });
 
-    it(`${name} swaps floats and wide strings including mirrored memory`, function () {
+    it(`${name} swaps floats including mirrored memory and rejects wide strings`, function () {
       class Floats extends Base {
         static _fields_ = [["values", c.array(c.c_float, 2)]];
       }
@@ -48,14 +48,27 @@ describe("Node endian object conversion, wide strings and mirrored buffers", fun
       class Wide extends Base {
         static _fields_ = [["text", c.array(c.c_wchar, 3)]];
       }
-      const wideSource = Buffer.alloc(c.sizeof(Wide));
-      const wide = Wide.from_address(c.addressof(wideSource));
-      wide.text = "A\u4e2d";
-      assert.equal(wide.text, "A\u4e2d");
-      assert.equal(wideSource.toString("hex"), c.WCHAR_SIZE === 2 ? "00414e2d0000" : "0000004100004e2d00000000");
-      assert.equal(wide.toObject().text, "A\u4e2d");
-      c.WCHAR_SIZE === 2 ? wideSource.writeUInt16BE(0x5a, 0) : wideSource.writeUInt32BE(0x5a, 0);
-      assert.equal(wide.text, "Z\u4e2d");
+      assert.throws(() => c.sizeof(Wide), { name: "TypeError", message: /This type does not support other endian: <class 'ctypes.c_wchar'>/ });
     });
   }
+
+  it("struct() and union() with swapped: true reject types without a big-endian form", function () {
+    assert.throws(() => c.struct({ p: c.c_void_p }, { swapped: true }), /does not support other endian/);
+    assert.throws(() => c.union({ p: c.POINTER(c.c_int32) }, { swapped: true }), /does not support other endian/);
+    class X extends c.SimpleCData {
+      static _size = 4;
+      static _type = c.c_uint32._type;
+      static _reader = (buf, off) => buf.readUInt32LE(off);
+      static _writer = (buf, off, v) => buf.writeUInt32LE(v, off);
+    }
+    if (X._readerBE === undefined) {
+      assert.throws(() => c.struct({ a: X }, { swapped: true }), /does not support other endian/);
+    }
+  });
+
+  it("c_long.__ctype_be__ is the big-endian variant of the integer type of the same size", function () {
+    const be = c.c_long.__ctype_be__;
+    assert.equal(be, c.sizeof(c.c_long) === 4 ? c.c_int32.__ctype_be__ : c.c_int64.__ctype_be__);
+    assert.equal(typeof new be(1).value, c.sizeof(c.c_long) === 4 ? "number" : "bigint");
+  });
 });

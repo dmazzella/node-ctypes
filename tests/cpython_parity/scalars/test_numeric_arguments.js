@@ -26,9 +26,9 @@ describe("TestPythonParity", function () {
       functions.push(f);
     }
     for (const [value, name] of [
-      ["1", "string"],
-      [{}, "Object"],
-      [null, "null"],
+      ["1", "str"],
+      [{}, "dict"],
+      [null, "NoneType"],
       [1.5, "float"],
     ]) {
       for (const f of functions) {
@@ -85,7 +85,7 @@ describe("TestPythonParity", function () {
       assert.strictEqual(fabs(-1.5), 1.5);
       assert.throws(
         () => fabs("1"),
-        (e) => e instanceof ArgumentError && e.message === "argument 1: TypeError: must be real number, not string",
+        (e) => e instanceof ArgumentError && e.message === "argument 1: TypeError: must be real number, not str",
       );
     } finally {
       if (libm !== libc) libm.close();
@@ -93,7 +93,7 @@ describe("TestPythonParity", function () {
   });
 
   it("test_float_for_integer_types", function () {
-    const libc = new CDLL(ctypes.find_library("c"));
+    const libc = new CDLL(LIBC);
     const abs = libc.abs;
     abs.argtypes = [c_int];
     for (const value of [3.7, NaN, Infinity]) {

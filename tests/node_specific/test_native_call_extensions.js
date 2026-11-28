@@ -17,6 +17,8 @@ import assert from "node:assert";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { before, after, describe, it } from "node:test";
+import v8 from "node:v8";
+import vm from "node:vm";
 import * as ctypes from "node-ctypes";
 
 const { CDLL, CFUNCTYPE, Structure, ArgumentError, POINTER, addressof, array, callback, sizeof, alignment, c_int8, c_uint8, c_int32, c_uint32, c_size_t, c_void_p, c_char_p } = ctypes;
@@ -50,14 +52,14 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
     it("other values raise ArgumentError, as in Python", function () {
       const sum = lib.func("fixture_sum_int4", c_int32, [Int4]);
       for (const [value, kind] of [
-        [[1, 2, 3, 4], "Array"],
-        [null, "null"],
-        [array(c_int32, 3)(1, 2, 3), "c_int32 * 3"],
-        [7, "number"],
+        [[1, 2, 3, 4], "list"],
+        [null, "NoneType"],
+        [array(c_int32, 3)(1, 2, 3), "c_int32_Array_3"],
+        [7, "int"],
       ]) {
         assert.throws(
           () => sum(value),
-          (e) => e instanceof ArgumentError && e.message === `argument 1: TypeError: expected c_int32 * 4 instance instead of ${kind}`,
+          (e) => e instanceof ArgumentError && e.message === `argument 1: TypeError: expected c_int32_Array_4 instance instead of ${kind}`,
         );
       }
     });
@@ -436,7 +438,7 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
         // Too few arguments: the arity error comes first, also with an invalid value.
         for (const T of [c_int32, ctypes.c_double, ctypes.c_char]) {
           const fn = make(T);
-          const arity = (error) => error instanceof TypeError && !(error instanceof ArgumentError) && /Expected 2 arguments, got 1/.test(error.message);
+          const arity = (error) => error instanceof TypeError && !(error instanceof ArgumentError) && /^this function takes at least 2 arguments \(1 given\)$/.test(error.message);
           assert.throws(() => fn(1.5), arity, name);
           await assert.rejects(async () => fn.callAsync(1.5), arity, name);
         }
@@ -606,6 +608,47 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       };
       assert.throws(() => divmod(17, 5), /checked/);
     });
+
+    it("an inout POINTER parameter rejects 0n as well as 0", function () {
+      const inout = CFUNCTYPE(c_size_t, POINTER(c_int32))(["fixture_address", lib], [[3, "p"]]);
+      assert.throws(() => inout(0n), ArgumentError);
+    });
+
+    it("an out parameter defaulting to null fails before the call instead of passing NULL", function () {
+      const divmod = prototype(["fixture_divmod", lib], [...flags.slice(0, 2), [2, "remainder", null]]);
+      assert.throws(() => divmod(17, 5), { name: "AttributeError", message: "'NoneType' object has no attribute '__ctypes_from_outparam__'" });
+    });
+
+    it("a plain-object structure value is a positional argument, not keywords", async function () {
+      class Point extends Structure {
+        static _fields_ = [
+          ["x", c_int32],
+          ["y", c_int32],
+        ];
+      }
+      const pointSum = CFUNCTYPE(c_int32, Point)(["fixture_point_sum", lib], [[1, "pt", new Point(10, 20)]]);
+      assert.strictEqual(pointSum({ x: 3, y: 4 }), 7);
+      assert.strictEqual(await pointSum.callAsync({ x: 3, y: 4 }), 7);
+      assert.strictEqual(pointSum({ pt: { x: 1, y: 2 } }), 3);
+      assert.strictEqual(pointSum({}), 0);
+      assert.strictEqual(pointSum(), 30);
+      // Neither all keywords nor a structure value: rejected, never the default.
+      assert.throws(() => pointSum({ pt: { x: 1, y: 2 }, bogus: 1 }));
+      const fieldNamed = CFUNCTYPE(c_int32, Point)(["fixture_point_sum", lib], [[1, "x"]]);
+      assert.strictEqual(fieldNamed({ x: 3, y: 4 }), 7);
+    });
+
+    it("an _as_parameter_ object and a callback wrapper are positional arguments", function () {
+      const scalar = CFUNCTYPE(c_int32, c_int32)(["fixture_scalar_i32", lib], [[1, "x"]]);
+      assert.strictEqual(scalar({ _as_parameter_: 9 }), 9);
+      const echo = CFUNCTYPE(c_void_p, c_void_p)(["fixture_echo_pointer", lib], [[1, "p"]]);
+      const wrapper = callback((value) => value, c_int32, [c_int32]);
+      try {
+        assert.strictEqual(echo(wrapper), wrapper.pointer);
+      } finally {
+        wrapper.release();
+      }
+    });
   });
 
   describe("reentrant calls", function () {
@@ -677,6 +720,70 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       const q = ctypes.pointer(new ctypes.c_int32(7));
       assert.notStrictEqual(addressof(q), addressof(q.contents));
     });
+
+    it("a POINTER(struct()) parameter takes an instance of that definition by address, also as an out parameter", function () {
+      const Def = ctypes.struct({ x: c_int32, y: c_int32 });
+      const Other = ctypes.struct({ x: c_int32, y: c_int32 });
+      const address = lib.__getitem__("fixture_address");
+      address.argtypes = [POINTER(Def)];
+      address.restype = c_size_t;
+      const s = Def.create({ x: 1, y: 2 });
+      assert.strictEqual(address(s), BigInt(addressof(s)));
+      assert.throws(() => address(Other.create()), ArgumentError);
+      const out = CFUNCTYPE(c_size_t, POINTER(Def))(["fixture_address", lib], [[2, "p"]]);
+      assert.deepStrictEqual(out(), { x: 0, y: 0 });
+    });
+
+    it("a c_char_p Buffer view without a final NUL is passed as a terminated copy (sync and async); one ending in NUL is passed as is", async function () {
+      const length = lib.func("fixture_string_length", c_size_t, [c_char_p]);
+      const view = Buffer.from("abXYZ\0").subarray(0, 2);
+      assert.strictEqual(length(view), 2n);
+      assert.strictEqual(await length.callAsync(view), 2n);
+      const echo = lib.func("fixture_echo_pointer", c_void_p, [c_char_p]);
+      const terminated = Buffer.from("ab\0");
+      assert.strictEqual(echo(terminated), BigInt(addressof(terminated)));
+      const empty = lib.func("fixture_echo_pointer", c_void_p, [c_void_p]);
+      assert.notStrictEqual(empty(Buffer.alloc(0)), null);
+      assert.notStrictEqual(await empty.callAsync(Buffer.alloc(0)), null);
+    });
+
+    it("memory views without argtypes pass their address, an empty one a valid pointer (sync and async)", async function () {
+      const address = lib.func("fixture_address", c_size_t, []);
+      const text = ctypes.create_string_buffer(8);
+      const units = new Uint16Array(4);
+      assert.strictEqual(address(text), BigInt(addressof(text)));
+      assert.strictEqual(await address.callAsync(text), BigInt(addressof(text)));
+      assert.strictEqual(address(units), BigInt(addressof(units)));
+      assert.notStrictEqual(address(Buffer.alloc(0)), 0n);
+      assert.notStrictEqual(await address.callAsync(Buffer.alloc(0)), 0n);
+    });
+
+    it("a byte view returned by a c_wchar_p subclass from_param is passed with a wide NUL after it", async function () {
+      class Wide extends ctypes.c_wchar_p {
+        static from_param(value) {
+          return value;
+        }
+      }
+      const length = lib.func("fixture_wstring_length", c_size_t, [Wide]);
+      const units = Buffer.from("abcX\0", "utf16le");
+      if (ctypes.sizeof(ctypes.c_wchar) === 2) {
+        assert.strictEqual(length(units.subarray(0, 6)), 3n);
+        // An odd length ends with a partial character, then the wide NUL.
+        assert.strictEqual(length(units.subarray(0, 5)), 3n);
+        assert.strictEqual(await length.callAsync(units.subarray(0, 4)), 2n);
+      } else {
+        const wide = Buffer.alloc(20);
+        for (const [i, ch] of [..."abcX"].entries()) wide.writeUInt32LE(ch.charCodeAt(0), i * 4);
+        assert.strictEqual(length(wide.subarray(0, 12)), 3n);
+        assert.strictEqual(await length.callAsync(wide.subarray(0, 8)), 2n);
+      }
+    });
+
+    it("a JS string for a POINTER(c_char) parameter is passed as NUL-terminated UTF-8, as c_char_p.from_param takes it", async function () {
+      const length = lib.func("fixture_string_length", c_size_t, [POINTER(ctypes.c_char)]);
+      assert.strictEqual(length("h\u00e9llo"), 6n);
+      assert.strictEqual(await length.callAsync("abc"), 3n);
+    });
   });
 
   describe("callbacks and threads", function () {
@@ -722,6 +829,90 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       } finally {
         withErrno.close();
         plain.close();
+      }
+    });
+  });
+
+  describe("per-call native state", function () {
+    it("extra argument types set for a call with another argument count do not reach the next call", function () {
+      const raw = new ctypes.Library(FIXTURE);
+      try {
+        const sum = raw.func("fixture_variadic_sum", ctypes.CType.INT32, [ctypes.CType.POINTER, ctypes.CType.INT32]);
+        // As left by a JS wrapper whose native call never started (e.g. a
+        // spread of too many arguments): 40000 arguments, not 3.
+        sum._setTypedExtras(ctypes.CType.DOUBLE, 40000);
+        assert.strictEqual(sum.call(null, 1, 7), 7);
+        const point = new ctypes.StructType();
+        point.addField("x", ctypes.CType.INT32);
+        sum._setStructExtras([point], 40000);
+        assert.strictEqual(sum.call(null, 1, 7), 7);
+        // The same for a registered set of layouts, which only exists once registered.
+        assert.throws(() => sum._setTypedExtras(0, 3, 0), { name: "TypeError" });
+        const set = sum._registerStructExtras([point]);
+        assert.strictEqual(set, 0);
+        assert.throws(() => sum._setTypedExtras(0, 3, 1), { name: "TypeError" });
+        sum._setTypedExtras(0, 40000, set);
+        assert.strictEqual(sum.call(null, 1, 7), 7);
+      } finally {
+        raw.close();
+      }
+    });
+
+    it("a one-pointer call takes the extra argument types left for it, so they do not reach a later call", function () {
+      const raw = new ctypes.Library(FIXTURE);
+      try {
+        const rows = raw.func("fixture_packed_rows_reference", ctypes.CType.UINT32, [ctypes.CType.POINTER]);
+        const bytes = Buffer.alloc(256);
+        const point = new ctypes.StructType();
+        point.addField("x", ctypes.CType.INT32);
+        // As left by a JS wrapper whose native call with 2 arguments never
+        // started; the direct path of the next one-pointer call drops them.
+        rows._setStructExtras([point], 2);
+        assert.strictEqual(rows.call(bytes), 0);
+        assert.strictEqual(rows.call(bytes, 0), 0);
+      } finally {
+        raw.close();
+      }
+    });
+
+    it("callAsync rejects a string extra argument holding a NUL, as the synchronous call", async function () {
+      const length = new CDLL(FIXTURE).fixture_wstring_length;
+      length.restype = c_size_t;
+      await assert.rejects(length.callAsync("a\0b"), { name: "ArgumentError", message: "argument 1: ValueError: embedded null character" });
+      assert.strictEqual(await length.callAsync("ab"), 2n);
+    });
+
+    it("callAsync reads any non-zero c_bool result byte as true", async function () {
+      const byte = lib.func("fixture_bool_byte", ctypes.c_bool, []);
+      const flag = lib.func("fixture_bool_byte_from", ctypes.c_bool, [ctypes.c_bool]);
+      assert.deepStrictEqual(await Promise.all([byte.callAsync(), flag.callAsync(true), flag.callAsync(false)]), [true, true, false]);
+    });
+
+    it("an access violation in callAsync rejects with the Windows exception", { skip: process.platform !== "win32" && "Windows SEH only" }, async function () {
+      const read = lib.func("fixture_fault_read", c_int32, [c_size_t]);
+      await assert.rejects(read.callAsync(8), { message: "exception: access violation reading 0x0000000000000008" });
+      assert.strictEqual(await lib.func("fixture_bool_byte", ctypes.c_bool, []).callAsync(), true);
+    });
+
+    it("GetLastError() keeps the value of the previous call across garbage collections", { skip: process.platform !== "win32" && "Windows only" }, function () {
+      v8.setFlagsFromString("--expose-gc");
+      const gc = vm.runInNewContext("gc");
+      const kernel32 = new ctypes.WinDLL("kernel32");
+      try {
+        const setError = kernel32.SetLastError;
+        setError.argtypes = [c_uint32];
+        setError.restype = null;
+        const getError = kernel32.GetLastError;
+        getError.argtypes = [];
+        getError.restype = c_uint32;
+        for (let i = 0; i < 20; i++) {
+          setError(126 + i);
+          gc();
+          assert.strictEqual(getError(), 126 + i);
+          assert.strictEqual(ctypes.GetLastError(), 126 + i);
+        }
+      } finally {
+        kernel32.close();
       }
     });
   });

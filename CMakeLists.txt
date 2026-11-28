@@ -43,6 +43,12 @@ if(WIN32)
         elseif(CMAKE_VS_PLATFORM_NAME STREQUAL "Win32")
             set(FFI_ARCH "win32")
         endif()
+    elseif(NODE_ARCH STREQUAL "arm64")
+        set(FFI_ARCH "arm64")
+    elseif(NODE_ARCH STREQUAL "x64")
+        set(FFI_ARCH "amd64")
+    elseif(NODE_ARCH STREQUAL "ia32")
+        set(FFI_ARCH "win32")
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64")
         set(FFI_ARCH "arm64")
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
@@ -51,16 +57,83 @@ if(WIN32)
         set(FFI_ARCH "win32")
     endif()
 else()
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-        set(FFI_ARCH "aarch64")
-    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
-        set(FFI_ARCH "x86_64")
-    else()
-        set(FFI_ARCH "x86")
+    if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+        list(GET CMAKE_OSX_ARCHITECTURES 0 _OSX_ARCH)
+        if(_OSX_ARCH STREQUAL "arm64")
+            set(FFI_ARCH "aarch64")
+        elseif(_OSX_ARCH STREQUAL "x86_64")
+            set(FFI_ARCH "x86_64")
+        endif()
+    endif()
+    if(NOT DEFINED FFI_ARCH)
+        # NODE_ARCH (process.arch, da cmake-js) prima di CMAKE_SYSTEM_PROCESSOR:
+        # un Node a 32 bit su un kernel a 64 bit (es. Raspberry Pi OS armhf con
+        # kernel aarch64) ha `uname -m` = aarch64 ma richiede il port a 32 bit.
+        if(NODE_ARCH STREQUAL "arm64")
+            set(FFI_ARCH "aarch64")
+        elseif(NODE_ARCH STREQUAL "x64")
+            set(FFI_ARCH "x86_64")
+        elseif(NODE_ARCH STREQUAL "arm")
+            set(FFI_ARCH "arm")
+        elseif(NODE_ARCH STREQUAL "ia32")
+            set(FFI_ARCH "x86")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+            set(FFI_ARCH "aarch64")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
+            set(FFI_ARCH "x86_64")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(i[3-6]86|x86)$")
+            set(FFI_ARCH "x86")
+        endif()
+    endif()
+    # Un compilatore a 32 bit non può usare un port a 64 bit, qualunque sia il
+    # processore del sistema (senza NODE_ARCH, es. una build CMake diretta).
+    if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+        if(FFI_ARCH STREQUAL "aarch64")
+            set(FFI_ARCH "arm")
+        elseif(FFI_ARCH STREQUAL "x86_64")
+            set(FFI_ARCH "x86")
+        endif()
     endif()
 endif()
 
-message(STATUS "Target architecture: ${FFI_ARCH}")
+if(DEFINED FFI_ARCH)
+    message(STATUS "Target architecture: ${FFI_ARCH}")
+    # Propaga l'architettura rilevata a libffi_cmake solo per i target noti
+    # (lascia a libffi_cmake il rilevamento nativo di ARM32/RISC-V/ecc.)
+    if(NOT DEFINED FFI_ARCHITECTURE)
+        if(FFI_ARCH STREQUAL "arm64")
+            set(FFI_ARCHITECTURE "aarch64")
+        elseif(FFI_ARCH STREQUAL "amd64")
+            set(FFI_ARCHITECTURE "x86_64")
+        elseif(FFI_ARCH STREQUAL "win32")
+            set(FFI_ARCHITECTURE "x86")
+        else()
+            set(FFI_ARCHITECTURE "${FFI_ARCH}")
+        endif()
+    endif()
+endif()
+
+# ============================================================================
+# CRT ibrido su MSVC: vcruntime statico (/MT, come Node e cmake-js), Universal
+# CRT dinamica (ucrtbase.dll, parte di Windows 10+). errno e lo stato del CRT
+# sono quelli di ucrtbase, condivisi con le DLL che la usano, come in CPython
+# (UCRT dinamica): use_errno vede l'errno scritto da ucrtbase.dll e dalle DLL
+# compilate con /MD. Nessuna dipendenza dal redistributable di Visual C++
+# (vcruntime140.dll). Con il CRT dinamico (/MD, il default di CMake) la UCRT è
+# già ucrtbase.dll.
+# ============================================================================
+
+function(ctypes_use_shared_ucrt target)
+    if(NOT MSVC)
+        return()
+    endif()
+    get_target_property(_runtime ${target} MSVC_RUNTIME_LIBRARY)
+    if(_runtime AND NOT _runtime MATCHES "DLL")
+        target_link_options(${target} PRIVATE $<$<CONFIG:Debug>:/NODEFAULTLIB:libucrtd.lib>
+                            $<$<NOT:$<CONFIG:Debug>>:/NODEFAULTLIB:libucrt.lib>)
+        target_link_libraries(${target} PRIVATE $<$<CONFIG:Debug>:ucrtd.lib> $<$<NOT:$<CONFIG:Debug>>:ucrt.lib>)
+    endif()
+endfunction()
 
 # ============================================================================
 # Build libffi from source (static)
@@ -131,6 +204,7 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE FFI_STATIC_BUILD)
 if(MSVC)
     target_compile_options(${PROJECT_NAME} PRIVATE /utf-8)
     target_compile_options(${PROJECT_NAME} PRIVATE /bigobj)
+    ctypes_use_shared_ucrt(${PROJECT_NAME})
     if(CMAKE_JS_NODELIB_DEF AND CMAKE_JS_NODELIB_TARGET)
         execute_process(COMMAND ${CMAKE_AR} /def:${CMAKE_JS_NODELIB_DEF} /out:${CMAKE_JS_NODELIB_TARGET}
                                 ${CMAKE_STATIC_LINKER_FLAGS})
@@ -156,6 +230,8 @@ if(MSVC)
     # cmake-js passa /DELAYLOAD:NODE.EXE a tutte le librerie condivise: la fixture non importa nulla da node.exe (LNK4199).
     target_link_options(ctypes_test_fixture PRIVATE /IGNORE:4199)
 endif()
+# Lo stesso errno di ucrtbase dell'addon e di CPython (test_use_errno).
+ctypes_use_shared_ucrt(ctypes_test_fixture)
 
 # ============================================================================
 # Info

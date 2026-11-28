@@ -1,9 +1,30 @@
-// Windows-only func(), struct(), Buffer, funcName, and native-error helper paths.
+// Windows-only func(), struct(), Buffer, funcName, and native-error helper paths
+// (the error helpers throw on other platforms).
 // All public Win32 scenarios are also paired in cpython_parity/platform/test_winapi.
 
 import assert, { strictEqual, throws } from "node:assert";
 import { describe, it, before, after } from "node:test";
-import { WinDLL, WinError, SetLastError, GetLastError, struct, create_string_buffer, create_unicode_buffer, wstring_at, writeValue, c_void, c_void_p, c_uint16, c_uint32, c_int32, c_size_t, c_wchar_p } from "node-ctypes";
+import {
+  WinDLL,
+  byref,
+  WinError,
+  SetLastError,
+  GetLastError,
+  get_last_error,
+  set_last_error,
+  struct,
+  create_string_buffer,
+  create_unicode_buffer,
+  wstring_at,
+  writeValue,
+  c_void,
+  c_void_p,
+  c_uint16,
+  c_uint32,
+  c_int32,
+  c_size_t,
+  c_wchar_p,
+} from "node-ctypes";
 
 describe("Windows API", { skip: process.platform !== "win32" }, function () {
   let kernel32;
@@ -27,11 +48,24 @@ describe("Windows API", { skip: process.platform !== "win32" }, function () {
       SetLastError(123);
       strictEqual(GetLastError(), 123);
 
+      // Signed like ctypes.GetLastError (c_int restype).
       SetLastError(0xdeadbeef);
-      strictEqual(GetLastError(), 0xdeadbeef);
+      strictEqual(GetLastError(), 0xdeadbeef | 0);
 
       SetLastError(0);
       strictEqual(GetLastError(), 0);
+    });
+
+    it("SetLastError writes the system value, not the ctypes-private copy of get_last_error()", function () {
+      set_last_error(9);
+      try {
+        SetLastError(126);
+        strictEqual(GetLastError(), 126);
+        strictEqual(get_last_error(), 9);
+        SetLastError(0);
+      } finally {
+        set_last_error(0);
+      }
     });
   });
 
@@ -104,7 +138,7 @@ describe("Windows API", { skip: process.platform !== "win32" }, function () {
       const GetLocalTime = kernel32.func("GetLocalTime", c_void, [c_void_p]);
 
       const st = SYSTEMTIME.create();
-      GetLocalTime(st); // Pass struct object directly - _buffer extracted automatically!
+      GetLocalTime(byref(st)); // c_void_p takes an address, as in Python: byref(st)
       const time = SYSTEMTIME.toObject(st); // Reload from st (automatically uses st._buffer)
 
       assert(time.wYear >= 2020, "Year should be reasonable");
@@ -217,5 +251,13 @@ describe("Windows API", { skip: process.platform !== "win32" }, function () {
       strictEqual(WinError(5).errno, 13); // EACCES
       strictEqual(WinError(87, "bad").strerror, "bad");
     });
+  });
+});
+
+describe("Windows API helpers on other platforms", { skip: process.platform === "win32" && "non-Windows only" }, function () {
+  it("GetLastError, SetLastError and WinError throw a Windows-only error", function () {
+    throws(() => GetLastError(), /Windows only/);
+    throws(() => SetLastError(1), /Windows only/);
+    throws(() => WinError(), /Windows only/);
   });
 });

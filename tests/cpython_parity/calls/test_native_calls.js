@@ -290,7 +290,7 @@ describe("TestNativeFixture", function () {
     assert.equal(total(null, 3, 1, 2, 3), 6);
   });
 
-  it("test_use_errno", { skip: process.platform === "win32" && "errno belongs to each C runtime on Windows" }, function () {
+  it("test_use_errno", function () {
     const plain = new c.CDLL(FIXTURE);
     const with_errno = new c.CDLL(FIXTURE, { use_errno: true });
     const set_plain = plain.fixture_errno_set;
@@ -311,6 +311,29 @@ describe("TestNativeFixture", function () {
     set_private(123);
     assert.equal(c.get_errno(), 123);
     assert.equal(get_plain(), 5);
+  });
+
+  it("test_errno_is_a_c_int", function () {
+    const old = c.set_errno(-5);
+    try {
+      assert.equal(c.set_errno(2 ** 31 - 1), -5);
+      // Windows: a C long is 32 bits, and fails first.
+      const tooLarge = "Python int too large to convert to C long";
+      for (const [value, posix] of [
+        [2 ** 31, "signed integer is greater than maximum"],
+        [-(2 ** 31) - 1, "signed integer is less than minimum"],
+        [2n ** 64n, tooLarge],
+      ]) {
+        assert.throws(() => c.set_errno(value), { name: "RangeError", message: process.platform === "win32" ? tooLarge : posix });
+      }
+      assert.equal(c.get_errno(), 2 ** 31 - 1);
+      assert.throws(() => c.set_errno("1"), { name: "TypeError", message: "'str' object cannot be interpreted as an integer" });
+      assert.throws(() => c.set_errno(), { name: "TypeError", message: "function takes exactly 1 argument (0 given)" });
+      assert.throws(() => c.set_errno(1, 2), { name: "TypeError", message: "function takes exactly 1 argument (2 given)" });
+      assert.equal(c.get_errno(), 2 ** 31 - 1);
+    } finally {
+      c.set_errno(old);
+    }
   });
 
   it("test_reentrant_long_strings", function () {
@@ -369,5 +392,33 @@ describe("TestNativeFixture", function () {
     assert.equal(divide(), 2);
     assert.equal(divide({ b: 4 }), 1);
     assert.equal(divide({ a: 23, b: 5 }), 3);
+  });
+
+  it("test_access_violation_is_an_error", { skip: process.platform !== "win32" && "Windows SEH only" }, function () {
+    const read = lib.fixture_fault_read;
+    read.argtypes = [c.c_size_t];
+    read.restype = c.c_int32;
+    for (let i = 0; i < 3; i++) {
+      assert.throws(() => read(8), { message: "exception: access violation reading 0x0000000000000008" });
+    }
+    const write = lib.fixture_fault_write;
+    write.argtypes = [c.c_size_t, c.c_int32];
+    write.restype = null;
+    assert.throws(() => write(16, 5), { message: "exception: access violation writing 0x0000000000000010" });
+    const scaled = lib.fixture_fault_read_double;
+    scaled.argtypes = [c.c_size_t, c.c_double];
+    scaled.restype = c.c_double;
+    assert.throws(() => scaled(24, 1.0), { message: "exception: access violation reading 0x0000000000000018" });
+    const untyped = new c.CDLL(FIXTURE).fixture_fault_read;
+    assert.throws(() => untyped(32, new c.c_double(1.0), 2), { message: "exception: access violation reading 0x0000000000000020" });
+    const prototype = c.CFUNCTYPE(c.c_int32, c.c_size_t);
+    const viaPrototype = prototype(["fixture_fault_read", lib]);
+    assert.throws(() => viaPrototype(40), { message: "exception: access violation reading 0x0000000000000028" });
+    read.errcheck = (result) => result;
+    assert.throws(() => read(48), { message: "exception: access violation reading 0x0000000000000030" });
+    const echo = lib.fixture_scalar_i32;
+    echo.argtypes = [c.c_int32];
+    echo.restype = c.c_int32;
+    assert.equal(echo(10), 10);
   });
 });

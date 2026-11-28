@@ -46,7 +46,7 @@ class TestPythonParity(unittest.TestCase):
             f.restype = ctype
             f.argtypes = [ctype]
             functions.append(f)
-        for value in ("1", object(), None, 1.5):
+        for value in ("1", {}, None, 1.5):
             for f in functions:
                 with self.assertRaises(ArgumentError) as cm:
                     f(value)

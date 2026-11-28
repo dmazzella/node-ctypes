@@ -4,6 +4,29 @@
 
 namespace ctypes {
 
+namespace {
+
+// Argomenti nominati di una chiamata con argomenti extra dopo i `declared`
+// argtypes: 0 se la CIF è ordinaria (senza argtypes, o kVariadicExtras falso).
+constexpr size_t VariadicNamedArgs(size_t declared) noexcept {
+  return kVariadicExtras ? declared : 0;
+}
+
+// CIF di una chiamata con argomenti extra: variadica dopo `named` argomenti
+// nominati, ordinaria con named == 0.
+ffi_status PrepareExtraCif(ffi_cif* cif,
+                           ffi_abi abi,
+                           size_t named,
+                           size_t total,
+                           ffi_type* result,
+                           ffi_type** arguments) noexcept {
+  return named == 0 ? ffi_prep_cif(cif, abi, static_cast<unsigned int>(total), result, arguments)
+                    : ffi_prep_cif_var(cif, abi, static_cast<unsigned int>(named), static_cast<unsigned int>(total),
+                                       result, arguments);
+}
+
+}  // namespace
+
 ffi_abi CallConvToFFI(CallConv conv) {
   switch (conv) {
 #if defined(_WIN32) && defined(__i386__)
@@ -82,27 +105,23 @@ bool FFIFunction::PrepareExtraFFI(Napi::Env env, ExtraCallCache& entry) {
   std::copy(ffi_arg_types_.begin(), ffi_arg_types_.end(), entry.ffi_types.begin());
   const std::span<const CType> extras = entry.ExtraTypes();
   for (size_t i = 0; i < extras.size(); i++) {
-    entry.ffi_types[fixed_args + i] = CTypeToFFI(extras[i]);
+    entry.ffi_types[fixed_args + i] = ExtraFFIType(extras, entry.extra_structs, i);
   }
 
-  // Senza argtypes sono argomenti fissi; solo il suffisso dopo gli argtypes e' variadico.
-  const ffi_status status =
-    fixed_args == 0
-      ? ffi_prep_cif(&entry.cif, abi_, static_cast<unsigned int>(entry.total_args), ffi_return_type_,
-                     entry.ffi_types.data())
-      : ffi_prep_cif_var(&entry.cif, abi_, static_cast<unsigned int>(fixed_args),
-                         static_cast<unsigned int>(entry.total_args), ffi_return_type_, entry.ffi_types.data());
-  if (status != FFI_OK) {
+  const size_t named_args = VariadicNamedArgs(fixed_args);
+  if (PrepareExtraCif(&entry.cif, abi_, named_args, entry.total_args, ffi_return_type_, entry.ffi_types.data()) !=
+      FFI_OK) {
     Napi::Error::New(env, "Failed to prepare variadic FFI call").ThrowAsJavaScriptException();
     return false;
   }
   entry.plan = ffi_call_plan_alloc(&entry.cif);
-  // Senza argtypes la firma dedotta è fissa; argomenti variadici solo dove il
-  // frame li passa come una funzione variadica (frame::kVariadicCalls).
-  if (UsesDefaultABI() && (fixed_args == 0 || frame::kVariadicCalls)) {
+  // Una firma fissa (senza argtypes, o con kVariadicExtras falso) va sempre al
+  // frame; una variadica solo dove il frame la passa come una funzione
+  // variadica (frame::kVariadicCalls). Le strutture extra passano solo da libffi.
+  if (UsesDefaultABI() && entry.extra_structs.empty() && (named_args == 0 || frame::kVariadicCalls)) {
     std::vector<CType> types(arg_types_);
     types.insert(types.end(), extras.begin(), extras.end());
-    entry.frame.Prepare(return_type_, types, fixed_args);
+    entry.frame.Prepare(return_type_, types, named_args);
   }
   entry.cif_prepared = true;
   return true;
@@ -111,17 +130,24 @@ bool FFIFunction::PrepareExtraFFI(Napi::Env env, ExtraCallCache& entry) {
 bool FFIFunction::PrepareAsyncFFI(Napi::Env env,
                                   size_t argc,
                                   std::span<const CType> extra_types,
+                                  std::span<const std::shared_ptr<StructInfo>> extra_structs,
                                   LibffiAsyncCallState& state) {
   PrepareFFITypes();
   const size_t expected_argc = arg_types_.size();
   if (argc <= MAX_INLINE_ARGS && idle_async_signature_) {
     state.signature_ = std::move(idle_async_signature_);
     const auto& previous = state.signature_->types;
-    // Prefisso, tipo di ritorno e ABI appartengono a questa FFIFunction.
-    if (previous.size() == argc &&
-        std::equal(extra_types.begin(), extra_types.end(), previous.begin() + expected_argc,
-                   [](CType type, ffi_type* cached) { return CTypeToFFI(type) == cached; })) {
-      return true;
+    // Prefisso, tipo di ritorno e ABI appartengono a questa FFIFunction. Il
+    // ffi_type di una struttura appartiene al suo layout (vivo finché la firma
+    // lo trattiene): lo stesso puntatore è lo stesso layout.
+    if (previous.size() == argc) {
+      bool same = true;
+      for (size_t i = 0; same && i < extra_types.size(); i++) {
+        same = ExtraFFIType(extra_types, extra_structs, i) == previous[expected_argc + i];
+      }
+      if (same) {
+        return true;
+      }
     }
   } else {
     state.signature_ = std::make_unique<LibffiAsyncSignature>();
@@ -133,14 +159,11 @@ bool FFIFunction::PrepareAsyncFFI(Napi::Env env,
     owned_ffi_types[i] = ffi_arg_types_[i];
   }
   for (size_t i = 0; i < extra_types.size(); i++) {
-    owned_ffi_types[expected_argc + i] = CTypeToFFI(extra_types[i]);
+    owned_ffi_types[expected_argc + i] = ExtraFFIType(extra_types, extra_structs, i);
   }
-  const ffi_status status =
-    expected_argc == 0
-      ? ffi_prep_cif(owned_cif, abi_, static_cast<unsigned int>(argc), ffi_return_type_, owned_ffi_types.data())
-      : ffi_prep_cif_var(owned_cif, abi_, static_cast<unsigned int>(expected_argc), static_cast<unsigned int>(argc),
-                         ffi_return_type_, owned_ffi_types.data());
-  if (status != FFI_OK) {
+  state.signature_->structs.assign(extra_structs.begin(), extra_structs.end());
+  if (PrepareExtraCif(owned_cif, abi_, VariadicNamedArgs(expected_argc), argc, ffi_return_type_,
+                      owned_ffi_types.data()) != FFI_OK) {
     Napi::Error::New(env, "Failed to prepare variadic FFI call for async").ThrowAsJavaScriptException();
     return false;
   }

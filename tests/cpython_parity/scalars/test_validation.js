@@ -113,4 +113,13 @@ describe("TestValidation", function () {
     assert.throws(() => c.cast(null, c.c_int32), TypeError);
     assert.throws(() => c.cast(c.create_string_buffer(4), null), TypeError);
   });
+  it("test_callback_rejects_non_ctypes_result_type", function () {
+    function convert(value) {
+      return value;
+    }
+    class Bogus {}
+    for (const restype of [convert, Bogus]) {
+      assert.throws(() => c.CFUNCTYPE(restype, c.c_int32)((value) => value), { name: "TypeError", message: /invalid result type for callback function/ });
+    }
+  });
 });

@@ -46,7 +46,12 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
   const invoke = (fn, kind, ...args) => (kind === "raw" ? fn.call(...args) : fn(...args));
 
   for (const kind of ["func", "attribute", "prototype"]) {
-    for (const [mode, checked] of [["sync", false], ["sync", true], ["async", false], ["async", true]]) {
+    for (const [mode, checked] of [
+      ["sync", false],
+      ["sync", true],
+      ["async", false],
+      ["async", true],
+    ]) {
       it(`${kind} ${mode} ${checked ? "checked" : "unchecked"}: a throwing structure _check_retval_ releases owners and allows reuse`, async function (t) {
         const library = new c.CDLL(fixture);
         t.after(() => library.close());
@@ -60,7 +65,7 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
           static from_param() {
             const buffer = owner;
             owner = null;
-            return c.cast(new c.c_void_p(buffer), c.POINTER(c.c_uint8));
+            return c.cast(c.cast(buffer, c.c_void_p), c.POINTER(c.c_uint8));
           }
         }
         class Result extends c.Structure {
@@ -126,7 +131,7 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
               assert.equal(value, input);
               const buffer = owner;
               owner = null;
-              return c.cast(new c.c_void_p(buffer), c.POINTER(c.c_uint8));
+              return c.cast(c.cast(buffer, c.c_void_p), c.POINTER(c.c_uint8));
             }
           }
           class Result extends c.c_int32 {
@@ -140,19 +145,25 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
             }
           }
           const fn = bind(library, kind, Result, [Temporary, c.c_void_p]);
-          fn.errcheck = checked ? (result, invoked, args) => {
-            events.push("errcheck");
-            assert.equal(result, 65);
-            assert.equal(invoked, fn);
-            assert.deepEqual(args, [input, null]);
-            for (let i = 0; i < 4; i++) gc();
-            assert.ok(reference.deref(), "errcheck lost the argument owner");
-            if (fail && stage === "errcheck") throw sentinel;
-            return result;
-          } : null;
+          fn.errcheck = checked
+            ? (result, invoked, args) => {
+                events.push("errcheck");
+                assert.equal(result, 65);
+                assert.equal(invoked, fn);
+                assert.deepEqual(args, [input, null]);
+                for (let i = 0; i < 4; i++) gc();
+                assert.ok(reference.deref(), "errcheck lost the argument owner");
+                if (fail && stage === "errcheck") throw sentinel;
+                return result;
+              }
+            : null;
           try {
             if (mode === "async") await assert.rejects(fn.callAsync(input, null), (error) => error === sentinel);
-            else assert.throws(() => fn(input, null), (error) => error === sentinel);
+            else
+              assert.throws(
+                () => fn(input, null),
+                (error) => error === sentinel,
+              );
             assert.deepEqual(events, stage === "result" ? ["result"] : ["result", "errcheck"]);
             await collect();
             assert.equal(reference.deref(), undefined, "the failed result pipeline retained its argument owner");
@@ -423,11 +434,13 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
   for (const kind of ["func", "prototype"]) {
     it(`${kind}: converted pointer results keep the async hook snapshot`, async function () {
       const fn = bind(lib, kind, c.POINTER(c.c_int32), [c.c_void_p], "fixture_address");
-      const input = new c.c_int32(7);
+      const target = new c.c_int32(7);
+      // c_void_p takes an address: byref(), as CPython (a c_int32 value is rejected).
+      const input = c.byref(target);
       fn.errcheck = (result, func, args) => {
         assert.equal(func, fn);
         assert.equal(args[0], input);
-        assert.equal(result.address, c.addressof(input));
+        assert.equal(result.address, c.addressof(target));
         return 101;
       };
       const pending = fn.callAsync(input);
@@ -476,7 +489,7 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
       const fn = bind(lib, kind);
       setCheck(fn, kind, () => 101);
       try {
-        assert.throws(() => setCheck(fn, kind, {}), /errcheck must be a function or null/);
+        assert.throws(() => setCheck(fn, kind, {}), kind === "raw" ? /errcheck must be a function or null/ : /the errcheck attribute must be callable/);
         assert.equal(invoke(fn, kind, "A", null), 101);
       } finally {
         setCheck(fn, kind, null);
@@ -610,7 +623,7 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
         static from_param() {
           const buffer = owner;
           owner = null;
-          return c.cast(new c.c_void_p(buffer), c.POINTER(c.c_uint8));
+          return c.cast(c.cast(buffer, c.c_void_p), c.POINTER(c.c_uint8));
         }
       }
       const fn = c.CFUNCTYPE(c.c_void_p, Temporary).bind(lib, "fixture_address", [[1, "value"]]);
@@ -644,9 +657,9 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
       return args;
     };
     try {
-      assert.throws(() => fn(-7, 2), /HRESULT/);
+      assert.throws(() => fn(-7, 2), /\[WinError -\d+\] /);
       assert.equal(checks, 0);
-      await assert.rejects(fn.callAsync(-7, 2), /HRESULT/);
+      await assert.rejects(fn.callAsync(-7, 2), /\[WinError -\d+\] /);
       assert.equal(checks, 0);
       assert.equal(await fn.callAsync(17, 5), 2);
       assert.equal(checks, 1);
@@ -655,4 +668,34 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
       ole.close();
     }
   });
+
+  // Python: c_void_p passes a str as c_wchar_p, c_char_p as UTF-8 bytes.
+  for (const [argtype, read] of [
+    [c.c_void_p, c.wstring_at],
+    [c.c_char_p, (address) => c.string_at(address).toString()],
+  ]) {
+    it(`keeps a JS string passed to ${argtype.name} alive across a reentrant errcheck of a library attribute`, function () {
+      const own = new c.CDLL(fixture);
+      const echo = own.fixture_echo_pointer;
+      echo.argtypes = [argtype];
+      echo.restype = c.c_void_p;
+      let depth = 0;
+      const seen = [];
+      echo.errcheck = (result, func, args) => {
+        assert.equal(func, echo);
+        seen.push(args[0].length);
+        if (depth++ === 0) func("Z".repeat(20000));
+        for (let i = 0; i < 200; i++) Buffer.alloc(4096).fill(0x42);
+        return read(result);
+      };
+      for (const length of [8, 4000]) {
+        depth = 0;
+        assert.equal(echo("A".repeat(length)), "A".repeat(length));
+      }
+      assert.deepEqual(seen, [8, 20000, 4000, 20000]);
+      echo.errcheck = null;
+      assert.equal(typeof echo("x"), "bigint");
+      own.close();
+    });
+  }
 });

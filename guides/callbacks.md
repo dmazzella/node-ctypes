@@ -51,6 +51,21 @@ and those views see the C values, not the constructor's field writes. This
 differs from a function returning a class by value, which skips the constructor.
 Pointer fields copy the address, not the pointed-to memory.
 
+An argument declared as a `CFUNCTYPE` prototype is received as a callable
+instance of that prototype (`arg instanceof Proto`), not as an address.
+
+The JavaScript result is converted as CPython's setfunc of the restype. A
+numeric restype takes a Number, BigInt or boolean: a ctypes instance raises
+`TypeError` (`'c_int32' object cannot be interpreted as an integer`,
+`must be real number, not c_int32`), which is reported as unraisable (a
+`CallbackError` process warning, or the wrapper's error handler) and returns
+`0` to C; a `c_bool` result uses the truth value of whatever is returned. A
+`c_char_p` / `c_wchar_p` / `c_void_p` result takes `null`, an integer
+address or a boolean (address 1 / 0), and a `c_char_p` / `c_wchar_p` result
+also a string (a `c_char_p` result also a Buffer); typed arrays, ctypes
+instances and `byref()` raise `TypeError` (for `c_char_p`:
+`bytes or integer address expected instead of _ctypes.CArgObject instance`).
+
 Signatures with a class aggregate keep incoming bytes in dedicated buffers,
 so a reentrant constructor cannot alter them through a previously exposed
 snapshot pool. Otherwise, small functional `struct()`/`union()` arguments slice
@@ -78,7 +93,7 @@ with the `using` declaration for scope-bound cleanup (also on `throw`):
 
 ```javascript
 {
-  using libc = new CDLL(null);
+  using libc = new CDLL(process.platform === "win32" ? "msvcrt.dll" : null);
   using cmp = callback(fn, c_int32, [c_void_p, c_void_p]);
   qsort(arr, 5, 4, cmp);
 } // close() + release() run automatically
@@ -86,6 +101,20 @@ with the `using` declaration for scope-bound cleanup (also on `throw`):
 
 Set `NODE_CTYPES_DEBUG_CALLBACKS=1` to log a stack trace for every
 callback garbage-collected without `.release()`.
+
+`release()` can be called from inside the JavaScript function, also while C
+is still running and may call the pointer again (a `qsort` comparator, an
+enumeration callback): it does not throw. From then on the trampoline
+returns zero without running JavaScript. If a JavaScript callback is running
+when `release()` is called, the trampoline is freed only when the callback is
+garbage-collected, so the C code still running can call it safely; otherwise
+it is freed at once. After `release()`, reading `.pointer` (or
+`_as_parameter_`) throws `Callback has been released`
+(`ThreadSafeCallback has been released`), and passing the released callback,
+or a `CFUNCTYPE` instance over it, as an argument throws instead of passing
+a dangling address.
+
+## Callbacks from other threads
 
 Callbacks invoked by native threads need `threadSafeCallback()`: the
 JavaScript function runs on the main thread, and the calling thread waits
@@ -99,6 +128,31 @@ is pending (calls are still delivered while it runs), `.ref()` restores it:
 const onEvent = threadSafeCallback((code) => console.log("event", code), null, [c_int]).unref();
 startWorker(onEvent); // a native library calling onEvent from its own thread
 ```
+
+**Never wait synchronously for a thread that calls a `threadSafeCallback`.**
+The callback can only run when the JavaScript thread is free. A synchronous
+call that waits for that thread (`WaitForSingleObject`, `pthread_join`, a C
+API that starts a worker and joins it) blocks the JavaScript thread, so the
+two threads wait for each other: the wait ends only on its timeout, and never
+with `INFINITE`. CPython does not have this problem, because it releases the
+GIL during a foreign call. Make the waiting call asynchronous:
+
+```javascript
+const thread = CreateThread(null, 0, onEvent, null, 0, null);
+await WaitForSingleObject.callAsync(thread, INFINITE); // the JS thread stays free
+```
+
+`callOn(executor, ...)` works the same way. Calls from the JavaScript thread
+itself (for example a synchronous C call that invokes the callback before
+returning) run the function directly and do not wait.
+
+When the environment that owns a `threadSafeCallback` is closing (a worker is
+terminated, or the process exits) while a native thread still calls it, the
+call returns zero at once instead of waiting for the JavaScript thread, and
+`getLastError()` reports
+`thread-safe callback called while its environment is closing; returned zero`.
+A plain `callback()` invoked from a thread other than its own also returns
+zero and records an error.
 
 For an embedding runtime that must detach its native thread state before waiting,
 the optional fourth argument can be `{ abi, nativeContext: { suspend, resume, onError, notify? } }`

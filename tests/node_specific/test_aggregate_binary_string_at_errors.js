@@ -7,7 +7,7 @@ describe("Node binary string conversion errors", function () {
     for (const read of [string_at, wstring_at]) {
       assert.throws(
         () => read({}),
-        (error) => error instanceof ArgumentError && error.cause instanceof TypeError && error.message === `argument 1: TypeError: ${error.cause.message}`,
+        (error) => error instanceof ArgumentError && error.cause instanceof TypeError && error.message === "argument 1: TypeError: 'dict' object cannot be interpreted as ctypes.c_void_p",
       );
     }
   });

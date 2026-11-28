@@ -10,6 +10,14 @@ title: Asynchronous calls
 the event loop stays free meanwhile. Arguments are converted on the
 JavaScript thread before the call, results (and `errcheck`) after it, and the
 memory passed by address stays referenced until the promise settles.
+Buffer, typed array, `DataView` and `ArrayBuffer` arguments are passed in
+place, as in synchronous calls: do not detach, resize or modify them until
+the promise settles, and C must not keep the pointer after it returns (see
+[Memory passed to asynchronous calls](memory.md#memory-passed-to-asynchronous-calls)).
+
+`callAsync()` and `callOn()` never throw synchronously: argument conversion
+and arity errors, `paramflags` binding errors, a closed library and a
+released callback all reject the returned promise.
 
 libuv workers are shared with `fs`, `dns` and `crypto` (4 by default), and
 concurrent calls run in parallel in any order. For long or blocking calls, or
@@ -33,6 +41,9 @@ await executor.close(); // waits for the accepted calls, then stops the thread
 ```
 
 - Calls run one at a time, in arrival order; each promise settles once.
+- The executor thread has an 8 MiB stack on every platform (as the libuv
+  workers used by `callAsync`), so large structures passed by value, which
+  libffi copies onto the stack, work as on the JavaScript thread.
 - The thread starts with the first call. Pending calls keep the process
   alive; an idle executor does not, and is collected with its thread when no
   longer referenced. `close()` rejects new calls, waits for the accepted ones
@@ -51,8 +62,15 @@ await executor.close(); // waits for the accepted calls, then stops the thread
   and UI events keep running.
 - A call that has started cannot be interrupted: the signal only removes
   queued calls.
-- On process exit (or worker termination) queued calls are discarded and a
-  running call is left to finish on its own.
+- On process exit, worker termination (`worker.terminate()`) or any other
+  teardown of the environment, queued calls are discarded, but the running
+  call is always waited for: the native thread
+  is joined before the environment's memory, callbacks and libraries are
+  released. A call that never returns therefore makes `terminate()` block.
+  While it waits, a `threadSafeCallback` of the closing environment invoked by
+  the running call returns zero at once (see
+  [Callbacks from other threads](callbacks.md#callbacks-from-other-threads)),
+  so the wait cannot deadlock on it.
 - Callbacks invoked during the call run on the executor thread: use
   `threadSafeCallback`, as with `callAsync`.
 

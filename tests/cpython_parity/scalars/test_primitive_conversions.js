@@ -381,6 +381,50 @@ describe("TestPrimitiveConversions", function () {
     }
   });
 
+  it("test_bool_truth_value_of_pointers_arrays_and_nan", function () {
+    assert.equal(new c.c_bool(c.POINTER(c.c_int32)()).value, false);
+    assert.equal(new c.c_bool(c.pointer(new c.c_int32(0))).value, true);
+    assert.equal(new c.c_bool(NaN).value, true);
+    assert.equal(new c.c_bool(new c.c_char("\0")).value, false);
+    assert.equal(new c.c_bool(new c.c_double(-0)).value, true);
+    assert.equal(new c.c_bool(c.ARRAY(c.c_int32, 0)()).value, false);
+    assert.equal(new c.c_bool(c.ARRAY(c.c_int32, 1)()).value, true);
+    class Record extends c.Structure {
+      static _fields_ = [["b", c.c_bool]];
+    }
+    const record = new Record();
+    record.b = NaN;
+    assert.equal(record.b, true);
+    const fn = library.fixture_scalar_u8;
+    fn.restype = c.c_uint8;
+    fn.argtypes = [c.c_bool];
+    assert.equal(fn(c.POINTER(c.c_int32)()), 0);
+    assert.equal(fn(c.pointer(new c.c_int32(0))), 1);
+    assert.equal(fn(new c.c_char("\0")), 0);
+    assert.equal(fn(NaN), 1);
+  });
+
+  it("test_bool_truth_value_of_scalar_instances", function () {
+    assert.strictEqual(new c.c_bool(new c.c_char(0)).value, false);
+    assert.strictEqual(new c.c_bool(new c.c_char("A")).value, true);
+    assert.strictEqual(new c.c_bool(new c.c_char_p("")).value, true);
+    assert.strictEqual(new c.c_bool(new c.c_char_p(null)).value, false);
+    assert.strictEqual(new c.c_bool(new c.c_double(-0.0)).value, true);
+    assert.strictEqual(new c.c_bool(new c.c_double(0.0)).value, false);
+  });
+
+  it("test_bool_field_rejects_aggregates", function () {
+    class Record extends c.Structure {
+      static _fields_ = [["b", c.c_bool]];
+    }
+    const s = new Record();
+    for (const value of [c.pointer(new c.c_int32(1)), new Record(), c.ARRAY(c.c_int32, 2)()]) {
+      assert.throws(() => {
+        s.b = value;
+      }, TypeError);
+    }
+  });
+
   it("test_variadic_wchar_argument", function () {
     const fn = library.fixture_variadic_wchar;
     fn.argtypes = [c.c_int32];
