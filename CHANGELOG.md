@@ -5,7 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.16.1] - 2026-11-29
+
+Fixes from a review of 2.16.0: memory safety of asynchronous result
+conversion and of thread-safe callback release, and remaining CPython 3.14
+`ctypes` differences. The parity fixes change what a few accesses return
+(a subclass field of a byte-swapped layout, a bit field of a subclass), as
+CPython does.
 
 ### Fixed
 
@@ -3066,7 +3072,13 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.15.1...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.16.1...HEAD
+[2.16.1]: https://github.com/dmazzella/node-ctypes/compare/v2.16.0...v2.16.1
+[2.16.0]: https://github.com/dmazzella/node-ctypes/compare/v2.15.5...v2.16.0
+[2.15.5]: https://github.com/dmazzella/node-ctypes/compare/v2.15.4...v2.15.5
+[2.15.4]: https://github.com/dmazzella/node-ctypes/compare/v2.15.3...v2.15.4
+[2.15.3]: https://github.com/dmazzella/node-ctypes/compare/v2.15.2...v2.15.3
+[2.15.2]: https://github.com/dmazzella/node-ctypes/compare/v2.15.1...v2.15.2
 [2.15.1]: https://github.com/dmazzella/node-ctypes/compare/v2.15.0...v2.15.1
 [2.15.0]: https://github.com/dmazzella/node-ctypes/compare/v2.14.0...v2.15.0
 [2.14.0]: https://github.com/dmazzella/node-ctypes/compare/v2.13.2...v2.14.0
