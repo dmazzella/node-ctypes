@@ -234,7 +234,8 @@ describe("reentrant calls", function () {
   it("a reentrant call from an InferVariadic getter does not overwrite SimpleCall string buffers", { skip: !existsSync(FIXTURE) && "native fixture not built" }, function () {
     using lib = new CDLL(FIXTURE);
     // Declare only the first argument so the second goes through SimpleCall's InferVariadic path.
-    const fn = lib._lib.func("fixture_first_char_after", ctypes.CType.INT32, [ctypes.CType.STRING]);
+    // The callee must be variadic: on Apple ARM64 extras after a declared prefix go on the stack.
+    const fn = lib._lib.func("fixture_first_char_variadic", ctypes.CType.INT32, [ctypes.CType.STRING]);
     let innerResult = -1;
     class ReenteringPtr extends c_void_p {
       get value() {

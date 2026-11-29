@@ -1291,6 +1291,12 @@ FIXTURE_API int32_t fixture_first_char_after(const char* text, void (*callback)(
   return (unsigned char)text[0];
 }
 
+/* Variadic, so that extra arguments after a declared prefix follow the variadic
+   ABI on every platform (Apple ARM64 passes them on the stack). */
+FIXTURE_API int32_t fixture_first_char_variadic(const char* text, ...) {
+  return (unsigned char)text[0];
+}
+
 FIXTURE_API int32_t fixture_variadic_sum(void (*callback)(void), int32_t count, ...) {
   if (callback != NULL) {
     callback();
