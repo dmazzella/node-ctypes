@@ -296,6 +296,29 @@ describe("TestPOINTERIndexing", function () {
 });
 
 describe("TestPointerFunction", function () {
+  it("test_pointer_to_aggregate_instance_class", function () {
+    class Empty extends Structure {}
+    class WithConstructor extends Structure {
+      static _fields_ = [["constructor", c_int32]];
+    }
+    const pe = pointer(new Empty());
+    assert.ok(pe instanceof POINTER(Empty));
+    assert.ok(pe.contents instanceof Empty);
+    const pc = pointer(new WithConstructor(7));
+    assert.ok(pc instanceof POINTER(WithConstructor));
+    assert.equal(pc.contents.constructor, 7);
+  });
+
+  it("test_pointer_subclass_accessors", function () {
+    class IntPointer extends POINTER(c_int32) {
+      static _type_ = c_int32;
+      get first() {
+        return this[0];
+      }
+    }
+    assert.equal(new IntPointer(new c_int32(99)).first, 99);
+  });
+
   it("test_pointer_creates_pointer_to_instance", function () {
     const x = new c_int32(42);
     const p = pointer(x);

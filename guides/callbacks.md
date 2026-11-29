@@ -108,7 +108,10 @@ enumeration callback): it does not throw. From then on the trampoline
 returns zero without running JavaScript. If a JavaScript callback is running
 when `release()` is called, the trampoline is freed only when the callback is
 garbage-collected, so the C code still running can call it safely; otherwise
-it is freed at once. After `release()`, reading `.pointer` (or
+it is freed at once. A `threadSafeCallback()` keeps its trampoline until it
+is garbage-collected, since other threads may be inside it at any time (the
+same holds for a `callback()` that another thread has called by mistake).
+After `release()`, reading `.pointer` (or
 `_as_parameter_`) throws `Callback has been released`
 (`ThreadSafeCallback has been released`), and passing the released callback,
 or a `CFUNCTYPE` instance over it, as an argument throws instead of passing

@@ -279,22 +279,24 @@ describe("returned structure and union ownership", { skip: !existsSync(fixture) 
       const executor = new c.Executor();
       t.after(() => executor.close());
 
-      // Observe the actual addon completions independently of the public conversion.
+      // Observe the actual addon completions independently of the public conversion:
+      // the result handler receives the native value before converting it.
       const nativeResults = [];
-      for (const method of ["callAsync", "callOn"]) {
-        const nativeCall = make._ffi[method].bind(make._ffi);
-        Object.defineProperty(make._ffi, method, {
-          configurable: true,
-          value(...args) {
-            const pending = nativeCall(...args);
-            nativeResults.push(pending);
-            return pending;
-          },
-        });
-        t.after(() => delete make._ffi[method]);
-      }
+      const observe = (handler) => (value) => {
+        nativeResults.push(value);
+        return handler(value);
+      };
+      const nativeAsync = make._ffi._callAsyncWithErrcheck.bind(make._ffi);
+      const nativeOn = make._ffi._callOnWithErrcheck.bind(make._ffi);
+      Object.defineProperty(make._ffi, "_callAsyncWithErrcheck", { configurable: true, value: (handler, ...args) => nativeAsync(observe(handler), ...args) });
+      Object.defineProperty(make._ffi, "_callOnWithErrcheck", { configurable: true, value: (target, handler, ...args) => nativeOn(target, observe(handler), ...args) });
+      t.after(() => {
+        delete make._ffi._callAsyncWithErrcheck;
+        delete make._ffi._callOnWithErrcheck;
+      });
       const [first, second] = await Promise.all([make.callAsync(1, 2), make.callOn(executor, new c.c_int32(3), 4)]);
-      const [firstBytes, secondBytes] = await Promise.all(nativeResults);
+      const [firstBytes, secondBytes] = [first, second].map((value) => nativeResults.find((bytes) => bytes === value._buffer));
+      assert.equal(nativeResults.length, 2);
       assert.strictEqual(first._buffer, firstBytes, "callAsync copied an already owned buffer");
       assert.strictEqual(second._buffer, secondBytes, "callOn copied an already owned buffer");
       assert.notEqual(firstBytes.buffer, secondBytes.buffer);

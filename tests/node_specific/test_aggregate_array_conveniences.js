@@ -151,6 +151,22 @@ describe("Node array creation, representation and functional aggregate APIs", fu
     copied[0] = 88;
     assert.strictEqual(i32View[0], 77);
   });
+
+  it("own keys and `in` are the element indices, for instances and fields", function () {
+    class Holder extends ctypes.Structure {
+      static _fields_ = [["arr", ctypes.ARRAY(ctypes.c_int32, 2)]];
+    }
+    const holder = new Holder();
+    holder.arr[1] = 20;
+    for (const arr of [ctypes.ARRAY(ctypes.c_int32, 2)(10, 20), holder.arr]) {
+      assert.deepStrictEqual(Object.keys(arr), ["0", "1"]);
+      assert.strictEqual("1" in arr, true);
+      assert.strictEqual("2" in arr, false);
+      assert.strictEqual("5" in arr, false);
+      assert.deepStrictEqual(Object.getOwnPropertyDescriptor(arr, "1"), { value: 20, writable: true, enumerable: true, configurable: true });
+      assert.strictEqual(Object.getOwnPropertyDescriptor(arr, "5"), undefined);
+    }
+  });
 });
 
 describe("Node array create() initialization paths", function () {

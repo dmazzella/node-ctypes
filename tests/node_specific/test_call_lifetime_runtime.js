@@ -198,6 +198,35 @@ describe("library lifetime", function () {
   });
 });
 
+describe("result conversion of asynchronous calls", function () {
+  // strchr returns a pointer into the converted string argument: restype and
+  // _check_retval_ must read it while the call still owns that copy.
+  for (const method of ["callAsync", "callOn"]) {
+    it(`${method}: _check_retval_ reads a returned pointer into a string argument before the call releases it`, async function () {
+      const libc = new CDLL(LIBC);
+      class CheckedPtr extends c_void_p {
+        static _check_retval_(value) {
+          // Reuses freed native memory of the size of the argument copy.
+          for (let i = 0; i < 500; i++) Buffer.allocUnsafeSlow(112).fill(0x58);
+          return ctypes.string_at(value.value, 20);
+        }
+      }
+      const strchr = libc.func("strchr", CheckedPtr, [c_char_p, c_int32]);
+      const input = "UNIQUE_MARKER_" + "A".repeat(90);
+      const executor = method === "callOn" ? new ctypes.Executor() : undefined;
+      try {
+        for (let i = 0; i < 300; i++) {
+          const result = method === "callOn" ? await strchr.callOn(executor, input, 85) : await strchr.callAsync(input, 85);
+          assert.strictEqual(result, "UNIQUE_MARKER_AAAAAA");
+        }
+      } finally {
+        await executor?.close();
+        libc.close();
+      }
+    });
+  }
+});
+
 describe("reentrant calls", function () {
   it("a call from a callback does not overwrite the string arguments of the outer call", function () {
     const libc = new CDLL(LIBC);

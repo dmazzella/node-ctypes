@@ -119,4 +119,21 @@ describe("TestEndianArrays", function () {
     b.a = [1, 2, 3];
     assert.deepEqual([...b.a], [1, 2, 3]);
   });
+
+  it("test_swapped_array_types_are_interned", function () {
+    for (const [Base, other] of [
+      [BigEndianStructure, "__ctype_be__"],
+      [LittleEndianStructure, "__ctype_le__"],
+    ]) {
+      class S extends Base {
+        static _fields_ = [
+          ["a", ARRAY(c_int32, 2)],
+          ["b", ARRAY(c_uint8, 2)],
+        ];
+      }
+      assert.strictEqual(S.a.type, ARRAY(c_int32[other], 2));
+      assert.strictEqual(S.b.type, ARRAY(c_uint8, 2));
+      assert.ok(new S().a instanceof ARRAY(c_int32[other], 2));
+    }
+  });
 });

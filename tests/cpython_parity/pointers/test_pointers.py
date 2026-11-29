@@ -314,6 +314,30 @@ class TestPOINTERIndexing(unittest.TestCase):
 class TestPointerFunction(unittest.TestCase):
     """Test pointer() function"""
 
+    def test_pointer_to_aggregate_instance_class(self):
+        class Empty(Structure):
+            pass
+
+        class WithConstructor(Structure):
+            _fields_ = [("constructor", c_int32)]
+
+        pe = pointer(Empty())
+        self.assertIsInstance(pe, POINTER(Empty))
+        self.assertIsInstance(pe.contents, Empty)
+        pc = pointer(WithConstructor(7))
+        self.assertIsInstance(pc, POINTER(WithConstructor))
+        self.assertEqual(pc.contents.constructor, 7)
+
+    def test_pointer_subclass_accessors(self):
+        class IntPointer(POINTER(c_int32)):
+            _type_ = c_int32
+
+            @property
+            def first(self):
+                return self[0]
+
+        self.assertEqual(IntPointer(c_int32(99)).first, 99)
+
     def test_pointer_creates_pointer_to_instance(self):
         """pointer(SimpleCData) creates pointer to instance"""
         x = c_int32(42)

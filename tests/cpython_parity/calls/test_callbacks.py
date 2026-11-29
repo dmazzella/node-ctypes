@@ -11,6 +11,21 @@ class TestCallbacks(unittest.TestCase):
     def setUp(self):
         self.libc = c.CDLL(LIBC)
 
+    def test_bool_result_truth(self):
+        # bool_set: the truth value of the result object, without _as_parameter_.
+        class AsParameter:
+            _as_parameter_ = 0
+
+        def result(value):
+            return c.CFUNCTYPE(c.c_bool)(lambda: value)()
+
+        self.assertIs(result([]), False)
+        self.assertIs(result(b""), False)
+        self.assertIs(result([0]), True)
+        self.assertIs(result(AsParameter()), True)
+        self.assertIs(result(c.c_int(0)), False)
+        self.assertIs(result(c.c_int(2)), True)
+
     def test_qsort_callback(self):
         values = (c.c_int * 5)(5, 2, 8, 1, 9)
         compare_type = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p)

@@ -1104,3 +1104,21 @@ void cast("text", c_wchar_p);
 // Python ctypes.util: find_library and dllist().
 check(expectType<string[]>()(util.dllist()));
 check(expectType<string | null>()(util.find_library("c")));
+
+// POINTER over array and function pointer types; LP() is typed with `new` (see PointerTypeDef).
+const nullIntPointer = new (POINTER(c_int32))();
+check(expectType<boolean>()(nullIntPointer.isNull));
+check(expectType<number[]>()(nullIntPointer.slice(0, 2)));
+void [POINTER(ARRAY(c_int32, 3)), POINTER(CFUNCTYPE(c_int32, c_int32))];
+// LibraryLoader is callable without `new`, as Python's class.
+void LibraryLoader(CDLL).LoadLibrary;
+// A slice of POINTER(c_char) / POINTER(c_wchar) is a string (Python: bytes / str).
+check(expectType<string>()(new (POINTER(c_char))().slice(0, 2)));
+check(expectType<string>()(new (POINTER(c_wchar))().slice(0, 2)));
+// sizeof / alignment of an Array subclass.
+class IntTriple extends CTypesArray {
+  static _type_ = c_int32;
+  static _length_ = 3;
+}
+check(expectType<number>()(sizeof(IntTriple)));
+check(expectType<number>()(alignment(IntTriple)));

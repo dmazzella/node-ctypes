@@ -171,8 +171,12 @@ describe("Scalar argument storage", function () {
     }
     const record = new Record();
     record.value = 5n;
+    // As in CPython, a field of a byte-swapped layout is a Value_be instance:
+    // a Value argument rejects it, a Value_be argument takes its logical value.
     const fn = c.CFUNCTYPE(c.c_uint64, Value)(["fixture_scalar_u64", library]);
-    assert.equal(fn(record.value), 5n);
+    assert.throws(() => fn(record.value), { name: "ArgumentError", message: "argument 1: TypeError: 'Value_be' object cannot be interpreted as an integer" });
+    const swapped = c.CFUNCTYPE(c.c_uint64, Value.__ctype_be__)(["fixture_scalar_u64", library]);
+    assert.equal(swapped(record.value), 5n);
     const source = new c.c_uint64(7n);
     const view = c.c_uint64.from_address(c.addressof(source));
     source.value = 9n;

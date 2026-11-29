@@ -49,6 +49,9 @@ struct CallbackData : CallbackBaseData {
   // GetLastError() con gli slot privati attorno alla funzione JS, come CPython.
   bool use_errno = false;
   bool use_last_error = false;
+  // Invocata (per errore) da un altro thread: quel thread può trovarsi ancora
+  // nel trampolino, che release() quindi non libera (lo libera il GC).
+  std::atomic<bool> foreign_calls{false};
 };
 
 void DispatchCallback(CallbackData* data, void* ret, void** args);
@@ -127,8 +130,12 @@ using ThreadSafeCallbackFunction =
 // final: distrutta per tipo esatto (std::destroy_at), senza distruttore virtuale.
 struct ThreadSafeCallbackState final : ThreadSafeCallbackData, EnvClosingListener {
   ThreadSafeCallbackFunction tsfn;
-  // TSFN assente o finalizzata: non va rilasciata.
-  bool tsfn_finalized = true;
+  // Protegge tsfn_open: un thread esterno acquisisce la TSFN solo mentre il
+  // wrapper ne tiene il riferimento iniziale, così release() non può
+  // chiuderla tra il controllo e la BlockingCall di quel thread.
+  std::mutex tsfn_mutex;
+  // TSFN creata e non ancora rilasciata dal wrapper né finalizzata.
+  bool tsfn_open = false;
   // Environment in chiusura (sotto pending_mutex): le invocazioni da altri
   // thread restituiscono zero invece di attendere il thread JS.
   bool env_closing = false;
@@ -156,10 +163,11 @@ class ThreadSafeCallback : public Napi::ObjectWrap<ThreadSafeCallback> {
   Napi::Value Drain(const Napi::CallbackInfo& info);
 
  private:
-  // Libera closure e riferimenti e rilascia la TSFN: release() (from_js) o GC
-  // del wrapper. Con release() la closure resta finché un callback JS è in
-  // esecuzione o un'invocazione è attiva (active_calls): la libera il GC.
-  void ReleaseResources(bool from_js);
+  // Rilascia riferimenti e TSFN: release() o GC del wrapper. La closure resta
+  // allo stato condiviso: un thread esterno può trovarsi nel trampolino in
+  // qualunque momento, quindi la liberano il GC del wrapper e il finalizzatore
+  // della TSFN, distruggendo lo stato.
+  void ReleaseResources();
 
   // Condiviso con il finalizzatore della TSFN: le chiamate già in coda usano i
   // dati anche dopo il GC del wrapper.

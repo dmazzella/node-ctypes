@@ -101,6 +101,15 @@ class TestEndianArrays(unittest.TestCase):
         b.a = (1, 2, 3)
         self.assertEqual(list(b.a), [1, 2, 3])
 
+    def test_swapped_array_types_are_interned(self):
+        for base, other in [(BigEndianStructure, "__ctype_be__"), (LittleEndianStructure, "__ctype_le__")]:
+            class S(base):
+                _fields_ = [("a", c_int32 * 2), ("b", c_uint8 * 2)]
+
+            self.assertIs(S.a.type, getattr(c_int32, other) * 2)
+            self.assertIs(S.b.type, c_uint8 * 2)
+            self.assertIsInstance(S().a, getattr(c_int32, other) * 2)
+
 
 if __name__ == "__main__":
     unittest.main()

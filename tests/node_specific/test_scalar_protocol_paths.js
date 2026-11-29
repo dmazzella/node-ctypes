@@ -131,7 +131,9 @@ describe("Node scalar representation and protocol paths", function () {
       swapped ? source.writeInt32BE(7) : source.writeInt32LE(7);
       const record = Record.from_address(c.addressof(source));
       const field = record.value;
-      assert.ok(field instanceof Value);
+      // CPython: in a byte-swapped layout the field is a Value_be instance.
+      assert.ok(field instanceof (swapped ? Value.__ctype_be__ : Value));
+      assert.equal(field instanceof Value, !swapped);
       assert.equal(field.value, 7);
       field.value = 8;
       assert.equal(swapped ? source.readInt32BE() : source.readInt32LE(), 108);

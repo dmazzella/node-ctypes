@@ -843,7 +843,10 @@ export type LibraryNamespace<T extends CDLL> = { [libName: string]: T } & {
  *
  * @category Library Loading
  */
-export const LibraryLoader: new <T extends CDLL>(dlltype: new (path: string, ...args: any[]) => T) => LibraryNamespace<T>;
+export const LibraryLoader: {
+  new <T extends CDLL>(dlltype: new (path: string, ...args: any[]) => T): LibraryNamespace<T>;
+  <T extends CDLL>(dlltype: new (path: string, ...args: any[]) => T): LibraryNamespace<T>;
+};
 
 /**
  * Lazy-loading namespace for WinDLL libraries (Windows only).
@@ -1753,8 +1756,10 @@ export interface PointerInstance<T = any> {
 
   /**
    * Read `end - start` consecutive elements into a JS array, analogous to
-   * Python's `p[start:end]` on a POINTER(T).
+   * Python's `p[start:end]` on a POINTER(T); a string for `c_char` / `c_wchar`
+   * (Python: bytes / str).
    */
+  slice(this: PointerInstance<SimpleCDataConstructor<"char">> | PointerInstance<SimpleCDataConstructor<"wchar">>, start: number, end: number): string;
   slice(start: number, end: number): PointerValue<T>[];
 }
 
@@ -2764,7 +2769,8 @@ type MemorySource = Buffer | ArrayBufferView | { _buffer: Buffer } | bigint | nu
 export function alignment(type: AlignedType): number;
 
 /** Types and instances accepted by {@link alignment}: as {@link sizeof}, except plain memory (a Buffer or typed array is a TypeError, as in Python). */
-type AlignedType = AnyType | StructDef | ArrayTypeDef | StructureClass | PointerTypeDef | FuncPtrFactory | SimpleCDataInstance | CDataAggregate<any> | PointerInstance | ArrayInstance | CharBuffer | WideBuffer | FunctionPointerInstance;
+type AlignedType =
+  AnyType | StructDef | ArrayTypeDef | typeof CArray | StructureClass | PointerTypeDef | FuncPtrFactory | SimpleCDataInstance | CDataAggregate<any> | PointerInstance | ArrayInstance | CharBuffer | WideBuffer | FunctionPointerInstance;
 
 /**
  * Define a struct using the functional API.
@@ -2993,7 +2999,7 @@ export function cast<T extends SimpleCDataConstructor<"pointer"> | SimpleCDataCo
  *
  * @category Pointers
  */
-export function POINTER<T extends AnyType | StructureClass | PointerTypeDef>(baseType: T): PointerTypeDef<T>;
+export function POINTER<T extends AnyType | StructureClass | PointerTypeDef | ArrayTypeDef | FuncPtrFactory<any, any> | typeof CArray>(baseType: T): PointerTypeDef<T>;
 /** Lazy base type, for self-referential structs: `POINTER(() => Node)`. */
 export function POINTER<T extends AnyType | StructureClass>(baseType: () => T): PointerTypeDef<T>;
 /**

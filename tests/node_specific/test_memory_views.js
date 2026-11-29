@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import util from "node:util";
 import v8 from "node:v8";
 import vm from "node:vm";
 import * as c from "node-ctypes";
@@ -189,6 +190,15 @@ describe("memoryview_at views", function () {
     }
     assert.strictEqual(view.subarray(1).readonly, true);
     assert.deepStrictEqual([...arr], [1, 2, 3, 4]);
+  });
+
+  it("util.inspect shows the bytes of read-only views and their sub-views", function () {
+    const arr = c.ARRAY(c.c_uint8, 4)(1, 2, 3, 4);
+    const view = c.memoryview_at(c.addressof(arr), 4, true);
+    assert.strictEqual(util.inspect(view), "<Buffer 01 02 03 04>");
+    arr[0] = 9;
+    assert.strictEqual(util.inspect(view.subarray(0, 2)), "<Buffer 09 02>");
+    assert.strictEqual(util.inspect(c.memoryview_at(Buffer.from([5, 6]), 2, true)), "<Buffer 05 06>");
   });
 
   it("sizes follow c_ssize_t and NULL is not dereferenced", function () {

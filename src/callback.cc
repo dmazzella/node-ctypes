@@ -443,6 +443,7 @@ void DispatchCallback(CallbackData* data, void* ret, void** args) {
   // altro thread (es. una funzione C eseguita con callAsync che richiama il
   // puntatore) non può toccare V8. Per quei casi serve threadSafeCallback().
   if (CurrentThreadId() != data->thread_id) [[unlikely]] {
+    data->foreign_calls.store(true, std::memory_order_release);
     RecordCallbackError(data,
                         "callback called from a thread other than the one that created it; use threadSafeCallback()");
     ZeroReturnValue(data->return_type, ret);
@@ -556,8 +557,10 @@ void Callback::ReleaseResources(bool from_js) {
   if (data_ && !data_->released.exchange(true)) {
     // release() da una funzione JS in esecuzione (anche di un altro callback):
     // il codice C in corso può richiamare questo trampolino, che resta valido
-    // (restituisce zero senza eseguire JS) fino al GC del callback.
-    if (from_js && (data_->addon == nullptr || data_->addon->running_callbacks == 0)) {
+    // (restituisce zero senza eseguire JS) fino al GC del callback. Lo stesso
+    // se un altro thread l'ha invocato: può trovarsi ancora nel trampolino.
+    if (from_js && (data_->addon == nullptr || data_->addon->running_callbacks == 0) &&
+        !data_->foreign_calls.load(std::memory_order_acquire)) {
       data_->closure.reset();
     }
     if (!data_->js_function_ref.IsEmpty()) {

@@ -11,6 +11,17 @@ describe("TestCallbacks", function () {
     libc = new c.CDLL(LIBC);
   });
 
+  it("test_bool_result_truth", function () {
+    // bool_set: the truth value of the result object, without _as_parameter_.
+    const result = (value) => c.CFUNCTYPE(c.c_bool)(() => value)();
+    assert.equal(result([]), false);
+    assert.equal(result(Buffer.alloc(0)), false);
+    assert.equal(result([0]), true);
+    assert.equal(result({ _as_parameter_: 0 }), true);
+    assert.equal(result(new c.c_int(0)), false);
+    assert.equal(result(new c.c_int(2)), true);
+  });
+
   it("test_qsort_callback", function () {
     const values = ARRAY(c.c_int, 5)(5, 2, 8, 1, 9);
     const compare_type = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p);

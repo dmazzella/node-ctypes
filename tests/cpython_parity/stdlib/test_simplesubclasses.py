@@ -1,5 +1,5 @@
 import unittest
-from ctypes import BigEndianStructure, CFUNCTYPE, Structure, c_double, c_int
+from ctypes import POINTER, BigEndianStructure, CFUNCTYPE, Structure, c_char, c_double, c_int, create_string_buffer
 
 
 class MyInt(c_int):
@@ -74,6 +74,45 @@ class Test(unittest.TestCase):
         class S(BigEndianStructure):
             _fields_ = [("x", MyInt)]
         self.assertEqual(bytes(S(0x01020304)), b"\x01\x02\x03\x04")
+
+    def test_swapped_subclass_field_instances(self):
+        class S(BigEndianStructure):
+            _fields_ = [("x", MyInt)]
+
+        s1, s2 = S(), S()
+        s1.x = 5
+        self.assertIs(type(s1.x), MyInt.__ctype_be__)
+        self.assertNotIsInstance(s1.x, MyInt)
+        self.assertIsInstance(s1.x, c_int)
+        s2.x = s1.x
+        self.assertEqual(s2.x.value, 5)
+
+    def test_bitfield_subclass_instances(self):
+        class S(Structure):
+            _fields_ = [("x", MyInt, 4), ("y", MyInt, 4)]
+
+        s = S()
+        s.x = 3
+        s.y = 1
+        self.assertIs(type(s.x), MyInt)
+        # The instance views the whole storage unit (PyCData_FromBaseObj).
+        self.assertEqual(s.x.value, 0x13)
+
+    def test_char_subclass_arrays(self):
+        class MyChar(c_char):
+            pass
+
+        arr = (MyChar * 2)(b"A", b"B")
+        self.assertIs(type(arr[0]), MyChar)
+        self.assertEqual(arr[0:2], b"AB")
+
+        class S(Structure):
+            _fields_ = [("pm", POINTER(MyChar)), ("pc", POINTER(c_char))]
+
+        s = S()
+        with self.assertRaisesRegex(TypeError, r"^incompatible types, c_char_Array_4 instance instead of LP_MyChar instance$"):
+            s.pm = create_string_buffer(4)
+        s.pc = create_string_buffer(4)
 
 
 if __name__ == "__main__":

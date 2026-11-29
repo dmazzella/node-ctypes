@@ -186,15 +186,30 @@ void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** a
   }
   // Fino alla risposta: un'attesa in linea del thread JS si interrompe.
   const AwaitingJsThread awaiting;
-  auto payload = std::make_unique<PendingCallback>(call);
-  const napi_status status = data->tsfn.BlockingCall(payload.get());
-  if (status != napi_ok) {
-    RecordCallbackError(data, std::format("Failed to queue callback (napi_status: {})", static_cast<int>(status)));
+  bool acquired = false;
+  {
+    // Sotto lo stesso mutex di ReleaseResources: la TSFN non può chiudersi tra
+    // il controllo e l'acquisizione di questo thread.
+    std::scoped_lock lock(data->tsfn_mutex);
+    acquired = data->tsfn_open && data->tsfn.Acquire() == napi_ok;
+  }
+  if (!acquired) {
+    // Rilasciato nel frattempo: nessun JS, risultato zero.
     DispatchThreadSafeCallback(nullptr, Napi::Function(), data, call.get());
   } else {
-    payload.release();
-    if (data->native_context && data->native_context->notify != nullptr) {
-      data->native_context->notify();
+    auto payload = std::make_unique<PendingCallback>(call);
+    const napi_status status = data->tsfn.BlockingCall(payload.get());
+    // Una chiamata già in coda viene consegnata anche dopo questo Release: la
+    // TSFN si chiude solo a coda vuota.
+    static_cast<void>(data->tsfn.Release());
+    if (status != napi_ok) {
+      RecordCallbackError(data, std::format("Failed to queue callback (napi_status: {})", static_cast<int>(status)));
+      DispatchThreadSafeCallback(nullptr, Napi::Function(), data, call.get());
+    } else {
+      payload.release();
+      if (data->native_context && data->native_context->notify != nullptr) {
+        data->native_context->notify();
+      }
     }
   }
 
@@ -284,21 +299,24 @@ ThreadSafeCallback::ThreadSafeCallback(const Napi::CallbackInfo& info) : Napi::O
     1,  // Initial thread count
     static_cast<ThreadSafeCallbackData*>(data_.get()),
     [](Napi::Env, Owner* owner, ThreadSafeCallbackData*) {
-      (*owner)->tsfn_finalized = true;
+      {
+        std::scoped_lock lock((*owner)->tsfn_mutex);
+        (*owner)->tsfn_open = false;
+      }
       delete owner;
     },
     owner.get());
   owner.release();
-  data_->tsfn_finalized = false;
+  data_->tsfn_open = true;
 
   if (!data_->AllocateClosure(data_->code_ptr)) {
-    ReleaseResources(true);
+    ReleaseResources();
     Napi::Error::New(env, "Failed to allocate FFI closure").ThrowAsJavaScriptException();
     return;
   }
 
   if (!data_->PrepareClosure(LibffiThreadSafeCallbackHandler, data_.get(), data_->code_ptr)) {
-    ReleaseResources(true);
+    ReleaseResources();
     Napi::Error::New(env, "Failed to prepare FFI closure").ThrowAsJavaScriptException();
     return;
   }
@@ -311,22 +329,18 @@ ThreadSafeCallback::ThreadSafeCallback(const Napi::CallbackInfo& info) : Napi::O
 }
 
 ThreadSafeCallback::~ThreadSafeCallback() {
-  ReleaseResources(false);
+  ReleaseResources();
 }
 
-void ThreadSafeCallback::ReleaseResources(bool from_js) {
+void ThreadSafeCallback::ReleaseResources() {
   if (data_ && !data_->released.exchange(true)) {
-    // Un'invocazione ancora in corso (da un altro thread, o con il codice C
-    // che può richiamare il trampolino mentre un callback JS è in esecuzione)
-    // trova il callback rilasciato e restituisce zero: la closure resta valida
-    // fino alla distruzione dello stato.
-    const bool running = from_js && data_->addon != nullptr && data_->addon->running_callbacks != 0;
-    if (!running && data_->active_calls.load(std::memory_order_acquire) == 0) {
-      data_->closure.reset();
-    }
-    if (!data_->tsfn_finalized) {
-      data_->tsfn.Release();
-      data_->tsfn_finalized = true;
+    // Le invocazioni successive trovano il callback rilasciato e restituiscono
+    // zero; la closure resta valida finché lo stato non viene distrutto.
+    {
+      std::scoped_lock lock(data_->tsfn_mutex);
+      if (std::exchange(data_->tsfn_open, false)) {
+        data_->tsfn.Release();
+      }
     }
     if (!data_->js_function_ref.IsEmpty()) {
       data_->js_function_ref.Reset();
@@ -414,7 +428,7 @@ Napi::Value ThreadSafeCallback::Release(const Napi::CallbackInfo& info) {
   if (data_ && data_->native_context && data_->active_calls.load(std::memory_order_acquire) != 0) {
     throw Napi::Error::New(info.Env(), "Cannot release a native-context callback while calls are active");
   }
-  ReleaseResources(true);
+  ReleaseResources();
   // `pointer` (proprietà dell'istanza, lettura rapida) lascia il posto
   // all'accessor del prototipo, che lancia per un callback rilasciato.
   info.This().As<Napi::Object>().Delete("pointer");

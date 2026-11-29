@@ -117,7 +117,8 @@ void* LoadSharedLibrary(const std::string& path, std::string& error, [[maybe_unu
   // Python ctypes (py_dl_open): i simboli sono sempre risolti al caricamento.
   void* handle = dlopen(path.empty() ? nullptr : path.c_str(), RTLD_NOW | mode);
   if (!handle) {
-    error = dlerror();
+    const char* message = dlerror();
+    error = message ? message : "dlopen failed";
     return nullptr;
   }
   return handle;

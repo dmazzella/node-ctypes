@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { BigEndianStructure, CFUNCTYPE, Structure, c_double, c_int } from "node-ctypes";
+import { ARRAY, BigEndianStructure, CFUNCTYPE, POINTER, Structure, c_char, c_double, c_int, create_string_buffer } from "node-ctypes";
 import { bytes } from "../_support.js";
 
 class MyInt extends c_int {}
@@ -90,5 +90,51 @@ describe("Test", function () {
       static _fields_ = [["x", MyInt]];
     }
     assert.deepEqual(bytes(new S(0x01020304)), Buffer.from([0x01, 0x02, 0x03, 0x04]));
+  });
+
+  it("test_swapped_subclass_field_instances", function () {
+    class S extends BigEndianStructure {
+      static _fields_ = [["x", MyInt]];
+    }
+    const s1 = new S();
+    const s2 = new S();
+    s1.x = 5;
+    assert.equal(s1.x.constructor, MyInt.__ctype_be__);
+    assert.ok(!(s1.x instanceof MyInt));
+    assert.ok(s1.x instanceof c_int);
+    s2.x = s1.x;
+    assert.equal(s2.x.value, 5);
+  });
+
+  it("test_bitfield_subclass_instances", function () {
+    class S extends Structure {
+      static _fields_ = [
+        ["x", MyInt, 4],
+        ["y", MyInt, 4],
+      ];
+    }
+    const s = new S();
+    s.x = 3;
+    s.y = 1;
+    assert.equal(s.x.constructor, MyInt);
+    // The instance views the whole storage unit (PyCData_FromBaseObj).
+    assert.equal(s.x.value, 0x13);
+  });
+
+  it("test_char_subclass_arrays", function () {
+    class MyChar extends c_char {}
+    const arr = ARRAY(MyChar, 2)("A", "B");
+    assert.equal(arr[0].constructor, MyChar);
+    // `bytes` results are JS strings (guides/python.md#differences).
+    assert.equal(arr.slice(0, 2), "AB");
+    class S extends Structure {
+      static _fields_ = [
+        ["pm", POINTER(MyChar)],
+        ["pc", POINTER(c_char)],
+      ];
+    }
+    const s = new S();
+    assert.throws(() => (s.pm = create_string_buffer(4)), { name: "TypeError", message: "incompatible types, c_char_Array_4 instance instead of LP_MyChar instance" });
+    s.pc = create_string_buffer(4);
   });
 });

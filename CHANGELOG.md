@@ -5,6 +5,58 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Memory safety**:
+  - `callAsync()` / `callOn()` with a `restype` that converts the result
+    (`_check_retval_`, a callable restype, a structure or pointer type) now
+    convert it before the call releases its argument copies. A result that
+    pointed into a string argument (`strchr`) could be read after it was
+    freed.
+  - `ThreadSafeCallback.release()` while other threads call it: a thread now
+    acquires the thread-safe function before queuing, so `release()` cannot
+    close it in between, and the trampoline stays valid until the callback is
+    collected. A thread inside the trampoline could run a callback created
+    later in the freed closure, or the process could stop on a libuv
+    assertion (`UV_HANDLE_CLOSING`). A `callback()` called by mistake from
+    another thread also keeps its trampoline until it is collected.
+  - A failed `dlopen()` with no `dlerror()` message no longer dereferences a
+    NULL pointer (Linux, macOS).
+- **CPython parity**:
+  - A field of a simple-type subclass in a byte-swapped layout is an instance
+    of its swapped type (`MyInt` in a `BigEndianStructure` is `MyInt_be`,
+    derived from `c_int`), so `s2.x = s1.x` works; it was a `MyInt` that the
+    field rejected. `MyInt.__ctype_be__` is now a subclass of `MyInt`'s base.
+  - A bit field of a simple-type subclass returns an instance over the whole
+    storage unit, as CPython (`PyCData_FromBaseObj`); it returned the bits'
+    value.
+  - Arrays and pointers of a `c_char` / `c_wchar` subclass slice to a string
+    (Python: bytes / str), and `POINTER(MyChar)` rejects a `c_char` buffer
+    (`incompatible types, c_char_Array_4 instance instead of LP_MyChar
+instance`).
+  - Array types in a byte-swapped layout are the interned
+    `ARRAY(T.__ctype_be__, n)` (or `__ctype_le__`), and `ARRAY(T, n)` itself
+    for 1-byte elements, so `Outer.a.type === ARRAY(c_int32.__ctype_be__, 2)`.
+  - `pointer()` and `byref()` of an empty Structure, or of one with a field
+    named `constructor`, point to that class (`pointer(Empty()).contents` is
+    an `Empty`).
+  - A `CFUNCTYPE(c_bool)` callback result is converted by its truth value, as
+    CPython's `bool_set`: `[]` and an empty Buffer are false, any other object
+    is true (`_as_parameter_` is not consulted).
+  - Accessors defined by a `POINTER(T)` subclass run with the pointer as
+    `this`, so `this[0]` reads the pointee.
+- **JavaScript protocols**: `Object.keys()`, `in` and
+  `Object.getOwnPropertyDescriptor()` of an array (an instance or a field)
+  see its element indices, not the byte indices of its memory.
+- `util.inspect()` of a read-only `memoryview_at()` view (and of mirrored
+  views) shows its bytes instead of throwing `argument must be a buffer`.
+- **TypeScript**: `POINTER()` accepts array and function pointer types,
+  `LibraryLoader()` is callable without `new`, the `slice()` of a
+  `POINTER(c_char)` / `POINTER(c_wchar)` is a `string`, and `sizeof()` /
+  `alignment()` accept `Array` subclasses.
+
 ## [2.16.0] - 2026-11-28
 
 This release aligns node-ctypes with CPython 3.14 `ctypes` wherever the two

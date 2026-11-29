@@ -5,8 +5,12 @@
  * callback is no longer available (reading it or passing the wrapper throws).
  */
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import * as c from "node-ctypes";
+
+const FIXTURE = path.join(import.meta.dirname, "..", "..", "build", "fixture", `ctypes_test_fixture${process.platform === "win32" ? ".dll" : process.platform === "darwin" ? ".dylib" : ".so"}`);
 
 describe("callback release while in use", function () {
   let libc;
@@ -101,5 +105,27 @@ describe("callback release while in use", function () {
     }
     assert.throws(() => typedQsort(values, values.length, 4, instance), { message: /Callback has been released/ });
     assert.deepEqual([...values], [3, 1, 2]);
+  });
+
+  it("threadSafeCallback release() while native threads keep calling it", { skip: !existsSync(FIXTURE) && "native fixture not built" }, async function () {
+    const lib = new c.CDLL(FIXTURE);
+    const loop = lib.func("fixture_callback_loop", c.c_int64, [c.c_void_p, c.c_int32]);
+    const count = 400;
+    try {
+      for (let round = 0; round < 10; round++) {
+        const cb = c.threadSafeCallback(() => 1, c.c_int32, [c.c_int32]);
+        const pending = [0, 1, 2].map(() => loop.callAsync(cb, count));
+        await new Promise((resolve) => setImmediate(resolve));
+        cb.release();
+        // These could reuse a trampoline freed while the threads still call it.
+        const replacements = Array.from({ length: 8 }, () => c.threadSafeCallback(() => 1000, c.c_int32, [c.c_int32]));
+        const sums = await Promise.all(pending);
+        for (const replacement of replacements) replacement.release();
+        // Each call returns 1 before the release and 0 after it.
+        for (const sum of sums) assert.ok(sum >= 0n && sum <= BigInt(count), `round ${round}: ${sum}`);
+      }
+    } finally {
+      lib.close();
+    }
   });
 });
