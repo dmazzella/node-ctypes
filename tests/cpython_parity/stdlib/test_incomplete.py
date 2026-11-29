@@ -4,6 +4,9 @@ import warnings
 from ctypes import POINTER, Structure, c_char_p, pointer
 
 
+# Python 3.15 removed SetPointerType (deprecated since 3.13); node-ctypes
+# follows 3.14, which still has it.
+@unittest.skipUnless(hasattr(ctypes, "SetPointerType"), "ctypes.SetPointerType was removed in Python 3.15")
 class TestSetPointerType(unittest.TestCase):
     def test_incomplete_example(self):
         with warnings.catch_warnings():
