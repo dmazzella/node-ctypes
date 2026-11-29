@@ -5,6 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Performance
+
+Measured with the A/B method of
+[tests/benchmarks/README.md](tests/benchmarks/README.md) on native ARM64 Linux
+(paired fresh processes, median of both orders).
+
+- `fn.callOn(executor, ...)` with an `Executor` target passes it to the native
+  call as it is, without a per-call `{ executor, signal, job }` object: about
+  4% less per call. `{ executor, signal }` targets are unchanged.
+- A single pointer argument given as a BigInt address, `null` or `undefined`
+  takes the same native path as a Buffer (`CloseHandle(h)`, `free(null)`):
+  about 25% less per call for a BigInt, 10–15% for `null`.
+- A string passed as `c_void_p` or `POINTER(c_wchar)`, or returned by a
+  callback as `c_wchar_p`, is encoded as a NUL-terminated `wchar_t` copy in a
+  single allocation: a `c_void_p` string argument is about 3x faster (where
+  `wchar_t` is 4 bytes).
+- `c_wchar_p` signatures get the native entry function, like `c_char_p`:
+  strings, `null` and `undefined` no longer go through the JavaScript wrapper
+  (about 5% less for a short string). Where `wchar_t` is 2 bytes (Windows) the
+  string is decoded directly into the call's inline buffer.
+
 ## [2.16.1] - 2026-11-29
 
 Fixes from a review of 2.16.0: memory safety of asynchronous result
