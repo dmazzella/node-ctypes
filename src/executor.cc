@@ -105,8 +105,9 @@ double ReadMicrosOption(Napi::Env env, const Napi::Object& options, const char* 
   return micros;
 }
 
-// Nome del thread nei debugger e nei profiler (best effort).
-void NameCurrentThread(const std::string& name, const std::u16string& wide_name) {
+// Nome del thread nei debugger e nei profiler (best effort). Ogni piattaforma
+// usa uno solo dei due nomi.
+void NameCurrentThread([[maybe_unused]] const std::string& name, [[maybe_unused]] const std::u16string& wide_name) {
 #ifdef _WIN32
   // SetThreadDescription: Windows 10 1607+.
   using SetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
@@ -115,14 +116,11 @@ void NameCurrentThread(const std::string& name, const std::u16string& wide_name)
   if (set_description != nullptr) {
     set_description(::GetCurrentThread(), reinterpret_cast<const wchar_t*>(wide_name.c_str()));
   }
-  (void)name;
 #elif defined(__APPLE__)
   pthread_setname_np(name.c_str());
-  (void)wide_name;
 #else
   // Linux: al massimo 15 byte più il terminatore.
   pthread_setname_np(pthread_self(), name.substr(0, 15).c_str());
-  (void)wide_name;
 #endif
 }
 
@@ -267,7 +265,7 @@ void DeliverExecutorCompletions(Napi::Env env, Napi::Function, ExecutorQueue* qu
   std::vector<ExecutorJob> jobs;
   std::function<void(Napi::Env, std::vector<ExecutorJob>&&)> deliver;
   {
-    std::lock_guard lock(queue->mutex);
+    std::scoped_lock lock(queue->mutex);
     jobs.swap(queue->done);
     // Le chiamate concluse da qui in poi inviano una nuova notifica.
     queue->notify_pending = false;
@@ -348,7 +346,7 @@ void Executor::Start(Napi::Env env) {
   owner.release();
   channel_.Unref(env);
   {
-    std::lock_guard lock(queue_->mutex);
+    std::scoped_lock lock(queue_->mutex);
     queue_->channel = channel_;
     queue_->stopping = false;
     queue_->deliver = [this](Napi::Env deliver_env, std::vector<ExecutorJob>&& jobs) {
@@ -369,7 +367,7 @@ void Executor::Start(Napi::Env env) {
     thread_ = NativeThread([queue = queue_, name = name_, wide_name] { ExecutorLoop(queue, name, wide_name); });
   } catch (const std::system_error& e) {
     {
-      std::lock_guard lock(queue_->mutex);
+      std::scoped_lock lock(queue_->mutex);
       queue_->deliver = nullptr;
     }
     channel_.Release();
@@ -383,7 +381,7 @@ void Executor::Start(Napi::Env env) {
 
 void Executor::Stop(Napi::Env env) {
   {
-    std::lock_guard lock(queue_->mutex);
+    std::scoped_lock lock(queue_->mutex);
     queue_->stopping = true;
     queue_->deliver = nullptr;
   }
@@ -411,7 +409,7 @@ void Executor::EnvCleanup(Executor* executor) {
 void Executor::Abandon() {
   std::deque<ExecutorJob> waiting;
   {
-    std::lock_guard lock(queue_->mutex);
+    std::scoped_lock lock(queue_->mutex);
     queue_->abandoned = true;
     queue_->stopping = true;
     queue_->deliver = nullptr;
@@ -429,7 +427,7 @@ void Executor::Abandon() {
   // thread JS, senza completarle.
   std::vector<ExecutorJob> done;
   {
-    std::lock_guard lock(queue_->mutex);
+    std::scoped_lock lock(queue_->mutex);
     done.swap(queue_->done);
   }
   abandoned_ = true;
@@ -461,7 +459,7 @@ uint64_t Executor::Submit(Napi::Env env, std::unique_ptr<FFIFunction::PreparedCa
   bool parked = false;
   uint64_t finished = 0;
   {
-    std::lock_guard lock(queue_->mutex);
+    std::scoped_lock lock(queue_->mutex);
     await_inline = await_inline && queue_->waiting.empty();
     queue_->waiting.push_back(ExecutorJob{id, std::move(call)});
     queue_->submitted.fetch_add(1, std::memory_order_release);
@@ -556,7 +554,7 @@ void Executor::AwaitInline(Napi::Env env, uint64_t finished, std::chrono::nanose
   AwaitUntilChanged(queue_->finished, finished, budget);
   std::vector<ExecutorJob> jobs;
   {
-    std::lock_guard lock(queue_->mutex);
+    std::scoped_lock lock(queue_->mutex);
     if (queue_->awaited_done) {
       queue_->awaited_done = false;
       jobs.swap(queue_->done);
@@ -676,7 +674,7 @@ Napi::Value Executor::Cancel(const Napi::CallbackInfo& info) {
   const auto id = static_cast<uint64_t>(info[0].As<Napi::Number>().Int64Value());
   ExecutorJob job;
   {
-    std::lock_guard lock(queue_->mutex);
+    std::scoped_lock lock(queue_->mutex);
     const auto found =
       std::ranges::find_if(queue_->waiting, [id](const ExecutorJob& candidate) { return candidate.id == id; });
     if (found == queue_->waiting.end()) {

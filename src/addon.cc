@@ -280,8 +280,6 @@ Napi::Value CTypesAddon::DyldSharedCacheContains(const Napi::CallbackInfo& info)
       return Napi::Boolean::New(env, _dyld_shared_cache_contains_path(path.c_str()));
     }
   }
-#else
-  static_cast<void>(info);
 #endif
   return Napi::Boolean::New(env, false);
 }

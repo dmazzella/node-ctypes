@@ -267,6 +267,23 @@ describe("Node aggregate accessors, native descriptors and owner bookkeeping", f
   });
 });
 
+describe("functional definitions take align like _align_", function () {
+  it("struct(), union() and defineStruct() normalize align as a Python int", function () {
+    for (const define of [ctypes.struct, ctypes.union, ctypes.defineStruct]) {
+      for (const [align, expected] of [
+        [8n, 8],
+        [true, 1],
+        [0, 1],
+      ]) {
+        const def = define({ x: c_uint8 }, { align });
+        assert.deepStrictEqual([sizeof(def), alignment(def)], [expected, expected]);
+      }
+      assert.throws(() => sizeof(define({ x: c_uint8 }, { align: 8.5 })), { name: "TypeError", message: "an integer is required" });
+      assert.throws(() => sizeof(define({ x: c_uint8 }, { align: "8" })), { name: "TypeError", message: "'<' not supported between instances of 'str' and 'int'" });
+    }
+  });
+});
+
 describe("native StructType field setters", function () {
   it("convert the value before writing and reject memory detached meanwhile", function () {
     const Inner = new ctypes.StructType();

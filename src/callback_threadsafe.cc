@@ -55,10 +55,10 @@ bool DispatchThreadSafeCallback(Napi::Env env,
     PendingCallbackCall* call;
     ~Complete() {
       {
-        std::lock_guard<std::mutex> lock(data->pending_mutex);
+        std::scoped_lock lock(data->pending_mutex);
         std::erase_if(data->pending, [this](const PendingCallback& pending) { return pending.get() == call; });
       }
-      std::lock_guard<std::mutex> lock(call->mutex);
+      std::scoped_lock lock(call->mutex);
       call->done = true;
       call->cv.notify_one();
     }
@@ -118,7 +118,7 @@ static_assert(!std::copyable<NativeCallbackScope> && !std::movable<NativeCallbac
 void ThreadSafeCallbackState::OnEnvClosing() noexcept {
   std::vector<PendingCallback> waiting;
   {
-    std::lock_guard<std::mutex> lock(pending_mutex);
+    std::scoped_lock lock(pending_mutex);
     env_closing = true;
     waiting = pending;
   }
@@ -173,7 +173,7 @@ void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** a
   {
     // Sotto lo stesso lock di OnEnvClosing: una chiamata accodata prima della
     // chiusura viene completata da lì, una successiva non attende.
-    std::lock_guard<std::mutex> lock(data->pending_mutex);
+    std::scoped_lock lock(data->pending_mutex);
     closing = data->env_closing;
     if (!closing) {
       data->pending.push_back(call);
@@ -213,7 +213,7 @@ void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** a
     }
   }
 
-  std::unique_lock<std::mutex> lock(call->mutex);
+  std::unique_lock lock(call->mutex);
   call->cv.wait(lock, [&call] { return call->done; });
 }
 
@@ -381,7 +381,7 @@ Napi::Value ThreadSafeCallback::GetLastError(const Napi::CallbackInfo& info) {
     return env.Null();
   }
 
-  std::lock_guard<std::mutex> lock(data_->error_mutex);
+  std::scoped_lock lock(data_->error_mutex);
   if (data_->last_error.empty()) {
     return env.Null();
   }
@@ -457,7 +457,7 @@ Napi::Value ThreadSafeCallback::Drain(const Napi::CallbackInfo& info) {
   }
   std::vector<PendingCallback> pending;
   {
-    std::lock_guard<std::mutex> lock(data_->pending_mutex);
+    std::scoped_lock lock(data_->pending_mutex);
     pending = data_->pending;
   }
   size_t count = 0;

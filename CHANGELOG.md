@@ -81,6 +81,14 @@ instance`).
     is true (`_as_parameter_` is not consulted).
   - Accessors defined by a `POINTER(T)` subclass run with the pointer as
     `this`, so `this[0]` reads the pointee.
+  - `_align_` (and the `align` option of `struct()`, `union()` and
+    `defineStruct()`) takes a boolean or a BigInt as a Python int (`8n` is
+    8, `true` and `false` are 1). A non-integer number is a Python float:
+    accepted while a larger field alignment prevails (`0.5`), otherwise
+    `TypeError: an integer is required`; above the `Py_ssize_t` range it is
+    `RangeError: Python int too large to convert to C ssize_t`. They were all
+    a `RangeError`, and the `align` option rejected a string with a
+    `RangeError` instead of the `TypeError` of `_align_`.
 - **JavaScript protocols**: `Object.keys()`, `in` and
   `Object.getOwnPropertyDescriptor()` of an array (an instance or a field)
   see its element indices, not the byte indices of its memory.
@@ -89,7 +97,16 @@ instance`).
 - **TypeScript**: `POINTER()` accepts array and function pointer types,
   `LibraryLoader()` is callable without `new`, the `slice()` of a
   `POINTER(c_char)` / `POINTER(c_wchar)` is a `string`, and `sizeof()` /
-  `alignment()` accept `Array` subclasses.
+  `alignment()` accept `Array` subclasses. `_align_` and the `align` option
+  accept `number | boolean | bigint`.
+
+### Changed
+
+- **C++ modernization** (no behavior change): mutexes held for a whole scope
+  use `std::scoped_lock` (`std::unique_lock` only where a condition variable
+  waits), parameters unused on some platforms are `[[maybe_unused]]` instead
+  of `(void)` casts, and `napi_fast::Undefined()` checks the status of
+  `napi_get_undefined()`.
 
 ## [2.16.0] - 2026-11-28
 

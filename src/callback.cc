@@ -346,7 +346,7 @@ Napi::FunctionReference CallbackBufferAllocator(const Napi::CallbackInfo& info, 
 }
 
 void RecordCallbackError(CallbackBaseData* data, std::string message) {
-  std::lock_guard<std::mutex> lock(data->error_mutex);
+  std::scoped_lock lock(data->error_mutex);
   data->last_error = std::move(message);
 }
 
@@ -621,7 +621,7 @@ Napi::Value Callback::GetLastError(const Napi::CallbackInfo& info) {
     return env.Null();
   }
 
-  std::lock_guard<std::mutex> lock(data_->error_mutex);
+  std::scoped_lock lock(data_->error_mutex);
   if (data_->last_error.empty()) {
     return env.Null();
   }

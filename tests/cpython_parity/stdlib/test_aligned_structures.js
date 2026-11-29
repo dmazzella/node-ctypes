@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ARRAY, BigEndianStructure, BigEndianUnion, LittleEndianStructure, LittleEndianUnion, Structure, alignment, c_byte, c_char, c_ubyte, c_uint16, c_uint32, sizeof } from "node-ctypes";
+import { ARRAY, BigEndianStructure, BigEndianUnion, LittleEndianStructure, LittleEndianUnion, Structure, Union, alignment, c_byte, c_char, c_ubyte, c_uint16, c_uint32, sizeof } from "node-ctypes";
 import { bytes } from "../_support.js";
 
 function packUInt32(val, be) {
@@ -107,6 +107,34 @@ describe("TestAlignedStructures", function () {
       }
       assert.equal(alignment(MyStructure), 1);
       assert.equal(alignment(new MyStructure()), 1);
+    }
+  });
+
+  it("test_align_integer_kinds", function () {
+    // A boolean or a BigInt is a Python int, a non-integer number a Python float.
+    for (const base of [Structure, Union]) {
+      const make = (align) =>
+        class MyType extends base {
+          static _align_ = align;
+          static _fields_ = [["x", c_char]];
+        };
+      for (const [align, expected] of [
+        [8n, 8],
+        [3n, 3],
+        [0n, 1],
+        [true, 1],
+        [false, 1],
+        [0.5, 1],
+      ]) {
+        const MyType = make(align);
+        assert.deepEqual([sizeof(MyType), alignment(MyType)], [expected, expected]);
+      }
+      assert.throws(() => sizeof(make(8.5)), { name: "TypeError", message: "an integer is required" });
+      assert.throws(() => sizeof(make(Infinity)), { name: "TypeError", message: "an integer is required" });
+      assert.throws(() => sizeof(make(-1n)), { name: "RangeError", message: "_align_ must be a non-negative integer" });
+      assert.throws(() => sizeof(make(-1.5)), { name: "RangeError", message: "_align_ must be a non-negative integer" });
+      assert.throws(() => sizeof(make(2n ** 63n)), { name: "RangeError", message: "Python int too large to convert to C ssize_t" });
+      assert.throws(() => sizeof(make(null)), { name: "TypeError", message: "'<' not supported between instances of 'NoneType' and 'int'" });
     }
   });
 

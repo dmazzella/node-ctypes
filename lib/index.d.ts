@@ -1637,8 +1637,8 @@ export interface StructOptions {
   pack?: number | boolean | bigint | string | null;
   /** Bit field layout, as Python's `_layout_` (`"ms"` with `pack`, otherwise the platform's). */
   layout?: "gcc-sysv" | "ms";
-  /** Minimum alignment in bytes, as Python's `_align_`. */
-  align?: number;
+  /** Minimum alignment in bytes, as Python's `_align_` (a boolean or BigInt is a Python int; `0` means `1`). */
+  align?: number | boolean | bigint;
   /** If `true`, stores multi-byte fields in non-native (swapped) byte order. */
   swapped?: boolean;
 }
@@ -2047,8 +2047,8 @@ export abstract class CDataAggregate<F extends Record<string, FieldSpec> = Recor
    */
   static _layout_?: "gcc-sysv" | "ms";
 
-  /** Minimum alignment in bytes, as Python's `_align_`. */
-  static _align_?: number;
+  /** Minimum alignment in bytes, as Python's `_align_` (a boolean or BigInt is a Python int; `0` means `1`). */
+  static _align_?: number | boolean | bigint;
 
   /**
    * List of field names whose members are promoted to the parent struct.

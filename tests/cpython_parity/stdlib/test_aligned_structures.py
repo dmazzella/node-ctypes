@@ -6,6 +6,7 @@ from ctypes import (
     LittleEndianStructure,
     LittleEndianUnion,
     Structure,
+    Union,
     alignment,
     c_byte,
     c_char,
@@ -85,6 +86,31 @@ class TestAlignedStructures(unittest.TestCase):
 
             self.assertEqual(alignment(MyStructure), 1)
             self.assertEqual(alignment(MyStructure()), 1)
+
+    def test_align_integer_kinds(self):
+        for base in (Structure, Union):
+            def make(align):
+                class MyType(base):
+                    _align_ = align
+                    _fields_ = [("x", c_char)]
+
+                return MyType
+
+            for align, expected in ((8, 8), (3, 3), (0, 1), (True, 1), (False, 1), (0.5, 1)):
+                MyType = make(align)
+                self.assertEqual((sizeof(MyType), alignment(MyType)), (expected, expected))
+            with self.assertRaisesRegex(TypeError, "^an integer is required$"):
+                make(8.5)
+            with self.assertRaisesRegex(TypeError, "^an integer is required$"):
+                make(float("inf"))
+            with self.assertRaisesRegex(ValueError, "^_align_ must be a non-negative integer$"):
+                make(-1)
+            with self.assertRaisesRegex(ValueError, "^_align_ must be a non-negative integer$"):
+                make(-1.5)
+            with self.assertRaisesRegex(OverflowError, "^Python int too large to convert to C ssize_t$"):
+                make(2**63)
+            with self.assertRaisesRegex(TypeError, "^'<' not supported between instances of 'NoneType' and 'int'$"):
+                make(None)
 
     def test_oversized_structure(self):
         data = bytearray(b"\0" * 8)

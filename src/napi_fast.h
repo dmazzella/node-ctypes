@@ -273,10 +273,11 @@ inline std::atomic<bool> buffer_info_checks_type{true};
   return true;
 }
 
+// undefined, o nullptr se Node-API non lo restituisce: una chiamata che lo usa
+// (receiver di napi_call_function) fallisce allora con napi_invalid_arg.
 [[nodiscard]] inline napi_value Undefined(napi_env env) noexcept {
   napi_value undef = nullptr;
-  napi_get_undefined(env, &undef);
-  return undef;
+  return napi_get_undefined(env, &undef) == napi_ok ? undef : nullptr;
 }
 
 [[nodiscard]] inline napi_value PointerBigInt(napi_env env, uint64_t addr) {

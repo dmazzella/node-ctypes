@@ -727,11 +727,10 @@ bool FFIFunction::SimpleCall(const Args& info,
   // Argomenti variadici (oltre argtypes): tipo dedotto dal valore, come Call().
   std::array<CType, kMaxSimpleArgs> extra_types;
   // Argomento extra `index` passato come struttura (solo con WithStructExtras).
-  const auto struct_extra = [&](size_t index) {
+  const auto struct_extra = [&]([[maybe_unused]] size_t index) {
     if constexpr (WithStructExtras) {
       return typed.StructAt(index) != nullptr;
     } else {
-      static_cast<void>(index);
       return false;
     }
   };
