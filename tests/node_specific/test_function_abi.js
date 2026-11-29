@@ -406,6 +406,30 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
     }
   });
 
+  it("returns over-aligned aggregates through buffers with their alignment", { skip: process.arch !== "x64" && "the hidden return pointer is the first argument only on x86-64" }, async (t) => {
+    const executor = new c.Executor();
+    t.after(() => executor.close());
+    for (const align of [32, 64, 128]) {
+      const fields = Object.fromEntries(Array.from({ length: align / 8 }, (_, i) => [`f${i}`, c.c_uint64]));
+      class Aligned extends c.Structure {
+        static _align_ = align;
+        static _fields_ = Object.entries(fields);
+      }
+      for (const Type of [Aligned, c.struct(fields, { align })]) {
+        const where = lib.func("fixture_store_own_address", Type, []);
+        const ptr = c.CFUNCTYPE(Type)(where.address);
+        for (const call of [where, ptr]) {
+          for (const invoke of [() => call(), () => call.callAsync(), () => call.callOn(executor)]) {
+            for (let i = 0; i < 4; i++) {
+              const address = (await invoke()).f0;
+              assert.equal(address % BigInt(align), 0n, `align ${align}: return buffer at 0x${address.toString(16)}`);
+            }
+          }
+        }
+      }
+    }
+  });
+
   it("keeps large value arguments private when a C callee modifies or aliases its copies", async () => {
     const Record = c.struct({ values: c.array(c.c_uint8, 33) });
     const mutate = lib.func("fixture_large_mutate", Record, [Record, c.c_uint8]);

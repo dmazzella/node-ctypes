@@ -32,6 +32,21 @@ struct ReturnValue {
 };
 static_assert(sizeof(ReturnValue) >= sizeof(AbiWord) && sizeof(ReturnValue) >= sizeof(long double));
 
+// Allineamento delle memorie di ritorno inline (SimpleCall, PreparedCall): un
+// aggregato più allineato (_align_ > 16) usa un'area di AlignedReturnArea, perché
+// il chiamato può scriverci con istruzioni che richiedono il suo allineamento.
+inline constexpr size_t kInlineReturnAlignment = 16;
+
+// `size` byte allineati ad `alignment` (potenza di 2) dentro `buffer`: un
+// std::vector garantisce solo l'allineamento di operator new.
+[[nodiscard]] inline void* AlignedReturnArea(std::vector<uint8_t>& buffer, size_t size, size_t alignment) {
+  const size_t slack = alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__ ? alignment - 1 : 0;
+  buffer.resize(size + slack);
+  void* area = buffer.data();
+  size_t space = buffer.size();
+  return std::align(std::max<size_t>(alignment, 1), size, area, space);
+}
+
 // Firme concrete dedotte o variadiche, con CIF/plan libffi lazy.
 struct ExtraCallCache : LibffiExtraCallState {
   static_assert(frame::Plan::kMaxArgs == kMaxSimpleArgs);
@@ -574,7 +589,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
     // con <= 4 argomenti riusa gli ultimi 64 B di inline_arg_storage_ per 1 struct arg.
     alignas(16) std::array<uint8_t, kInlineArgs * ARG_SLOT_SIZE> inline_arg_storage_;
     std::array<void*, kInlineArgs> inline_arg_values_;
-    alignas(16) std::array<uint8_t, kInlineReturnSize> inline_return_storage_{};
+    alignas(kInlineReturnAlignment) std::array<uint8_t, kInlineReturnSize> inline_return_storage_{};
     std::vector<uint8_t> arg_storage_;
     std::vector<void*> arg_values_;
     std::vector<char> string_buffer_;
@@ -587,7 +602,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
     std::vector<std::vector<uint8_t>> large_arg_buffers_;  // overflow per struct/array > ARG_SLOT_SIZE
     std::vector<size_t> large_arg_indices_;  // slot degli argomenti che usano large_arg_buffers_ (in ordine)
     std::vector<uint8_t> return_buffer_;     // per ritorni struct/array > kInlineReturnSize
-    void* return_ptr_;                       // inline_return_storage_.data() o return_buffer_.data()
+    void* return_ptr_;                       // inline_return_storage_ o area allineata in return_buffer_
     Napi::Promise::Deferred deferred_;
     Napi::FunctionReference errcheck_ref_;
     bool result_handler_;
@@ -750,7 +765,13 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   // prototipo di un nuovo oggetto a ogni chiamata.
   Napi::Reference<Napi::Buffer<uint8_t>> struct_result_;
   uint8_t* struct_result_data_ = nullptr;
+  // struct_result_ è una vista su uno SharedArrayBuffer: non si può staccare.
+  bool struct_result_shared_ = false;
   Napi::Value StructResult(const void* bytes);
+  // Crea il Buffer di struct_result_ (vedi struct_result_shared_).
+  Napi::Buffer<uint8_t> NewResultBuffer(Napi::Env env, size_t size);
+  // Sostituisce struct_result_ quando la sua memoria è stata staccata.
+  Napi::Value ReplaceStructResult(Napi::Env env);
   uint32_t last_error_;  // DWORD-like (unsigned), parity Win32
   int last_errno_;       // errno è int in POSIX
 

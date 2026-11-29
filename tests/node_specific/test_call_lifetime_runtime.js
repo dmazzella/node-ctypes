@@ -915,6 +915,41 @@ describe("Buffer arguments detached during a native call", function () {
     assert.ok((await address.callAsync(kept)) > 0n);
   });
 
+  it("a view left out of bounds by shrinking its resizable ArrayBuffer is reported like a detached one", { skip: !existsSync(FIXTURE) && "native fixture not built" }, async function () {
+    using fixture = new CDLL(FIXTURE);
+    // spin 0: callOn never completes inline, so the resize always happens during the call.
+    const executor = new ctypes.Executor({ spin: 0 });
+    try {
+      const address = fixture.func("fixture_address", c_size_t, [c_void_p]);
+      const check = fixture.func("fixture_owner_check", c_int32, [c_void_p, c_void_p]);
+      const views = [(rab) => new Uint8Array(rab, 8, 8), (rab) => new Uint32Array(rab, 8), (rab) => new DataView(rab, 4, 12), (rab) => new DataView(rab, 12)];
+      for (const view of views) {
+        for (const call of [(arg) => address.callAsync(arg), (arg) => address.callOn(executor, arg)]) {
+          const rab = new ArrayBuffer(16, { maxByteLength: 32 });
+          const pending = call(view(rab));
+          rab.resize(4);
+          await assert.rejects(pending, { message: /^buffer argument: memory was detached/ });
+        }
+        const rab = new ArrayBuffer(16, { maxByteLength: 32 });
+        const shrink = callback(() => (rab.resize(4), 0), c_int32, []);
+        try {
+          assert.throws(() => check(view(rab), shrink), { message: /^argument 1: memory was detached/ });
+        } finally {
+          shrink.release();
+        }
+      }
+      // Shrinking or growing that keeps the view in bounds, and empty views, are not errors.
+      const rab = new ArrayBuffer(16, { maxByteLength: 32 });
+      const tracking = new Uint8Array(rab, 4);
+      const pending = address.callAsync(tracking);
+      rab.resize(4);
+      assert.ok((await pending) > 0n);
+      for (const empty of [new Uint8Array(0), new DataView(new ArrayBuffer(8), 8)]) assert.ok((await address.callAsync(empty)) >= 0n);
+    } finally {
+      executor.close();
+    }
+  });
+
   it("a structure passed by value is a copy: detaching its memory during the call is not an error", { skip: !existsSync(FIXTURE) && "native fixture not built" }, async function () {
     using fixture = new CDLL(FIXTURE);
     class Point extends ctypes.Structure {

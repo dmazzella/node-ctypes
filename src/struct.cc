@@ -133,12 +133,20 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
   for (const auto& field : struct_info_->GetFields()) {
     std::string fieldName = field.name;
 
-    auto field_data = [](const Napi::CallbackInfo& info, size_t offset, size_t size) -> uint8_t* {
-      Napi::Value value = info.This().As<Napi::Object>().Get("_buffer");
-      if (!value.IsBuffer() || value.As<Napi::Buffer<uint8_t>>().Length() < offset + size) {
-        throw Napi::TypeError::New(info.Env(), "Invalid struct buffer");
+    // Memoria del campo nel Buffer `_buffer` dell'istanza: TypeError se non è
+    // un Buffer abbastanza grande (anche perché staccato).
+    auto field_bytes = [](Napi::Env env, const Napi::Value& value, size_t offset, size_t size) -> uint8_t* {
+      if (!value.IsBuffer()) {
+        throw Napi::TypeError::New(env, "Invalid struct buffer");
       }
-      return value.As<Napi::Buffer<uint8_t>>().Data() + offset;
+      const auto buffer = value.As<Napi::Buffer<uint8_t>>();
+      if (buffer.Length() < offset + size) {
+        throw Napi::TypeError::New(env, "Invalid struct buffer");
+      }
+      return buffer.Data() + offset;
+    };
+    auto field_data = [field_bytes](const Napi::CallbackInfo& info, size_t offset, size_t size) -> uint8_t* {
+      return field_bytes(info.Env(), info.This().As<Napi::Object>().Get("_buffer"), offset, size);
     };
 
     // Getter
@@ -155,40 +163,62 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
       return CToJS(info.Env(), ptr, type);
     };
 
-    // Setter
-    auto setter = [field_data, offset = field.offset, size = field.size, type = field.type,
+    // Setter: il valore è convertito in una copia del campo e scritto dopo. La
+    // conversione può eseguire JS (getter, valueOf) che stacca il Buffer: il
+    // puntatore al campo si rilegge dal Buffer solo a conversione finita.
+    auto setter = [field_data, field_bytes, offset = field.offset, size = field.size, type = field.type,
                    struct_type = field.struct_type, array_type = field.array_type,
                    name = field.name](const Napi::CallbackInfo& info) -> Napi::Value {
       Napi::Env env = info.Env();
       if (info.Length() == 0) {
         return env.Undefined();
       }
-      uint8_t* ptr = field_data(info, offset, size);
+      const Napi::Value value = info[0];
+      // Un primitivo per un campo scalare si converte senza eseguire JS.
+      if (!struct_type && !array_type && !value.IsObject()) {
+        if (JSToC(value, type, std::span(field_data(info, offset, size), size)) < 0) {
+          throw Napi::TypeError::New(env, std::format("Cannot assign field '{}'", name));
+        }
+        return env.Undefined();
+      }
+      // I byte attuali del campo: una conversione che non lo scrive tutto
+      // produce lo stesso risultato di prima. Fino a 64 byte la copia è inline.
+      constexpr size_t kInlineStage = 64;
+      std::array<uint8_t, kInlineStage> inline_stage;
+      std::vector<uint8_t> heap_stage;
+      if (size > kInlineStage) {
+        heap_stage.resize(size);
+      }
+      const std::span<uint8_t> target(size > kInlineStage ? heap_stage.data() : inline_stage.data(), size);
+      const Napi::Value buffer = info.This().As<Napi::Object>().Get("_buffer");
+      std::memcpy(target.data(), field_bytes(env, buffer, offset, size), size);
       if (struct_type) {
-        if (info[0].IsBuffer()) {
-          const auto src = info[0].As<Napi::Buffer<uint8_t>>();
+        if (value.IsBuffer()) {
+          const auto src = value.As<Napi::Buffer<uint8_t>>();
           if (src.Length() < size) {
             throw Napi::RangeError::New(env, std::format("Buffer too small for field '{}'", name));
           }
-          std::memcpy(ptr, src.Data(), size);
-        } else if (info[0].IsObject()) {
-          if (!struct_type->JSToStruct(env, info[0].As<Napi::Object>(), std::span(ptr, size))) {
+          std::memcpy(target.data(), src.Data(), size);
+        } else if (value.IsObject()) {
+          if (!struct_type->JSToStruct(env, value.As<Napi::Object>(), target)) {
             return env.Undefined();
           }
         } else {
           throw Napi::TypeError::New(env, std::format("Cannot assign field '{}'", name));
         }
-        return env.Undefined();
-      }
-      if (array_type) {
-        if (!array_type->JSToArray(env, info[0], std::span(ptr, size))) {
+      } else if (array_type) {
+        if (!array_type->JSToArray(env, value, target)) {
           return env.Undefined();
         }
-        return env.Undefined();
-      }
-      if (JSToC(info[0], type, std::span(ptr, size)) < 0) {
+      } else if (JSToC(value, type, target) < 0) {
         throw Napi::TypeError::New(env, std::format("Cannot assign field '{}'", name));
       }
+      // Lo stesso oggetto resta un Buffer: basta rileggerne memoria e lunghezza.
+      const auto after = buffer.As<Napi::Buffer<uint8_t>>();
+      if (after.Length() < offset + size) {
+        throw Napi::TypeError::New(env, "Invalid struct buffer");
+      }
+      std::memcpy(after.Data() + offset, target.data(), size);
       return env.Undefined();
     };
 

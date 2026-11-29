@@ -5,24 +5,26 @@
 
 namespace ctypes {
 
-// Memoria di un argomento staccata (transfer(), transfer list) mentre il codice
-// nativo poteva usarla: è passata a un altro ArrayBuffer o è stata liberata.
-// Node-API non permette di impedirlo; la chiamata lo segnala come errore.
+// Memoria di un argomento staccata (transfer(), transfer list) o rimasta fuori
+// dai limiti di un ArrayBuffer ridimensionabile ridotto mentre il codice nativo
+// poteva usarla. Node-API non permette di impedirlo; la chiamata lo segnala
+// come errore. In entrambi i casi la vista riporta lunghezza zero: solo allora
+// serve il controllo completo, come isUnusableMemory in lib/memory/detached.js.
 [[nodiscard]] bool IsDetachedView(const Napi::Value& value) {
   if (!value.IsObject()) {
     return false;
   }
-  Napi::ArrayBuffer buffer;
+  size_t length = 0;
   if (value.IsTypedArray()) {
-    buffer = value.As<Napi::TypedArray>().ArrayBuffer();
+    length = value.As<Napi::TypedArray>().ByteLength();
   } else if (value.IsDataView()) {
-    buffer = value.As<Napi::DataView>().ArrayBuffer();
+    length = value.As<Napi::DataView>().ByteLength();
   } else if (value.IsArrayBuffer()) {
-    buffer = value.As<Napi::ArrayBuffer>();
+    return value.As<Napi::ArrayBuffer>().IsDetached();
   } else {
     return false;
   }
-  return buffer.IsDetached();
+  return length == 0 && IsUnusableEmptyMemory(value);
 }
 
 // Valori che non sono number (boolean, BigInt, errori): fuori dal percorso caldo.

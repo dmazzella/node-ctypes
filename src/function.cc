@@ -315,14 +315,15 @@ bool FFIFunction::PrepareCall(Napi::Env env) {
   }
 
   if (struct_as_buffer_ && return_type_ == CType::CTYPES_STRUCT && return_struct_info_) {
-    Napi::Buffer<uint8_t> result = Napi::Buffer<uint8_t>::New(env, return_struct_info_->GetSize());
+    const Napi::Buffer<uint8_t> result = NewResultBuffer(env, return_struct_info_->GetSize());
     struct_result_data_ = result.Data();
     struct_result_ = Napi::Persistent(result);
   }
-  const bool simple_return =
-    return_type_ == CType::CTYPES_STRUCT
-      ? struct_result_data_ != nullptr && return_struct_info_->GetSize() <= kMaxSimpleStructReturn
-      : return_type_ != CType::CTYPES_ARRAY && return_type_ != CType::CTYPES_UNION;
+  const bool simple_return = return_type_ == CType::CTYPES_STRUCT
+                               ? struct_result_data_ != nullptr &&
+                                   return_struct_info_->GetSize() <= kMaxSimpleStructReturn &&
+                                   return_struct_info_->GetAlignment() <= kInlineReturnAlignment
+                               : return_type_ != CType::CTYPES_ARRAY && return_type_ != CType::CTYPES_UNION;
   simple_call_ = arg_types_.size() <= kMaxSimpleArgs && simple_return;
   // c_wchar_p dichiarato: SimpleCall converte le stringhe corte (il resto passa a Call()).
   for (size_t i = 0; simple_call_ && i < arg_types_.size(); i++) {
@@ -557,14 +558,16 @@ CTYPES_ALWAYS_INLINE bool FFIFunction::MarshalArguments(CallContext& ctx) {
 CTYPES_ALWAYS_INLINE void FFIFunction::SelectReturnPtr(CallContext& ctx) {
   ctx.return_ptr = ctx.return_value;
   size_t ret_size = 0;
+  size_t ret_alignment = 0;
   if (return_type_ == CType::CTYPES_STRUCT && return_struct_info_) {
     ret_size = return_struct_info_->GetSize();
+    ret_alignment = return_struct_info_->GetAlignment();
   } else if (return_type_ == CType::CTYPES_ARRAY && return_array_info_) {
     ret_size = return_array_info_->GetSize();
+    ret_alignment = return_array_info_->GetAlignment();
   }
-  if (ret_size > sizeof(ReturnValue)) {
-    ctx.scratch->return_buffer.resize(ret_size);
-    ctx.return_ptr = ctx.scratch->return_buffer.data();
+  if (ret_size > sizeof(ReturnValue) || ret_alignment > alignof(ReturnValue)) {
+    ctx.return_ptr = AlignedReturnArea(ctx.scratch->return_buffer, ret_size, ret_alignment);
   }
 }
 
@@ -586,8 +589,37 @@ void FFIFunction::PublishErrorState(uint32_t last_error, int last_errno) {
 }
 
 Napi::Value FFIFunction::StructResult(const void* bytes) {
+  Napi::Value value = struct_result_.Value();
+  // Il Buffer riusato è esposto dall'API raw (_ffi.call). Se non è su uno
+  // SharedArrayBuffer chi lo riceve può staccarne la memoria (transfer()), che
+  // poi riporta NULL: allora non ci si scrive, se ne usa uno nuovo. Un Buffer
+  // di Node non si ridimensiona.
+  if (!struct_result_shared_ && napi_fast::TryVerifiedViewData(value) != struct_result_data_) [[unlikely]] {
+    value = ReplaceStructResult(value.Env());
+  }
   memcpy(struct_result_data_, bytes, return_struct_info_->GetSize());
-  return struct_result_.Value();
+  return value;
+}
+
+Napi::Buffer<uint8_t> FFIFunction::NewResultBuffer(Napi::Env env, size_t size) {
+  struct_result_shared_ = false;
+  if (size > 0 && addon_ != nullptr && !addon_->buffer_from.IsEmpty()) {
+    const Napi::Value shared =
+      addon_->shared_array_buffer_ctor.New({Napi::Number::New(env, static_cast<double>(size))});
+    const Napi::Value view = addon_->buffer_from.Call(addon_->buffer_ctor.Value(), {shared});
+    if (view.IsBuffer()) {
+      struct_result_shared_ = true;
+      return view.As<Napi::Buffer<uint8_t>>();
+    }
+  }
+  return Napi::Buffer<uint8_t>::New(env, size);
+}
+
+CTYPES_NOINLINE Napi::Value FFIFunction::ReplaceStructResult(Napi::Env env) {
+  const Napi::Buffer<uint8_t> fresh = NewResultBuffer(env, return_struct_info_->GetSize());
+  struct_result_data_ = fresh.Data();
+  struct_result_ = Napi::Persistent(fresh);
+  return fresh;
 }
 
 // Converte il valore restituito e applica errcheck se presente.

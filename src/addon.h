@@ -46,6 +46,12 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   // (IsUnusableEmptyMemory, solo per la memoria di lunghezza zero).
   Napi::FunctionReference typed_array_at;
   Napi::FunctionReference data_view_byte_length;
+  // SharedArrayBuffer, Buffer e Buffer.from, presi all'avvio: il Buffer in cui
+  // una chiamata sincrona restituisce una struct è una vista su uno
+  // SharedArrayBuffer, che non si può staccare (FFIFunction::NewResultBuffer).
+  Napi::FunctionReference shared_array_buffer_ctor;
+  Napi::FunctionReference buffer_ctor;
+  Napi::FunctionReference buffer_from;
 
   // Pool di snapshot per argomenti aggregati nei callback (non riusati, allineati a 8 byte).
   static constexpr size_t kCallbackSnapshotPoolSize = 8192;

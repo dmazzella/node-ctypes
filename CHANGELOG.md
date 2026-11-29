@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [2.16.1] - 2026-11-29
 
 Fixes from a review of 2.16.0: memory safety of asynchronous result
-conversion and of thread-safe callback release, and remaining CPython 3.14
+conversion, thread-safe callback release, struct results and field setters,
+over-aligned returns and resizable buffers, and remaining CPython 3.14
 `ctypes` differences. The parity fixes change what a few accesses return
 (a subclass field of a byte-swapped layout, a bit field of a subclass), as
 CPython does.
@@ -30,6 +31,33 @@ CPython does.
     another thread also keeps its trampoline until it is collected.
   - A failed `dlopen()` with no `dlerror()` message no longer dereferences a
     NULL pointer (Linux, macOS).
+  - The Buffer in which a synchronous call returns a structure by value is
+    reused at every call and exposed by the internal raw API
+    (`fn._ffi.call()`). It is now a view of a `SharedArrayBuffer`, which
+    cannot be detached. A raw caller that detached it (`transfer()`) made the
+    next call write into memory owned by the new `ArrayBuffer`, possibly
+    already freed. Where `SharedArrayBuffer` is not available (for example
+    `--enable-sharedarraybuffer-per-context`), a detached Buffer is replaced
+    instead.
+  - A field setter of a native `StructType` instance converts the value into
+    a copy of the field and writes it afterwards. A getter or `valueOf()` run
+    by the conversion that detached the instance's memory made the rest of the
+    conversion write into released memory; it now throws
+    `TypeError: Invalid struct buffer`.
+  - Structures and arrays with `_align_` above 16 are returned through a
+    buffer with their alignment, in synchronous calls (fast path included),
+    `callAsync()` and `callOn()`. The return buffer was aligned to 16 bytes
+    only, while the callee may store into it with instructions that require
+    the aggregate's alignment.
+  - A view left out of bounds by shrinking its resizable `ArrayBuffer` during
+    a call is reported like a detached one: a synchronous call whose callbacks
+    shrank it throws, and `callAsync()` / `callOn()` reject, with
+    `memory was detached (transfer() or a transfer list) or shrunk out of bounds ...`.
+    Only detached memory was detected.
+  - On x86-64 Linux and macOS, a zero-size structure marked to be passed in
+    memory (`memoryClass`, set for layouts with unaligned fields) no longer
+    makes libffi recompute its size from the 64-byte marker and read past the
+    argument. This case has no test: it needs AddressSanitizer.
 - **CPython parity**:
   - A field of a simple-type subclass in a byte-swapped layout is an instance
     of its swapped type (`MyInt` in a `BigEndianStructure` is `MyInt_be`,

@@ -90,6 +90,16 @@ CTypesAddon::CTypesAddon(Napi::Env env, Napi::Object exports) {
         data_view_byte_length = Napi::Persistent(getter.As<Napi::Function>());
       }
     }
+    // Assenti (es. --enable-sharedarraybuffer-per-context): NewResultBuffer usa un Buffer normale.
+    const Napi::Value shared = global.Get("SharedArrayBuffer");
+    const Napi::Value buffer = global.Get("Buffer");
+    if (shared.IsFunction() && buffer.IsFunction()) {
+      if (const Napi::Value from = buffer.As<Napi::Object>().Get("from"); from.IsFunction()) {
+        shared_array_buffer_ctor = Napi::Persistent(shared.As<Napi::Function>());
+        buffer_from = Napi::Persistent(from.As<Napi::Function>());
+        buffer_ctor = Napi::Persistent(buffer.As<Napi::Function>());
+      }
+    }
   }
   if (const napi_node_version* node = Napi::VersionManagement::GetNodeVersion(env)) {
     napi_fast::buffer_info_checks_type = node->major > 20 || (node->major == 20 && node->minor >= 12);

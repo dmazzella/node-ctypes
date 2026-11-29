@@ -266,3 +266,33 @@ describe("Node aggregate accessors, native descriptors and owner bookkeeping", f
     assert.deepStrictEqual([...arr], [0, 7]);
   });
 });
+
+describe("native StructType field setters", function () {
+  it("convert the value before writing and reject memory detached meanwhile", function () {
+    const Inner = new ctypes.StructType();
+    Inner.addField("v", ctypes.CType.UINT64);
+    const Outer = new ctypes.StructType();
+    Outer.addField("inner", Inner);
+    const instance = Outer.create();
+    const memory = new ArrayBuffer(64);
+    instance._buffer = Buffer.from(memory);
+    const value = {
+      get v() {
+        memory.transfer();
+        return 5n;
+      },
+    };
+    assert.throws(() => (instance.inner = value), { name: "TypeError", message: "Invalid struct buffer" });
+  });
+
+  it("set the fields a partial object omits to zero, as before staging", function () {
+    const Pair = new ctypes.StructType();
+    Pair.addField("x", ctypes.CType.INT32);
+    Pair.addField("y", ctypes.CType.INT32);
+    const Holder = new ctypes.StructType();
+    Holder.addField("pair", Pair);
+    const holder = Holder.create({ pair: { x: 1, y: 2 } });
+    holder.pair = { y: 7 };
+    assert.deepStrictEqual(holder.pair, { x: 0, y: 7 });
+  });
+});

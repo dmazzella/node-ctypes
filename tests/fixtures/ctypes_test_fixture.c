@@ -1758,6 +1758,14 @@ FIXTURE_API int64_t fixture_overaligned32_callback(int64_t (*cb)(int64_t,
 }
 #endif
 
+/* Stores the address of its first argument at that address. Declared as
+   returning an aggregate in memory, it receives the hidden return pointer as
+   the first argument on x86-64 (SysV and Windows) and so reports where the
+   caller placed the return buffer. */
+FIXTURE_API void fixture_store_own_address(uintptr_t* out) {
+  out[0] = (uintptr_t)out;
+}
+
 /* A call of known duration with a string argument: keeps the calling thread
  * busy for `microseconds`, then returns the length of `text` (read after the
  * wait). */

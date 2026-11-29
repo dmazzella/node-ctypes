@@ -195,8 +195,9 @@ memory stays yours while C runs on another thread. Until the promise settles:
   memory alive (and attached) for as long as C uses it.
 
 Node-API cannot prevent the detach, so node-ctypes reports it instead: a call
-whose view argument was detached meanwhile rejects with
-`buffer argument: memory was detached (transfer() or a transfer list) while the native call could use it; ...`.
+whose view argument was detached meanwhile, or left out of bounds by shrinking
+its resizable `ArrayBuffer`, rejects with
+`buffer argument: memory was detached (transfer() or a transfer list) or shrunk out of bounds while the native call could use it; ...`.
 Native code may already have read or written memory that was released, so the
 result is not reliable. The check covers views passed as arguments, not
 addresses stored inside structures or obtained with `addressof()`: keep the

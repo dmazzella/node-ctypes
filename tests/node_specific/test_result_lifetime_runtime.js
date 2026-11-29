@@ -2,6 +2,7 @@
 // symbol-address bindings, async scheduling and borrowed native-buffer details.
 // Class-based ownership contracts are mirrored in cpython_parity/lifetime.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -343,5 +344,29 @@ describe("returned structure and union ownership", { skip: !existsSync(fixture) 
     assert.equal(first, second);
     assert.equal(first.readInt32LE(), 100);
     assert.deepEqual(result, { x: 1, y: 2 });
+  });
+
+  it("a borrowed raw struct_buffer cannot be detached, or is replaced when its memory was transferred", function () {
+    const fn = lib.func("fixture_point_make", Point, [c.c_int32, c.c_int32]);
+    const borrowed = fn._ffi.call(1, 2);
+    // A view of a SharedArrayBuffer: no transfer() and no transfer list.
+    assert.ok(borrowed.buffer instanceof SharedArrayBuffer);
+    assert.throws(() => structuredClone(borrowed, { transfer: [borrowed.buffer] }), { name: "DataCloneError" });
+    assert.equal(fn._ffi.call(3, 4), borrowed);
+    assert.deepEqual([borrowed.readInt32LE(0), borrowed.readInt32LE(4)], [3, 4]);
+    // Without SharedArrayBuffer the borrowed Buffer is a plain one, replaced after a transfer().
+    const script = `
+      import * as c from ${JSON.stringify(import.meta.resolve("node-ctypes"))};
+      class Point extends c.Structure { static _fields_ = [["x", c.c_int32], ["y", c.c_int32]]; }
+      const fn = new c.CDLL(${JSON.stringify(fixture)}).func("fixture_point_make", Point, [c.c_int32, c.c_int32]);
+      const borrowed = fn._ffi.call(1, 2);
+      const moved = Buffer.from(borrowed.buffer.transfer());
+      const next = fn(3, 4);
+      const replacement = fn._ffi.call(5, 6);
+      console.log(JSON.stringify([typeof SharedArrayBuffer, next.x, next.y, moved.readInt32LE(0), moved.readInt32LE(4), replacement !== borrowed, replacement.readInt32LE(0), replacement.readInt32LE(4)]));
+    `;
+    const child = spawnSync(process.execPath, ["--enable-sharedarraybuffer-per-context", "--input-type=module", "-e", script], { encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), ["undefined", 3, 4, 1, 2, true, 5, 6]);
   });
 });

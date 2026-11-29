@@ -102,7 +102,9 @@ ffi_type* GetLibffiType(StructInfo& info) {
 
   cache.elements.clear();
 #if defined(__x86_64__) && !defined(_WIN32)
-  if (info.HasMemoryClass()) {
+  // Con size 0 libffi ricalcolerebbe la dimensione dal marcatore (64 byte) e
+  // leggerebbe oltre l'argomento: una struttura vuota segue il percorso normale.
+  if (info.HasMemoryClass() && info.GetSize() > 0) {
     cache.elements = {&kMemoryClassMarker, nullptr};
     cache.type = std::make_unique<ffi_type>();
     cache.type->size = info.GetSize();

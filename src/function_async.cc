@@ -431,18 +431,18 @@ FFIFunction::PreparedCall::PreparedCall(Napi::Env env,
 
   // Storage inline fino a kInlineReturnSize (64 B): evita allocazione heap per struct/HFA comuni.
   return_ptr_ = inline_return_storage_.data();
+  size_t ret_size = 0;
+  size_t ret_alignment = 0;
   if (return_type_ == CType::CTYPES_STRUCT && return_struct_info_) {
-    const size_t ret_size = return_struct_info_->GetSize();
-    if (ret_size > kInlineReturnSize) {
-      return_buffer_.resize(ret_size, 0);
-      return_ptr_ = return_buffer_.data();
-    }
+    ret_size = return_struct_info_->GetSize();
+    ret_alignment = return_struct_info_->GetAlignment();
   } else if (return_type_ == CType::CTYPES_ARRAY && return_array_info_) {
-    const size_t ret_size = return_array_info_->GetSize();
-    if (ret_size > kInlineReturnSize) {
-      return_buffer_.resize(ret_size, 0);
-      return_ptr_ = return_buffer_.data();
-    }
+    ret_size = return_array_info_->GetSize();
+    ret_alignment = return_array_info_->GetAlignment();
+  }
+  if (ret_size > kInlineReturnSize || ret_alignment > kInlineReturnAlignment) {
+    return_ptr_ = AlignedReturnArea(return_buffer_, ret_size, ret_alignment);
+    std::memset(return_ptr_, 0, ret_size);
   }
 
   // Ricalcola tutti i puntatori dopo il move

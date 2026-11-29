@@ -98,8 +98,8 @@ inline void* ObjectData(const Napi::Value& val, CType type) {
 }
 
 inline constexpr const char* kDetachedArgumentMessage =
-  "memory was detached (transfer() or a transfer list) while the native call could use it; native code may have "
-  "accessed memory no longer owned by this buffer";
+  "memory was detached (transfer() or a transfer list) or shrunk out of bounds while the native call could use it; "
+  "native code may have accessed memory no longer owned by this buffer";
 
 inline uintptr_t AddressFromBigInt(const Napi::Value& val) {
   bool lossless;

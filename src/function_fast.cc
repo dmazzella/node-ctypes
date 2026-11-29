@@ -1039,7 +1039,7 @@ bool FFIFunction::SimpleCall(const Args& info,
   const CountScope cache_scope(cache_entry != nullptr ? &cache_entry->in_use : nullptr);
 
   // Valore restituito: primitivo, o i byte di una struct fino a kMaxSimpleStructReturn.
-  alignas(16) std::array<std::byte, kMaxSimpleStructReturn> return_storage{};
+  alignas(kInlineReturnAlignment) std::array<std::byte, kMaxSimpleStructReturn> return_storage{};
   void* const return_value = return_storage.data();
   const uint64_t epoch = CallbackEpoch();
   const CTypesAddon::ScopelessCallbacks scopeless(addon_);
