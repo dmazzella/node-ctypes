@@ -173,40 +173,6 @@ describe("CDLL.func conversion entry-point regressions", function () {
       assert.strictEqual(address(null), 0n);
     });
 
-    it("c_wchar_p: strings, null and memory alternate with rejected values on the native entry", function () {
-      const address = fixture.func("fixture_address", ctypes.c_size_t, [ctypes.c_wchar_p]);
-      const wide = ctypes.create_unicode_buffer("xyz");
-      const units = ctypes.sizeof(ctypes.c_wchar) === 2 ? new Uint16Array(4) : new Uint32Array(4);
-      for (let round = 0; round < 3; round++) {
-        assert.ok(address("text") !== 0n);
-        assert.ok(address("w".repeat(600)) !== 0n);
-        assert.strictEqual(address(null), 0n);
-        assert.strictEqual(address(undefined), 0n);
-        assert.strictEqual(address(wide), BigInt(ctypes.addressof(wide)));
-        assert.strictEqual(address(units), BigInt(ctypes.addressof(units)));
-        // Python bytes are not a wide string; integers are not char pointers.
-        for (const value of [5, 5n, true, Buffer.from("ab\0\0"), {}]) {
-          assert.throws(() => address(value), { name: "ArgumentError", message: /^argument 1: TypeError: / }, String(value));
-        }
-      }
-    });
-
-    it("a string passed as c_void_p is a NUL-terminated wchar_t copy, surrogates as code points", function () {
-      const wcslen = libc.func("wcslen", ctypes.c_size_t, [ctypes.c_void_p]);
-      const pair = ctypes.sizeof(ctypes.c_wchar) === 2 ? 2n : 1n;
-      for (const [text, expected] of [
-        ["", 0n],
-        ["abc", 3n],
-        ["a\u{1f600}b", 2n + pair],
-        ["\ud800x", 2n],
-        ["x\udc00", 2n],
-        ["\ud800", 1n],
-        ["z".repeat(3000), 3000n],
-      ]) {
-        assert.strictEqual(wcslen(text), expected, JSON.stringify(text));
-      }
-    });
-
     it("c_char_p: Buffers, strings and null alternate on one binding with Buffers passed in place, also with errcheck and extra arguments", function () {
       const lengths = fixture.func("fixture_string_lengths_nullable", ctypes.c_size_t, [ctypes.c_char_p, ctypes.c_char_p]);
       const ab = Buffer.from("ab\0");

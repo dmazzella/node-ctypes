@@ -308,24 +308,17 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
 }
 
 // callAsync(): un worker del pool libuv. callOn(): la coda dell'Executor
-// indicato da `target`: l'Executor stesso, oppure l'oggetto di questa sola
-// invocazione ({ executor, signal, job }), quando servono il segnale di
-// annullamento o l'id della chiamata. Le conversioni degli argomenti
-// (from_param) e gli errcheck possono eseguire altre callOn, che hanno
-// ciascuna il proprio. Conversioni, errcheck e risultato sono gli stessi.
+// indicato da `target`, l'oggetto di questa sola invocazione: le conversioni
+// degli argomenti (from_param) e gli errcheck possono eseguire altre callOn,
+// che hanno ciascuna il proprio. Conversioni, errcheck e risultato sono gli stessi.
 Napi::Value FFIFunction::CallAsyncArguments(const FunctionArguments& info,
                                             const Napi::Function* errcheck,
                                             const Napi::Object* target,
                                             TypedExtras typed) {
   Napi::Env env = info.Env();
   Executor* executor = nullptr;
-  bool call_object = false;
   if (target != nullptr) {
-    executor = UnwrapTagged<Executor>(*target);
-    if (executor == nullptr) {
-      executor = UnwrapTagged<Executor>(target->Get("executor"));
-      call_object = true;
-    }
+    executor = UnwrapTagged<Executor>(target->Get("executor"));
     if (executor == nullptr) {
       throw Napi::TypeError::New(env, "callOn requires an Executor");
     }
@@ -341,10 +334,6 @@ Napi::Value FFIFunction::CallAsyncArguments(const FunctionArguments& info,
       call->KeepArguments(info);
     }
     Napi::Promise promise = call->GetPromise();
-    if (!call_object) {
-      executor->Submit(env, std::move(call));
-      return promise;
-    }
     // Un segnale annullato durante la preparazione degli argomenti (un
     // adattatore può farlo): la chiamata non viene accodata.
     if (const Napi::Value signal = target->Get("signal"); signal.IsObject()) {
