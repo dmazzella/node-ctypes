@@ -479,7 +479,12 @@ CTYPES_ALWAYS_INLINE void MarshalNumber(const Napi::Value& val, double d, CType 
       return Napi::Number::New(env, LoadReturnValue<double>(ret));
     case CType::CTYPES_POINTER: {
       void* const ptr = LoadReturnValue<void*>(ret);
-      return ptr == nullptr ? env.Null() : Napi::BigInt::New(env, reinterpret_cast<uint64_t>(ptr));
+      return ptr == nullptr ? env.Null()
+                            : Napi::BigInt::New(env, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)));
+    }
+    case CType::CTYPES_STRING: {
+      const char* const str = LoadReturnValue<const char*>(ret);
+      return str == nullptr ? env.Null() : Napi::String::New(env, str);
     }
     // CToJS legge i primi byte: il carattere passa da una copia ristretta.
     case CType::CTYPES_CHAR: {
@@ -531,6 +536,7 @@ CTYPES_ALWAYS_INLINE void InvokeUnaryPointer(void* fn, CType return_type, const 
     case CType::CTYPES_UINT64:
     case CType::CTYPES_SIZE_T:
     case CType::CTYPES_POINTER:
+    case CType::CTYPES_STRING:
       StoreReturnValue(ret, reinterpret_cast<uint64_t (*)(const void*)>(fn)(ptr));
       break;
     case CType::CTYPES_LONG:

@@ -671,6 +671,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   // Posizioni c_char_p che hanno superato inline_strings_: copiano subito nello scratch.
   uint32_t long_string_hints_ = 0;
   [[nodiscard]] static bool HintedPointer(const Napi::Value& val, PointerHint hint, void*& ptr, bool& memory);
+  [[nodiscard]] static bool ResolveHintedPointer(const Napi::Value& val, PointerHint& hint, void*& ptr, bool& memory);
 
   // Funzione d'ingresso: il wrapper JS (riferimento debole: lo tiene vivo una
   // proprietà della funzione d'ingresso) e se ogni chiamata va a lui.

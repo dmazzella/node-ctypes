@@ -5,6 +5,32 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.16.2] - 2026-11-30
+
+### Performance
+
+- **`readValue()` on raw addresses**: added `c_void_p`, `c_size_t`,
+  `c_ssize_t`, and `c_bool` to `nativeReadTypes`, avoiding per-read external
+  `Buffer` allocations (`ptrToBuffer`) when reading pointers, size types, or
+  booleans from numeric/`BigInt` addresses (including `POINTER(c_void_p)`
+  indexing).
+- **Pointer-handle call paths (`UnaryPointerCall`, `DirectPointerCall`,
+  `UnaryStringEntry`)**:
+  - `UnaryPointerCall` now accepts `BigInt` addresses, `null`, and
+    `undefined` on the direct path, and shares `ResolveHintedPointer` with
+    `DirectPointerCall` using per-position `PointerHint` (`kBigInt`,
+    `kNullish`, `kNone`) to avoid redundant `TryViewData` / `TryBigIntWord`
+    probes.
+  - Added `CTYPES_STRING` (`c_char_p`) direct return support in
+    `ReturnScalar`, `InvokeUnaryPointer`, `UnaryPointerCall`,
+    `DirectPointerCall`, and `UnaryStringEntry`.
+- **JavaScript call specialization (`specializeCall`)**: cached `ffiFunc.call`
+  and added direct fast paths for `BigInt`, `null`, and `undefined` pointer
+  handles (plus `c_char_p` string arguments in arities 2–4) across 1–4
+  argument signatures with a `c_void_p` first parameter, bypassing per-call
+  `C0`/`N0` JS conversion wrappers while preserving all object, callback,
+  `errcheck`, and validation fallbacks.
+
 ## [2.16.1] - 2026-11-29
 
 Fixes from a review of 2.16.0: memory safety of asynchronous result

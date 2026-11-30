@@ -21,7 +21,49 @@ static_assert(kCoreDirectMaxArgs == direct::kMaxDirectArgs);
 // puntatore, ...): il valore è convertito da ReturnScalar secondo return_type_.
 struct AnyScalarReturn {};
 
+[[nodiscard]] constexpr bool IsDirectPointerReturn(CType type) noexcept {
+  return IsDirectScalarReturn(type) || type == CType::CTYPES_STRING;
+}
+
 }  // namespace
+
+// Risolve un puntatore (Buffer/TypedArray, BigInt, null/undefined) aggiornando
+// l'hint della posizione: evita la chiamata a TryViewData sui ripetuti handle BigInt.
+CTYPES_ALWAYS_INLINE bool FFIFunction::ResolveHintedPointer(const Napi::Value& val,
+                                                            PointerHint& hint,
+                                                            void*& ptr,
+                                                            bool& memory) {
+  if (hint == PointerHint::kBigInt) {
+    if (uint64_t addr; napi_fast::TryBigIntWord(val, addr)) [[likely]] {
+      ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(addr));
+      return true;
+    }
+  } else if (hint == PointerHint::kNullish) {
+    if (const napi_valuetype kind = val.Type(); kind == napi_null || kind == napi_undefined) [[likely]] {
+      return true;
+    }
+  }
+  ptr = napi_fast::TryViewData(val);
+  if (ptr != nullptr) {
+    memory = true;
+    hint = PointerHint::kNone;
+    return true;
+  }
+  if (hint != PointerHint::kBigInt) {
+    if (uint64_t addr; napi_fast::TryBigIntWord(val, addr)) {
+      ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(addr));
+      hint = PointerHint::kBigInt;
+      return true;
+    }
+  }
+  if (hint != PointerHint::kNullish) {
+    if (const napi_valuetype kind = val.Type(); kind == napi_null || kind == napi_undefined) {
+      hint = PointerHint::kNullish;
+      return true;
+    }
+  }
+  return false;
+}
 
 template <typename Args, bool HasErrcheck>
   requires(std::same_as<Args, Napi::CallbackInfo> || std::same_as<Args, FunctionArguments>)
@@ -372,7 +414,7 @@ Napi::Value FFIFunction::MakeEntry(const Napi::CallbackInfo& info) {
   }
   if (callback == default_callback && !scalar_as_buffer_) {
     if (declared == 1 && arg_types_[0] == CType::CTYPES_STRING && frame_plan_.invoker &&
-        IsDirectScalarReturn(return_type_)) {
+        IsDirectPointerReturn(return_type_)) {
       callback = &FFIFunction::UnaryStringEntry;
     } else if (fixed_invoker_ && declared <= kCoreDirectMaxArgs && std::ranges::all_of(arg_types_, [](CType t) {
                  return t == CType::CTYPES_INT32 || t == CType::CTYPES_DOUBLE || t == CType::CTYPES_FLOAT;
@@ -484,10 +526,10 @@ void FFIFunction::InstallFastCall(Napi::Env env) {
                            : declared <= 16            ? &FFIFunction::FastCall<16>
                                                        : &FFIFunction::FastCall<kMaxSimpleArgs>;
   if (declared == 1 && arg_types_[0] == CType::CTYPES_POINTER && frame_plan_.invoker && !scalar_as_buffer_ &&
-      IsDirectScalarReturn(return_type_)) {
+      IsDirectPointerReturn(return_type_)) {
     callback = &FFIFunction::UnaryPointerCall<false>;
   } else if (declared >= 2 && declared <= 4 && frame_plan_.invoker && !scalar_as_buffer_ &&
-             IsDirectScalarReturn(return_type_) &&
+             IsDirectPointerReturn(return_type_) &&
              std::ranges::any_of(arg_types_, [](CType t) { return t == CType::CTYPES_POINTER; }) &&
              std::ranges::all_of(arg_types_, [](CType t) {
                return t == CType::CTYPES_POINTER || t == CType::CTYPES_INT32 || t == CType::CTYPES_UINT32 ||
@@ -1561,8 +1603,17 @@ napi_value FFIFunction::UnaryPointerCall(napi_env env, napi_callback_info info) 
     }
     if (argc == 1 && self->simple_call_ && self->call_depth_ == 0 && self->errcheck_callback_.IsEmpty()) [[likely]] {
       const Napi::Value val(env, args[0]);
-      void* const ptr = VerifiedView ? napi_fast::TryVerifiedViewData(val) : napi_fast::TryViewData(val);
-      if (ptr != nullptr) [[likely]] {
+      void* ptr = nullptr;
+      bool memory = false;
+      bool accepted = false;
+      if constexpr (VerifiedView) {
+        ptr = napi_fast::TryVerifiedViewData(val);
+        memory = ptr != nullptr;
+        accepted = memory;
+      } else {
+        accepted = ResolveHintedPointer(val, self->pointer_hints_[0], ptr, memory);
+      }
+      if (accepted) [[likely]] {
         const LibraryCallScope scope(self->library_, env);
         const CountScope depth(&self->call_depth_);
         const uint64_t epoch = self->CallbackEpoch();
@@ -1577,7 +1628,7 @@ napi_value FFIFunction::UnaryPointerCall(napi_env env, napi_callback_info info) 
           self->fn_ptr_, self->return_type_, ptr, out.data());
         self->CaptureErrorState(saved);
         ThrowIfForeignFault(Napi::Env(env), fault);
-        if (self->CallbackEpoch() != epoch && IsDetachedView(val)) [[unlikely]] {
+        if (memory && self->CallbackEpoch() != epoch && IsDetachedView(val)) [[unlikely]] {
           throw Napi::Error::New(env, std::format("argument 1: {}", kDetachedArgumentMessage));
         }
         return ReturnScalar(env, self->return_type_, out.data());
@@ -1615,21 +1666,19 @@ napi_value FFIFunction::DirectPointerCall(napi_env env, napi_callback_info info)
         uint8_t* slot = self->frame_plan_.At(words.data(), i);
         const Napi::Value val(env, args[i]);
         switch (self->arg_types_[i]) {
-          case CType::CTYPES_POINTER:
-            if (void* ptr = napi_fast::TryViewData(val); ptr != nullptr) [[likely]] {
+          case CType::CTYPES_POINTER: {
+            void* ptr = nullptr;
+            bool memory = false;
+            if (ResolveHintedPointer(val, self->pointer_hints_[i], ptr, memory)) {
               StoreArgument(slot, ptr);
-              memory_args |= 1u << i;
-            } else if (uint64_t addr; napi_fast::TryBigIntWord(val, addr)) {
-              StoreArgument(slot, reinterpret_cast<void*>(static_cast<uintptr_t>(addr)));
-            } else {
-              const auto kind = val.Type();
-              if (kind == napi_null || kind == napi_undefined) {
-                StoreArgument(slot, static_cast<void*>(nullptr));
-              } else {
-                complete = false;
+              if (memory) {
+                memory_args |= 1u << i;
               }
+            } else {
+              complete = false;
             }
             break;
+          }
           case CType::CTYPES_INT32:
             if (double d; napi_fast::TryDouble(val, d)) [[likely]] {
               if (int32_t v; TryExactInt(d, v)) [[likely]] {

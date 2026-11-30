@@ -479,7 +479,8 @@ describe("CDLL.func conversion entry-point regressions", function () {
       assert.throws(() => charPtrAddr(42), /argument 1/);
       assert.ok(charPtrAddr("short-again") !== 0n);
 
-      // UnaryPointerCall across view types, scalars, errors and errcheck
+      // UnaryPointerCall across view types, BigInt/null/undefined hint transitions,
+      // c_char_p (CTYPES_STRING) return, errors and errcheck
       const sum4 = fixture.func("fixture_sum_int4", ctypes.c_int32, [ctypes.c_void_p]);
       const raw = new Int32Array([10, 20, 30, 40]);
       const buf = Buffer.from(raw.buffer);
@@ -488,32 +489,89 @@ describe("CDLL.func conversion entry-point regressions", function () {
       assert.strictEqual(sum4(raw), 100);
       assert.strictEqual(sum4(dv), 100);
       assert.strictEqual(sum4(ctypes.addressof(buf)), 100);
+      assert.strictEqual(sum4(ctypes.addressof(buf)), 100); // kBigInt hint hit
+      assert.strictEqual(sum4(buf), 100); // kBigInt -> Buffer transition
       assert.throws(() => sum4(1.5), /cannot be interpreted as ctypes.c_void_p/);
       sum4.errcheck = (r) => r * 2;
       try {
         assert.strictEqual(sum4(buf), 200);
+        assert.strictEqual(sum4(ctypes.addressof(buf)), 200);
       } finally {
         sum4.errcheck = null;
       }
       assert.strictEqual(sum4(buf), 100);
+
+      const echoStr = fixture.func("fixture_echo_pointer", ctypes.c_char_p, [ctypes.c_void_p]);
+      const utf8Buf = Buffer.from("ciao mondo\0", "utf8");
+      const utf8Addr = BigInt(ctypes.addressof(utf8Buf));
+      assert.strictEqual(echoStr(null), null);
+      assert.strictEqual(echoStr(undefined), null);
+      assert.strictEqual(echoStr(utf8Buf), "ciao mondo");
+      assert.strictEqual(echoStr(utf8Addr), "ciao mondo");
+      assert.strictEqual(echoStr(utf8Addr), "ciao mondo");
+      assert.strictEqual(echoStr(utf8Buf), "ciao mondo");
+      assert.strictEqual(echoStr(null), null);
+
+      const addressVoid = fixture.func("fixture_address", ctypes.c_size_t, [ctypes.c_void_p]);
+      assert.strictEqual(addressVoid(-1n), (1n << BigInt(ctypes.sizeof(ctypes.c_void_p) * 8)) - 1n);
+      assert.strictEqual(addressVoid(1n << 64n), 0n);
+
+      // readValue via nativeReadTypes for c_void_p, c_bool, and c_void_p subclass
+      const ptrSlot = Buffer.alloc(ctypes.sizeof(ctypes.c_void_p));
+      const ptrSlotAddr = BigInt(ctypes.addressof(ptrSlot));
+      assert.strictEqual(ctypes.readValue(ptrSlotAddr, ctypes.c_void_p), null);
+      ctypes.writeValue(ptrSlot, ctypes.c_void_p, 0x123456n);
+      assert.strictEqual(ctypes.readValue(ptrSlotAddr, ctypes.c_void_p), 0x123456n);
+      class CustomVoidP extends ctypes.c_void_p {}
+      const customPtr = ctypes.readValue(ptrSlotAddr, CustomVoidP);
+      assert.ok(customPtr instanceof CustomVoidP);
+      assert.strictEqual(customPtr.value, 0x123456n);
+      assert.throws(() => ctypes.readValue(0n, ctypes.c_void_p), TypeError);
+
+      const boolSlot = Buffer.from([0, 7]);
+      const boolSlotAddr = BigInt(ctypes.addressof(boolSlot));
+      assert.strictEqual(ctypes.readValue(boolSlotAddr, ctypes.c_bool), false);
+      assert.strictEqual(ctypes.readValue(boolSlotAddr, ctypes.c_bool, 1), true);
 
       // DirectPointerCall (2-4 args with pointers + ints): memset & qsort edge cases
       const libc = new ctypes.CDLL(process.platform === "win32" ? "msvcrt.dll" : null);
       try {
         const memsetFn = libc.func("memset", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_int32, ctypes.c_size_t]);
         const target = Buffer.alloc(32);
-        assert.strictEqual(memsetFn(target, 0x5a, 32), ctypes.addressof(target));
+        const targetAddr = ctypes.addressof(target);
+        assert.strictEqual(memsetFn(target, 0x5a, 32), targetAddr);
         assert.strictEqual(target[0], 0x5a);
         assert.strictEqual(target[31], 0x5a);
         const sub = new Uint8Array(target.buffer, target.byteOffset + 8, 8);
-        assert.strictEqual(memsetFn(sub, 0x22, 8), ctypes.addressof(target) + 8n);
+        assert.strictEqual(memsetFn(sub, 0x22, 8), targetAddr + 8n);
         assert.strictEqual(target[7], 0x5a);
         assert.strictEqual(target[8], 0x22);
         assert.strictEqual(target[15], 0x22);
         assert.strictEqual(target[16], 0x5a);
-        assert.strictEqual(memsetFn(ctypes.addressof(target), 0x11, 4n), ctypes.addressof(target));
+        assert.strictEqual(memsetFn(targetAddr, 0x11, 4n), targetAddr);
+        assert.strictEqual(memsetFn(targetAddr, 0x11, 4), targetAddr); // kBigInt hint hit
         assert.strictEqual(target[0], 0x11);
         assert.strictEqual(target[4], 0x5a);
+        // Invalid primitive argument on BigInt fast-path must still reject
+        assert.throws(() => memsetFn(targetAddr, "bad", 4), /argument 2/);
+        assert.throws(() => memsetFn(targetAddr, 0x11, "bad"), /argument 3/);
+
+        // DirectPointerCall with CTYPES_STRING return (c_char_p) and Case 4 c_char_p arg
+        const memchrStr = libc.func("memchr", ctypes.c_char_p, [ctypes.c_void_p, ctypes.c_int32, ctypes.c_size_t]);
+        const hay = Buffer.from("hello world\0", "utf8");
+        const hayAddr = BigInt(ctypes.addressof(hay));
+        assert.strictEqual(memchrStr(hayAddr, "w".charCodeAt(0), hay.length), "world");
+        assert.strictEqual(memchrStr(hay, "w".charCodeAt(0), hay.length), "world");
+        assert.strictEqual(memchrStr(hayAddr, "z".charCodeAt(0), hay.length), null);
+
+        const case4Cb = ctypes.callback((_p, s, n, extra) => (s ? s.length : 0) + n + (extra === null ? 0 : 1), ctypes.c_int32, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_void_p]);
+        try {
+          const case4Fn = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_void_p)(case4Cb.pointer);
+          assert.strictEqual(case4Fn(hayAddr, "abc", 10, null), 13);
+          assert.strictEqual(case4Fn(null, null, 5, hayAddr), 6);
+        } finally {
+          case4Cb.release();
+        }
         // Boolean, zero-length buffer, pre-detached view, and negative/large BigInt fallbacks on DirectPointerCall
         assert.strictEqual(memsetFn(target, true, 2), ctypes.addressof(target));
         assert.strictEqual(target[0], 1);
