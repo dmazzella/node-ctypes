@@ -7,29 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.16.2] - 2026-11-30
 
+Performance improvements for pointer-handle calls, C string returns, and
+raw-address reads, with no behavior changes.
+
 ### Performance
 
-- **`readValue()` on raw addresses**: added `c_void_p`, `c_size_t`,
-  `c_ssize_t`, and `c_bool` to `nativeReadTypes`, avoiding per-read external
-  `Buffer` allocations (`ptrToBuffer`) when reading pointers, size types, or
-  booleans from numeric/`BigInt` addresses (including `POINTER(c_void_p)`
-  indexing).
-- **Pointer-handle call paths (`UnaryPointerCall`, `DirectPointerCall`,
-  `UnaryStringEntry`)**:
-  - `UnaryPointerCall` now accepts `BigInt` addresses, `null`, and
-    `undefined` on the direct path, and shares `ResolveHintedPointer` with
-    `DirectPointerCall` using per-position `PointerHint` (`kBigInt`,
-    `kNullish`, `kNone`) to avoid redundant `TryViewData` / `TryBigIntWord`
-    probes.
-  - Added `CTYPES_STRING` (`c_char_p`) direct return support in
-    `ReturnScalar`, `InvokeUnaryPointer`, `UnaryPointerCall`,
-    `DirectPointerCall`, and `UnaryStringEntry`.
-- **JavaScript call specialization (`specializeCall`)**: cached `ffiFunc.call`
-  and added direct fast paths for `BigInt`, `null`, and `undefined` pointer
-  handles (plus `c_char_p` string arguments in arities 2–4) across 1–4
-  argument signatures with a `c_void_p` first parameter, bypassing per-call
-  `C0`/`N0` JS conversion wrappers while preserving all object, callback,
-  `errcheck`, and validation fallbacks.
+- `readValue()` on a numeric or `BigInt` address now reads `c_void_p`,
+  `c_size_t`, `c_ssize_t`, and `c_bool` natively instead of allocating an
+  external `Buffer` per call, also speeding up `POINTER(c_void_p)` indexing.
+- A `c_void_p` handle passed as a `BigInt` address, `null`, or `undefined`
+  now takes the direct native call path for 1–4 argument signatures without
+  running the JavaScript pointer converter on each call, with per-position
+  type hints across `Buffer`, `BigInt`, and `null` calls (and direct string
+  forwarding for `c_char_p` arguments in 2–4 argument calls).
+- Functions returning `c_char_p` from a single pointer or `c_char_p`
+  argument, or from 2–4 pointer/integer arguments, now convert the returned
+  string on the direct native path.
 
 ## [2.16.1] - 2026-11-29
 
@@ -3143,7 +3136,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.16.1...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.16.2...HEAD
+[2.16.2]: https://github.com/dmazzella/node-ctypes/compare/v2.16.1...v2.16.2
 [2.16.1]: https://github.com/dmazzella/node-ctypes/compare/v2.16.0...v2.16.1
 [2.16.0]: https://github.com/dmazzella/node-ctypes/compare/v2.15.5...v2.16.0
 [2.15.5]: https://github.com/dmazzella/node-ctypes/compare/v2.15.4...v2.15.5
