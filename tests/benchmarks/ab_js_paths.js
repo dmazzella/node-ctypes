@@ -19,26 +19,14 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-
-function argValue(name, fallback) {
-  const index = process.argv.indexOf(name);
-  return index >= 0 ? process.argv[index + 1] : fallback;
-}
-
-const libA = argValue("--a");
-const libB = argValue("--b");
-if (!libA || !libB) {
-  console.error("Usage: ab_js_paths.js --a <lib/index.js> --b <lib/index.js> [--pairs N] [--filter names]");
-  process.exit(2);
-}
-const pairs = Math.max(5, Number(argValue("--pairs", "5")));
-const filter = argValue("--filter");
+import { parseArgs } from "node:util";
 const bench = path.join(path.dirname(fileURLToPath(import.meta.url)), "benchmark_js_paths.js");
 
-function runOnce(lib) {
+function runOnce(lib, filter) {
   const args = [bench, "--json", "--lib", lib];
   if (filter) args.push("--filter", filter);
   const child = spawnSync(process.execPath, args, { encoding: "utf8", maxBuffer: 1 << 20 });
+  if (child.error) throw child.error;
   if (child.status !== 0) {
     throw new Error(`benchmark failed for ${lib}:\n${child.stderr}`);
   }
@@ -58,36 +46,66 @@ function summarize(ratios) {
   return { median: quantile(sorted, 0.5), iqr: quantile(sorted, 0.75) - quantile(sorted, 0.25) };
 }
 
-// ratios[order][case] = list of B/A ratios
-const ratios = { AB: {}, BA: {} };
-for (let i = 0; i < pairs; i++) {
-  for (const order of ["AB", "BA"]) {
-    const first = runOnce(order === "AB" ? libA : libB);
-    const second = runOnce(order === "AB" ? libB : libA);
-    const a = order === "AB" ? first : second;
-    const b = order === "AB" ? second : first;
-    for (const name of Object.keys(a)) {
-      (ratios[order][name] ??= []).push(b[name] / a[name]);
+export function compareBuilds(pairs, measureA, measureB, progress) {
+  if (!Number.isSafeInteger(pairs) || pairs < 5) throw new RangeError("--pairs must be an integer >= 5");
+  let cases;
+  for (let i = 0; i < pairs; i++) {
+    for (const order of ["AB", "BA"]) {
+      const [a, b] = order === "AB" ? [measureA(), measureB()] : [measureB(), measureA()].reverse();
+      for (const sample of [a, b]) {
+        if (!sample || typeof sample !== "object" || Array.isArray(sample)) throw new TypeError("Expected an object of benchmark times");
+        const names = Object.keys(sample);
+        if (names.length === 0) throw new Error("No benchmark cases selected");
+        cases ??= new Map(names.map((name) => [name, { AB: [], BA: [] }]));
+        if (names.length !== cases.size || names.some((name) => !cases.has(name))) throw new Error("Benchmark cases differ between samples");
+        for (const name of names) if (!Number.isFinite(sample[name]) || sample[name] <= 0) throw new RangeError(`Invalid time for ${name}`);
+      }
+      for (const [name, ratios] of cases) {
+        const ratio = b[name] / a[name];
+        if (!Number.isFinite(ratio) || ratio <= 0) throw new RangeError(`Invalid ratio for ${name}`);
+        ratios[order].push(ratio);
+      }
     }
+    progress?.(i + 1);
   }
-  process.stderr.write(`pair ${i + 1}/${pairs} done\n`);
+  return Array.from(cases, ([name, ratios]) => {
+    const ab = summarize(ratios.AB),
+      ba = summarize(ratios.BA);
+    const verdict = ab.iqr > 0.05 || ba.iqr > 0.05 ? "noisy: add pairs" : ab.median > 1.05 && ba.median > 1.05 ? "REGRESSION" : "ok";
+    return { name, ab, ba, verdict };
+  });
 }
 
-console.log(`A: ${libA}\nB: ${libB}\n${pairs} pairs per order, Node ${process.version} ${process.platform}/${process.arch}\n`);
-console.log(`${"case".padEnd(28)} ${"B/A (A→B)".padStart(10)} ${"IQR".padStart(7)} ${"B/A (B→A)".padStart(10)} ${"IQR".padStart(7)}  verdict`);
-let rejected = false;
-for (const name of Object.keys(ratios.AB)) {
-  const ab = summarize(ratios.AB[name]);
-  const ba = summarize(ratios.BA[name]);
-  let verdict = "ok";
-  if (ab.iqr > 0.05 || ba.iqr > 0.05) verdict = "noisy: add pairs";
-  if (ab.median > 1.05 && ba.median > 1.05) {
-    verdict = "REGRESSION (>5% in both orders)";
-    rejected = true;
+function main() {
+  const { values } = parseArgs({ options: { a: { type: "string" }, b: { type: "string" }, pairs: { type: "string", default: "5" }, filter: { type: "string" } } });
+  if (!values.a || !values.b) throw new Error("Usage: ab_js_paths.js --a <lib/index.js> --b <lib/index.js> [--pairs N] [--filter names]");
+  if (process.env.NODE_CTYPES_NATIVE_PATH !== undefined) throw new Error("Unset NODE_CTYPES_NATIVE_PATH so each build loads its own addon");
+  if (values.filter?.split(",").some((pattern) => !pattern.trim())) throw new Error("--filter requires nonempty case names");
+  const pairs = Number(values.pairs);
+  const rows = compareBuilds(
+    pairs,
+    () => runOnce(values.a, values.filter),
+    () => runOnce(values.b, values.filter),
+    (n) => process.stderr.write(`pair ${n}/${pairs} done\n`),
+  );
+  console.log(`A: ${values.a}\nB: ${values.b}\n${pairs} pairs per order, Node ${process.version} ${process.platform}/${process.arch}\n`);
+  console.log(`${"case".padEnd(28)} ${"B/A (A→B)".padStart(10)} ${"IQR".padStart(7)} ${"B/A (B→A)".padStart(10)} ${"IQR".padStart(7)}  verdict`);
+  for (const { name, ab, ba, verdict } of rows) {
+    const fmt = (v) => v.toFixed(3).padStart(10);
+    const pct = (v) => `${(v * 100).toFixed(1)}%`.padStart(7);
+    console.log(`${name.padEnd(28)} ${fmt(ab.median)} ${pct(ab.iqr)} ${fmt(ba.median)} ${pct(ba.iqr)}  ${verdict}`);
   }
-  const fmt = (v) => v.toFixed(3).padStart(10);
-  const pct = (v) => `${(v * 100).toFixed(1)}%`.padStart(7);
-  console.log(`${name.padEnd(28)} ${fmt(ab.median)} ${pct(ab.iqr)} ${fmt(ba.median)} ${pct(ba.iqr)}  ${verdict}`);
+  const rejected = rows.some(({ verdict }) => verdict === "REGRESSION");
+  const noisy = rows.some(({ verdict }) => verdict === "noisy: add pairs");
+  console.log(rejected ? "\nVariant B rejected: at least one case regressed in both orders." : noisy ? "\nInconclusive: collect more pairs." : "\nNo case regressed by more than 5% in both orders.");
+  return rejected ? 1 : noisy ? 3 : 0;
 }
-console.log(rejected ? "\nVariant B rejected: at least one case regressed in both orders." : "\nNo case regressed by more than 5% in both orders.");
-process.exitCode = rejected ? 1 : 0;
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    process.exitCode = main();
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 2;
+  }
+}

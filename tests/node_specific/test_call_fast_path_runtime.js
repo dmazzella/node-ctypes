@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it, before, after } from "node:test";
 import * as ctypes from "node-ctypes";
+import { scalarTypeInfo } from "../../lib/types/scalar-protocol.js";
 import { SKIP_WINDOWS_ARM64_VARIADIC_FP } from "../cpython_parity/_support.js";
 
 const platform = os.platform();
@@ -744,6 +745,48 @@ describe("CDLL.func conversion entry-point regressions", function () {
       } finally {
         await executor.close();
       }
+    });
+
+    it("wraps plain-object struct errors, validates fixed args before entry extras, enforces CTYPES_MAX_ARGCOUNT on _callExtra, and keeps swapped scalarTypeInfo", function () {
+      // 1) ArgumentError wrapping on arities 1-4 plain-object struct() calls without errcheck
+      const Pt = ctypes.struct({ x: ctypes.c_int32, y: ctypes.c_int32 });
+      const echoPt = fixture.func("fixture_bytes_8_echo", Pt, [Pt]);
+      assert.throws(
+        () => echoPt({ x: 1.5, y: 2 }),
+        (e) => e instanceof ctypes.ArgumentError && /argument 1: TypeError:/.test(e.message),
+      );
+      const sumPt2 = fixture.func("fixture_point_sum_extra", ctypes.c_int32, [Pt, ctypes.c_int32]);
+      assert.throws(
+        () => sumPt2({ x: 1.5, y: 2 }, 0),
+        (e) => e instanceof ctypes.ArgumentError && /argument 1: TypeError:/.test(e.message),
+      );
+
+      // 2) Left-to-right validation order in SimpleCall<Entry=true> when needs_typed_extras is set
+      const variadic = fixture.func("fixture_first_char_variadic", ctypes.c_int32, [ctypes.c_char_p]);
+      assert.strictEqual(variadic("a", new ctypes.c_double(2.0)), 97);
+      const detached = new ctypes.c_double(3.0);
+      detached._buffer.buffer.transfer();
+      assert.throws(
+        () => variadic(123, detached),
+        (e) => e instanceof ctypes.ArgumentError && /argument 1:/.test(e.message),
+      );
+
+      // 3) specializeCall case 2 (_callExtra) enforces CTYPES_MAX_ARGCOUNT (1024)
+      const varPtr = fixture.func("fixture_variadic_sum", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32]);
+      const args1025 = [null, 1];
+      for (let i = 0; i < 1023; i++) args1025.push(i);
+      assert.throws(
+        () => varPtr(...args1025),
+        (e) => e instanceof ctypes.ArgumentError && /too many arguments \(1025\), maximum is 1024/.test(e.message),
+      );
+
+      // 4) swapped scalarTypeInfo resets entrySlot / entryRead after variants[0] was cached
+      assert.strictEqual(variadic("b", new ctypes.c_int32(42)), 98);
+      const infoBE = scalarTypeInfo(ctypes.c_int32, true);
+      assert.strictEqual(infoBE.entrySlot, undefined);
+      assert.strictEqual(infoBE.entryRead, undefined);
+      const beBuf = Buffer.from([0, 0, 0, 1]);
+      assert.strictEqual(ctypes.c_int32.__ctype_be__.from_buffer(beBuf).value, 1);
     });
   });
 });

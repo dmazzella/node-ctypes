@@ -192,6 +192,31 @@ describe("memoryview_at views", function () {
     assert.deepStrictEqual([...arr], [1, 2, 3, 4]);
   });
 
+  for (const [method, encoded, malformed] of [
+    ["setFromHex", "aabb", "ccddeezz"],
+    ["setFromBase64", "qrs=", "zN3u!!!!"],
+  ]) {
+    it(`a read-only view does not allow ${method}`, function () {
+      const bytes = Buffer.from([1, 2, 3]);
+      const view = c.memoryview_at(c.addressof(bytes), bytes.length, true);
+      if (typeof Buffer.prototype[method] !== "function") {
+        assert.equal(view[method], undefined);
+        return;
+      }
+      assert.throws(() => view[method](encoded), { name: "TypeError", message: "cannot modify read-only memory" });
+      assert.deepEqual([...bytes], [1, 2, 3]);
+    });
+
+    it(`${method} writes decoded bytes back to native memory`, { skip: typeof Buffer.prototype[method] !== "function" }, function () {
+      const bytes = Buffer.from([1, 2, 3, 4, 5, 6]);
+      const view = c.memoryview_at(c.addressof(bytes), bytes.length);
+      assert.deepEqual(view[method](encoded), { read: 4, written: 2 });
+      assert.deepEqual([...bytes], [0xaa, 0xbb, 3, 4, 5, 6]);
+      assert.throws(() => view[method](malformed), SyntaxError);
+      assert.deepEqual([...bytes], [0xcc, 0xdd, 0xee, 4, 5, 6]);
+    });
+  }
+
   it("util.inspect shows the bytes of read-only views and their sub-views", function () {
     const arr = c.ARRAY(c.c_uint8, 4)(1, 2, 3, 4);
     const view = c.memoryview_at(c.addressof(arr), 4, true);
@@ -199,6 +224,34 @@ describe("memoryview_at views", function () {
     arr[0] = 9;
     assert.strictEqual(util.inspect(view.subarray(0, 2)), "<Buffer 09 02>");
     assert.strictEqual(util.inspect(c.memoryview_at(Buffer.from([5, 6]), 2, true)), "<Buffer 05 06>");
+  });
+
+  it("readonly callbacks receive the live facade, not writable storage", function () {
+    const arr = c.ARRAY(c.c_uint8, 3)(1, 2, 3);
+    const view = c.memoryview_at(c.addressof(arr), 3, true);
+    const sub = view.slice(1);
+    assert.equal(view.parent, undefined);
+    assert.equal(sub.parent, undefined);
+    assert.deepEqual(
+      [
+        ...sub.map((byte, i, self) => {
+          assert.equal(self, sub);
+          if (i === 0) arr[2] = 9;
+          return byte;
+        }),
+      ],
+      [2, 9],
+    );
+    const seen = view.reduce((sum, byte, i, self) => {
+      assert.equal(self, view);
+      return sum + byte;
+    }, 0);
+    assert.equal(seen, 12);
+    const iter = sub.values();
+    assert.equal(iter.next().value, 2);
+    arr[2] = 4;
+    assert.equal(iter.next().value, 4);
+    assert.throws(() => c.c_uint8.from_buffer(sub), /not writable/);
   });
 
   it("sizes follow c_ssize_t and NULL is not dereferenced", function () {

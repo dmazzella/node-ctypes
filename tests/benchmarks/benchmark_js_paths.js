@@ -81,6 +81,12 @@ const Matrix4 = ARRAY(IntArr4, 4);
 const matrix = Matrix4([1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16]);
 
 const PointDef = struct({ x: c_int32, y: c_int32 });
+const makePoint = lib.func("fixture_point_make", PointDef, [c_int32, c_int32]);
+const sumPoint = lib.func("fixture_point_sum", c_int32, [PointDef]);
+const fourDoubles = struct({ a: ctypes.c_double, b: ctypes.c_double, c: ctypes.c_double, d: ctypes.c_double });
+const sumHfa = lib.func("fixture_hfa_f64_4_sum", ctypes.c_double, [fourDoubles]);
+const pointInput = { x: 12, y: 30 };
+const hfaInput = { a: 1.5, b: 1.75, c: 2, d: 2.25 };
 const PointArr = ARRAY(PointDef, 4);
 const pts = PointArr({ x: 1, y: 2 }, { x: 3, y: 4 }, { x: 5, y: 6 }, { x: 7, y: 8 });
 const ArrStructDef = struct({ tag: c_int32, values: IntArr4 });
@@ -115,6 +121,10 @@ function measure(name, iters, fn) {
 }
 
 const cases = [
+  ["call_aggregate_point_arg", 800000, () => sumPoint(pointInput)],
+  ["call_aggregate_point_result", 800000, (i) => makePoint(i, 2).x],
+  ["call_aggregate_hfa_arg", 600000, () => sumHfa(hfaInput)],
+  ["call_aggregate_point_async", 5000, (i) => makePoint.callAsync(i, 2), true],
   ["pointer_fromAddress", 200000, (i) => PInt.fromAddress(0x1000n + BigInt(i & 0xff))],
   ["pointer_of_instance", 200000, () => pointer(x)],
   ["pointer_address_read", 400000, () => pX.address],
@@ -129,7 +139,7 @@ const cases = [
   ["union_array_field_read", 400000, (i) => arrUnion.values[i & 1]],
   ["structure_array_field_read", 400000, (i) => arrBox.values[i & 3]],
   ["array_structdef_read", 200000, (i) => pts[i & 3].x],
-  ["call_scalar_i32_prim", 400000, (i) => fScalarPrim(i)],
+  ["call_scalar_i32_prim", 2000000, (i) => fScalarPrim(i)],
   ["call_scalar_i32_cdata", 200000, () => fScalarCdata(x)],
   ["call_byref_outparam", 200000, () => fByref(byref(x))],
   ["call_pointer_instance_arg", 200000, () => fPtrArg(pX)],
@@ -143,6 +153,7 @@ const cases = [
 ];
 
 // Self-check: every case must compute what it claims before it is timed.
+if (sumPoint(pointInput) !== 42 || sumHfa(hfaInput) !== 20 || makePoint(7, 9).y !== 9 || (await makePoint.callAsync(7, 9)).x !== 7) throw new Error("aggregate calls: wrong values");
 if (fCallbackPtr(ptrCallback, xAddr) !== xAddr) throw new Error("callback_pointer_arg: wrong address");
 if (fPtrArg(pX) !== xAddr) throw new Error("call_pointer_instance_arg: wrong address");
 if (matrix[2][3] !== 12 || arrStruct.values[3] !== 4 || arrUnion.values[1] !== 6 || arrBox.values[2] !== 3) {
@@ -159,8 +170,18 @@ const out = {};
 if (!jsonMode) {
   console.log(`node-ctypes JS hot-path benchmarks (Node ${process.version}, ${process.platform}/${process.arch})`);
 }
-for (const [name, iters, fn] of selected) {
-  const { nsPerOp } = measure(name, iters, fn);
+for (const [name, iters, fn, asyncCase] of selected) {
+  let nsPerOp;
+  if (asyncCase) {
+    for (let i = 0; i < 1000; i++) await fn(i);
+    let sum = 0;
+    const start = performance.now();
+    for (let i = 0; i < iters; i++) sum += (await fn(i)).x;
+    nsPerOp = ((performance.now() - start) * 1e6) / iters;
+    if (sum !== (iters * (iters - 1)) / 2) throw new Error(`${name}: unexpected results`);
+  } else {
+    ({ nsPerOp } = measure(name, iters, fn));
+  }
   out[name] = nsPerOp;
   if (!jsonMode) {
     console.log(`  ${name.padEnd(28)} ${nsPerOp.toFixed(1).padStart(9)} ns/op`);

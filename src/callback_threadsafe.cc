@@ -120,7 +120,7 @@ void ThreadSafeCallbackState::OnEnvClosing() noexcept {
   {
     std::scoped_lock lock(pending_mutex);
     env_closing = true;
-    waiting = pending;
+    waiting.swap(pending);
   }
   if (!waiting.empty()) {
     try {
@@ -161,6 +161,7 @@ void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** a
 
   // Thread esterno (o host con nativeContext): ogni invocazione ha il proprio
   // stato, così chiamate concorrenti o rientranti ricevono ciascuna il proprio risultato.
+  const auto lifetime = data->shared_from_this();
   auto call = std::make_shared<PendingCallbackCall>(args, ret);
   NativeCallbackScope context(*data, *call, !host_thread);
 
@@ -169,6 +170,7 @@ void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** a
                              "Unknown error in thread-safe callback", call.get());
     return;
   }
+  auto payload = std::make_unique<PendingCallback>(call);
   bool closing = false;
   {
     // Sotto lo stesso lock di OnEnvClosing: una chiamata accodata prima della
@@ -197,19 +199,14 @@ void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** a
     // Rilasciato nel frattempo: nessun JS, risultato zero.
     DispatchThreadSafeCallback(nullptr, Napi::Function(), data, call.get());
   } else {
-    auto payload = std::make_unique<PendingCallback>(call);
-    const napi_status status = data->tsfn.BlockingCall(payload.get());
-    // Una chiamata già in coda viene consegnata anche dopo questo Release: la
-    // TSFN si chiude solo a coda vuota.
-    static_cast<void>(data->tsfn.Release());
+    const napi_status status = QueueAcquiredCallback(data->tsfn, payload);
     if (status != napi_ok) {
-      RecordCallbackError(data, std::format("Failed to queue callback (napi_status: {})", static_cast<int>(status)));
       DispatchThreadSafeCallback(nullptr, Napi::Function(), data, call.get());
-    } else {
-      payload.release();
-      if (data->native_context && data->native_context->notify != nullptr) {
-        data->native_context->notify();
-      }
+      RecordCallbackError(data, status == napi_closing ? std::string(kEnvClosingError)
+                                                       : std::format("Failed to queue callback (napi_status: {})",
+                                                                     static_cast<int>(status)));
+    } else if (data->native_context && data->native_context->notify != nullptr) {
+      data->native_context->notify();
     }
   }
 

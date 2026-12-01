@@ -228,6 +228,10 @@ result is passed as a pointer-sized parameter (an integer, `null`, an
 instance, `byref()`, a Buffer, …); a float result raises `ArgumentError`
 `Don't know how to convert parameter N`, where CPython passes a `double`.
 
+For a function-pointer parameter, `_as_parameter_` may take up to 1000 steps
+to resolve to a callback. A chain that does not resolve raises `ArgumentError`
+(a rejected Promise for an asynchronous call), rather than blocking the event loop.
+
 Non-pointer scalar CData arguments are read from their backing bytes, not an
 overridden public `.value` getter. Each value is snapshotted before converting
 the next argument, even without `argtypes`. A scalar `from_param` converter may

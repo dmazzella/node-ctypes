@@ -82,7 +82,9 @@ not reach: pointer creation and access (`pointer()`, `fromAddress`, `.address`,
 `SimpleCData` arguments, ctypes arrays (construction, `from_buffer`, arrays of
 arrays), `struct()`/`union()` creation and array-field reads, `Structure`
 array fields, callbacks receiving `POINTER(T)` arguments and prototype
-instantiation. Each case checks its result once before it is timed.
+instantiation. The `call_aggregate` cases cover plain-object point and HFA
+arguments, plus synchronous and sequential asynchronous point results.
+Each case checks its result before it is timed.
 
 ```bash
 npm run build:test-fixture
@@ -115,6 +117,12 @@ The script follows this method:
   other cases does not compensate it;
 - a case whose interquartile range exceeds 5% is reported as noisy: add pairs
   instead of deciding.
+
+Exit codes: `0` all cases passed, `1` at least one confirmed regression,
+`2` invalid input or samples, `3` inconclusive (no confirmed regression, but
+at least one noisy case). Empty filters/results and differing case sets are
+not successful comparisons. Leave `NODE_CTYPES_NATIVE_PATH` unset: the two
+processes must resolve their own addons.
 
 Otherwise apply B only if its behavior is unchanged, and report the median and
 spread of each case. Measure in Release, without probes, with a runtime and

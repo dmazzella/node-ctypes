@@ -5,6 +5,93 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.16.3] - 2026-12-01
+
+Performance improvements for by-value struct/HFA calls, x86-64 System V and
+Win64 direct invokers, async struct calls, and variadic/inferred calls.
+
+### Fixed
+
+- Public by-value results remain independent even when looking up `toObject`
+  reenters the same binding. The built-in encoder reads only own fields,
+  once and in declaration order, with or without `errcheck`.
+- Closing a thread-safe callback no longer releases an already-closing Node-API
+  handle a second time. Function-pointer adapter chains are bounded.
+- Read-only memory views hide backing-store aliases (`.buffer`, `.parent`),
+  pass the read-only facade to iteration callbacks, and reject in-place
+  decoders (`setFromHex`, `setFromBase64`) when present; writable mirrored
+  views flush decoded bytes (including partial prefixes on `SyntaxError`).
+- Native addon resolution no longer searches the current directory. Custom
+  bundles can set `NODE_CTYPES_NATIVE_PATH` to an absolute `.node` file.
+- 32-bit source builds do not compile the 64-bit direct-call backend. A/B
+  comparisons distinguish inconclusive runs from confirmed regressions.
+
+### Added
+
+- Cross-platform examples ([`examples/cross-platform/sqlite/`](./examples/cross-platform/sqlite/README.md)
+  for custom JavaScript SQLite UDFs, aggregates and collations, and
+  [`examples/cross-platform/box2d/`](./examples/cross-platform/box2d/README.md)
+  for Box2D v3 physics with HFA structs, raylib, web Canvas SSE and native OS
+  windows).
+- Architecture and runtime flow diagrams in [`FLOWS.md`](./FLOWS.md).
+
+### Performance
+
+- **Direct C++ invokers for aggregates and full x86-64 parity**
+  ([`src/direct_call.h`](./src/direct_call.h),
+  [`src/function_fast.cc`](./src/function_fast.cc)):
+  - Extended `direct::Select` to common by-value struct and HFA shapes up to 64
+    bytes (`() -> S`, `(scalar) -> S`, `(T, T) -> S`, `(S) -> S`, and
+    `(S) -> void | scalar`) across AArch64, x86-64 System V (including mixed
+    GP/SSE 12–16 byte classes), and Win64 (register `<= 8 B` power-of-two vs
+    indirect `> 8 B`).
+  - Enabled `float` and `double` scalar arguments on x86-64 System V
+    (`R (*)(A..., ...)` setting `AL`) and Win64 (variadic dual-register
+    `ToWin64DualReg`).
+  - Added `CoreDirectEntry<StructReturn>` and `UnaryStructCall<ReturnsStruct>`
+    fast entries for direct by-value struct arguments and results.
+- **Compiled scalar `struct()` encoder/reader and sync scratch reuse**
+  ([`lib/structures/helpers/struct.js`](./lib/structures/helpers/struct.js),
+  [`lib/core/conversions.js`](./lib/core/conversions.js),
+  [`lib/core/invocation.js`](./lib/core/invocation.js)): `struct()` definitions
+  with 1–16 simple scalar fields (up to 256 bytes) compile a `DataView`-backed
+  object reader (caching `DataView` over the reused result buffer) and
+  plain-object encoder into a per-binding scratch `Buffer` (with `scratchBusy`
+  reentrancy guard across arities 2–4 in `specializeCall` and arities 2–3 in
+  `buildResultSyncMethod`, and `allocTransient` fallback on non-primitive
+  values or `create`/`set` overrides).
+- **Async struct calls without redundant copies or persistent refs**
+  ([`src/layout.h`](./src/layout.h), [`src/layout.cc`](./src/layout.cc),
+  [`src/struct.cc`](./src/struct.cc), [`src/function.h`](./src/function.h),
+  [`src/function.cc`](./src/function.cc),
+  [`src/function_async.cc`](./src/function_async.cc),
+  [`lib/core/native-aggregate.js`](./lib/core/native-aggregate.js),
+  [`lib/core/results.js`](./lib/core/results.js),
+  [`lib/core/invocation.js`](./lib/core/invocation.js)):
+  - `struct()`/`union()` async return converters install
+    a cached handler (`_setAsyncResultHandler`, held weakly in C++ and owned via
+    a `WeakMap` in JS) and call `_callAsyncResult`. Compiled scalar readers of
+    4- and 8-byte results receive an immutable word with all the original bits;
+    other handlers receive an independent `Buffer`. No completion borrows the
+    binding's synchronous result buffer.
+  - `PrepareAsyncCall` skips `copied_refs` retention for valid views of
+    pointer-free structs (`!StructInfo::HasAddressFields()`, propagated
+    explicitly via `hasAddressFields` from `native-aggregate.js` across packed
+    and bitfield layouts), and unary async plain-struct calls reuse
+    `makeSyncPlainResolver`.
+- **Variadic and inferred call fast paths**
+  ([`src/function_fast.cc`](./src/function_fast.cc),
+  [`src/libffi_call.cc`](./src/libffi_call.cc),
+  [`lib/core/invocation.js`](./lib/core/invocation.js),
+  [`lib/core/conversions.js`](./lib/core/conversions.js),
+  [`lib/types/scalar-protocol.js`](./lib/types/scalar-protocol.js)): split
+  `TryExtraFrameCall` fixed/extra loops with exact `int32_t` fast paths
+  (`CTYPES_INT32` / `!needs_typed_extras`), added `_callExtra`
+  (`FFIFunction::ExtraPointerCall`) for `DirectPointerCall` bindings and wired
+  it into `specializeCall` case 2 (`len > 2`), cached `entryRead` per
+  `scalarTypeInfo` in `convertEntryExtras()`, and added `primaryScalarAccessor`
+  lookup in `scalarInstanceInfo()`.
+
 ## [2.16.2] - 2026-11-30
 
 Performance improvements for pointer-handle calls, C string returns, and
@@ -3136,7 +3223,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.16.2...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.16.3...HEAD
+[2.16.3]: https://github.com/dmazzella/node-ctypes/compare/v2.16.2...v2.16.3
 [2.16.2]: https://github.com/dmazzella/node-ctypes/compare/v2.16.1...v2.16.2
 [2.16.1]: https://github.com/dmazzella/node-ctypes/compare/v2.16.0...v2.16.1
 [2.16.0]: https://github.com/dmazzella/node-ctypes/compare/v2.15.5...v2.16.0

@@ -97,12 +97,20 @@ class StructInfo {
     libffi_.Reset();
   }
 
+  // Flag esplicito da native-aggregate.js quando campi packed/disallineati o
+  // bitfield a 64 bit sono stati abbassati a byteRun (UINT8).
+  void SetHasAddressFields(bool has_address) {
+    EnsureMutable();
+    forced_address_fields_ = has_address;
+  }
+
   // Getter
   size_t GetSize() const { return size_; }
   size_t GetAlignment() const { return alignment_; }
   const std::vector<FieldInfo>& GetFields() const { return fields_; }
   bool IsUnion() const { return is_union_; }
   bool HasMemoryClass() const { return memory_class_; }
+  bool HasAddressFields() const noexcept { return has_address_fields_; }
 
   LibffiAggregateType& GetLibffiTypeCache() noexcept { return libffi_; }
 
@@ -126,6 +134,8 @@ class StructInfo {
   size_t min_alignment_ = 1;
   bool memory_class_ = false;
   bool finalized_ = false;
+  bool forced_address_fields_ = false;
+  bool has_address_fields_ = true;
   std::vector<FieldInfo> fields_;
   LibffiAggregateType libffi_;
 

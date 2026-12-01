@@ -14,6 +14,12 @@ node-ctypes requires Node.js 24 or later. The npm package includes a prebuilt
 binary for each platform below, so installing it needs no C++ compiler. The
 [Quick start](../README.md#quick-start) shows a first program.
 
+The addon is resolved relative to the installed package or Electron's unpacked
+application resources, never the current working directory. If a custom bundle
+keeps the binary elsewhere, set `NODE_CTYPES_NATIVE_PATH` before importing
+node-ctypes to the absolute path of a trusted `.node` file. An invalid override
+is an error; it does not fall back to another binary.
+
 ## Supported platforms
 
 | Operating system     | x64 | ARM64 | Minimum version |

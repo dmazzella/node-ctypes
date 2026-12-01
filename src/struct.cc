@@ -22,9 +22,10 @@ Napi::Function StructType::GetClass(Napi::Env env) {
 StructType::StructType(const Napi::CallbackInfo& info) : Napi::ObjectWrap<StructType>(info) {
   info.This().As<Napi::Object>().TypeTag(&kTypeTag);
 
-  // Opzionale: { union: true, alignment: N, memoryClass: true }
+  // Opzionale: { union: true, alignment: N, memoryClass: true, hasAddressFields: true }
   is_union_ = false;
   bool memory_class = false;
+  bool has_address_fields = false;
   size_t min_alignment = 1;
   if (info.Length() > 0 && info[0].IsObject()) {
     Napi::Object options = info[0].As<Napi::Object>();
@@ -33,6 +34,9 @@ StructType::StructType(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Struct
     }
     if (options.Has("memoryClass")) {
       memory_class = options.Get("memoryClass").ToBoolean();
+    }
+    if (options.Has("hasAddressFields")) {
+      has_address_fields = options.Get("hasAddressFields").ToBoolean();
     }
     Napi::Value alignment = options.Get("alignment");
     if (alignment.IsNumber()) {
@@ -48,6 +52,7 @@ StructType::StructType(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Struct
   struct_info_ = std::make_shared<StructInfo>(is_union_);
   struct_info_->SetMinimumAlignment(min_alignment);
   struct_info_->SetMemoryClass(memory_class);
+  struct_info_->SetHasAddressFields(has_address_fields);
 }
 
 void StructType::EnsureMutable(Napi::Env env) const {

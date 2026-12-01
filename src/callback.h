@@ -127,8 +127,24 @@ void CallThreadSafeCallback(Napi::Env env,
 using ThreadSafeCallbackFunction =
   Napi::TypedThreadSafeFunction<ThreadSafeCallbackData, PendingCallback, CallThreadSafeCallback>;
 
+// Il chiamante ha già acquisito il canale. Con napi_closing Node consuma
+// l'acquisizione e l'handle non è più utilizzabile da questo thread.
+template <typename Channel, typename Owner>
+[[nodiscard]] constexpr napi_status QueueAcquiredCallback(Channel& channel, Owner& payload) {
+  const napi_status status = channel.BlockingCall(payload.get());
+  if (status == napi_ok) {
+    static_cast<void>(payload.release());
+  }
+  if (status != napi_closing) {
+    static_cast<void>(channel.Release());
+  }
+  return status;
+}
+
 // final: distrutta per tipo esatto (std::destroy_at), senza distruttore virtuale.
-struct ThreadSafeCallbackState final : ThreadSafeCallbackData, EnvClosingListener {
+struct ThreadSafeCallbackState final : ThreadSafeCallbackData,
+                                       EnvClosingListener,
+                                       std::enable_shared_from_this<ThreadSafeCallbackState> {
   ThreadSafeCallbackFunction tsfn;
   // Protegge tsfn_open: un thread esterno acquisisce la TSFN solo mentre il
   // wrapper ne tiene il riferimento iniziale, così release() non può

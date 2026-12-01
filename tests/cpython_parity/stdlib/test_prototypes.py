@@ -1,3 +1,4 @@
+import sys
 import unittest
 from ctypes import (
     ArgumentError,
@@ -47,6 +48,10 @@ class CharPointersTestCase(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "_argtypes_ must be a sequence of types"):
             func.argtypes = 123
         self.assertEqual(list(func.argtypes), [c_char_p])
+        if sys.version_info < (3, 14, 1):
+            func.argtypes = (c_char_p, c_int)
+            self.assertEqual(tuple(func.argtypes), (c_char_p, c_int))
+            return
         with self.assertRaisesRegex(ValueError, "paramflags must have the same length as argtypes"):
             func.argtypes = (c_char_p, c_int)
         self.assertEqual(list(func.argtypes), [c_char_p])
@@ -57,6 +62,10 @@ class CharPointersTestCase(unittest.TestCase):
             prototype(("_testfunc_p_p", self.dll), ((1, "input"), (2, "out")))
         prototype2 = CFUNCTYPE(c_int, c_char_p, c_void_p)
         func = prototype2(("_testfunc_p_p", self.dll), ((1, "input"), (2, "out")))
+        if sys.version_info < (3, 14, 1):
+            func.argtypes = (c_char_p, c_int)
+            self.assertEqual(tuple(func.argtypes), (c_char_p, c_int))
+            return
         with self.assertRaisesRegex(TypeError, "must be a pointer type"):
             func.argtypes = (c_char_p, c_int)
 

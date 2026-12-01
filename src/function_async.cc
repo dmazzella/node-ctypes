@@ -48,10 +48,38 @@ Napi::Value FFIFunction::CallAsync(const Napi::CallbackInfo& info) {
   return CallAsyncArguments(FunctionArguments{info}, errcheck.IsEmpty() ? nullptr : &errcheck, nullptr, typed);
 }
 
+Napi::Value FFIFunction::SetAsyncResultHandler(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsFunction()) {
+    throw Napi::TypeError::New(env, "_setAsyncResultHandler(handler[, 'word'])");
+  }
+  size_t word_size = 0;
+  if (info.Length() > 1 && !info[1].IsUndefined()) {
+    word_size = return_struct_info_ && struct_as_buffer_ ? return_struct_info_->GetSize() : 0;
+    if (!info[1].IsString() || info[1].As<Napi::String>().Utf8Value() != "word" || (word_size != 4 && word_size != 8)) {
+      throw Napi::TypeError::New(env, "word result handler requires a 4- or 8-byte structure");
+    }
+  }
+  async_result_handler_ = Napi::Weak(info[0].As<Napi::Function>());
+  async_result_word_size_ = word_size;
+  return env.Undefined();
+}
+
+Napi::Value FFIFunction::CallAsyncResult(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (async_result_handler_.IsEmpty() || async_result_handler_.Value().IsEmpty()) {
+    throw Napi::TypeError::New(env, "an async result handler is not configured");
+  }
+  std::unique_ptr<StructExtras> structs;
+  const TypedExtras typed = TakeTypedExtras(structs, info.Length());
+  return CallAsyncArguments(FunctionArguments{info, 0, true}, nullptr, nullptr, typed, true);
+}
+
 template <typename Target>
 std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& info,
                                                       const Napi::Function* errcheck,
-                                                      TypedExtras typed) {
+                                                      TypedExtras typed,
+                                                      bool use_cached_result_handler) {
   Napi::Env env = info.Env();
 
   size_t argc;
@@ -161,8 +189,13 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
     // memoria JS che tiene viva), ma staccarla (transfer()) non invalida il
     // risultato e Complete() non la controlla.
     if (val.IsObject()) {
-      (IsByValueAggregate(type) && MemoryBytes(val) ? copied_refs : buffer_refs)
-        .push_back(Napi::Persistent(val.As<Napi::Object>()));
+      const bool plain_struct_view = type == CType::CTYPES_STRUCT && i < expected_argc && arg_struct_infos_[i] &&
+                                     !arg_struct_infos_[i]->HasAddressFields() &&
+                                     napi_fast::TryViewData(val) != nullptr;
+      if (!plain_struct_view) {
+        (IsByValueAggregate(type) && MemoryBytes(val) ? copied_refs : buffer_refs)
+          .push_back(Napi::Persistent(val.As<Napi::Object>()));
+      }
     }
 
     // Percorso rapido: tipi primitivi (implementazione condivisa)
@@ -304,7 +337,7 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
     argc, std::span(inline_arg_storage).first(inline_copy_bytes), std::move(heap_arg_storage),
     std::move(async_string_buffer), std::move(string_fixups), std::move(wstring_fixups), std::move(buffer_refs),
     checked_refs, std::move(libffi), std::move(large_arg_buffers), std::move(large_arg_indices), inline_large_arg_index,
-    errcheck, info.HasResultHandler());
+    errcheck, info.HasResultHandler(), use_cached_result_handler);
 }
 
 // callAsync(): un worker del pool libuv. callOn(): la coda dell'Executor
@@ -314,7 +347,8 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
 Napi::Value FFIFunction::CallAsyncArguments(const FunctionArguments& info,
                                             const Napi::Function* errcheck,
                                             const Napi::Object* target,
-                                            TypedExtras typed) {
+                                            TypedExtras typed,
+                                            bool use_cached_result_handler) {
   Napi::Env env = info.Env();
   Executor* executor = nullptr;
   if (target != nullptr) {
@@ -351,7 +385,7 @@ Napi::Value FFIFunction::CallAsyncArguments(const FunctionArguments& info,
   }
 
   // callAsync: CallWorker incorpora PreparedCall per valore (una sola allocazione heap).
-  std::unique_ptr<CallWorker> worker = PrepareAsyncCall<CallWorker>(info, errcheck, typed);
+  std::unique_ptr<CallWorker> worker = PrepareAsyncCall<CallWorker>(info, errcheck, typed, use_cached_result_handler);
   if (!worker) {
     return env.Undefined();
   }
@@ -388,7 +422,8 @@ FFIFunction::PreparedCall::PreparedCall(Napi::Env env,
                                         std::vector<size_t>&& large_arg_indices,
                                         uint8_t inline_large_arg_index,
                                         const Napi::Function* errcheck,
-                                        bool result_handler)
+                                        bool result_handler,
+                                        bool use_cached_result_handler)
   : LibffiAsyncCallState(std::move(libffi)),
     ffi_function_(parent),
     invoker_(invoker),
@@ -408,7 +443,8 @@ FFIFunction::PreparedCall::PreparedCall(Napi::Env env,
     return_ptr_(nullptr),
     deferred_(Napi::Promise::Deferred::New(env)),
     errcheck_ref_(errcheck == nullptr ? Napi::FunctionReference() : Napi::Persistent(*errcheck)),
-    result_handler_(result_handler),
+    result_handler_(result_handler || use_cached_result_handler),
+    use_cached_result_handler_(use_cached_result_handler),
     capture_last_error_(parent->capture_last_error_),
     capture_errno_(parent->capture_errno_),
     struct_as_buffer_(parent->struct_as_buffer_),
@@ -572,9 +608,40 @@ void FFIFunction::PreparedCall::Complete(Napi::Env env, bool open_scope) {
   }
 
   try {
-    // Riusa ConvertReturn statico (shared con ConvertReturnValue sync)
-    Napi::Value result = FFIFunction::ConvertReturn(env, return_ptr_, return_type_, return_struct_info_,
-                                                    return_array_info_, struct_as_buffer_, scalar_as_buffer_);
+    Napi::Function cached_handler;
+    if (use_cached_result_handler_) {
+      if (!ffi_function_->async_result_handler_.IsEmpty()) {
+        cached_handler = ffi_function_->async_result_handler_.Value();
+      }
+      if (cached_handler.IsEmpty()) {
+        deferred_.Reject(Napi::TypeError::New(env, "an async result handler is not configured").Value());
+        return;
+      }
+    }
+    Napi::Value result;
+    // Per i reader scalari piccoli la parola JS possiede tutti i bit, incluso
+    // il padding: nessun Buffer condiviso né allocazione di memoria esterna.
+    const size_t word_size = cached_handler.IsEmpty() ? 0 : ffi_function_->async_result_word_size_;
+    if (word_size == 8) {
+      result = Napi::BigInt::New(env, LoadAs<uint64_t>(return_ptr_));
+    } else if (word_size == 4) {
+      result = Napi::Number::New(env, LoadAs<uint32_t>(return_ptr_));
+    } else {
+      result = FFIFunction::ConvertReturn(env, return_ptr_, return_type_, return_struct_info_, return_array_info_,
+                                          struct_as_buffer_, scalar_as_buffer_);
+    }
+
+    if (!cached_handler.IsEmpty()) {
+      napi_value raw_out = nullptr;
+      const napi_value raw_result = result;
+      if (!napi_fast::CallFunction(env, napi_fast::Undefined(env), cached_handler, 1, &raw_result, raw_out)) {
+        deferred_.Reject(env.IsExceptionPending() ? env.GetAndClearPendingException().Value()
+                                                  : Napi::Error::New(env, "Result handler failed").Value());
+        return;
+      }
+      deferred_.Resolve(Napi::Value(env, raw_out));
+      return;
+    }
 
     // Errcheck (se presente)
     if (!errcheck_ref_.IsEmpty()) {

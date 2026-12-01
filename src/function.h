@@ -59,6 +59,9 @@ struct ExtraCallCache : LibffiExtraCallState {
   // Fa parte della firma: due classi con lo stesso CType non condividono il CIF.
   std::vector<std::shared_ptr<StructInfo>> extra_structs;
   bool valid = false;
+  // True quando almeno un extra della firma non è int32 (può venire solo da
+  // un'istanza SimpleCData): consente di convertire gli extra prima di TryExtraFrameCall.
+  bool needs_typed_extras = false;
   // Chiamate in corso che usano la firma: una chiamata rientrante (da un
   // callback) non può ricostruire lo slot mentre la chiamata esterna lo usa.
   uint32_t in_use = 0;
@@ -216,8 +219,10 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
 
   Napi::Value Call(const Napi::CallbackInfo& info);
   Napi::Value CallAsync(const Napi::CallbackInfo& info);
+  Napi::Value CallAsyncResult(const Napi::CallbackInfo& info);
   Napi::Value CallChecked(const Napi::CallbackInfo& info);
   Napi::Value CallAsyncChecked(const Napi::CallbackInfo& info);
+  Napi::Value SetAsyncResultHandler(const Napi::CallbackInfo& info);
   // callOn(call, ...args) e _callOnWithErrcheck(call, handler, ...args): la
   // chiamata va sull'Executor di `call` ({ executor, signal, job }), un oggetto
   // della singola invocazione che riceve l'id del job.
@@ -357,14 +362,18 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   // diverso da zero (vedi napi_fast::TryVerifiedViewData); altrimenti `call`.
   template <bool VerifiedView>
   static napi_value UnaryPointerCall(napi_env env, napi_callback_info info);
+  template <bool ReturnsStruct>
+  static napi_value UnaryStructCall(napi_env env, napi_callback_info info);
   static napi_value DirectPointerCall(napi_env env, napi_callback_info info);
+  static napi_value ExtraPointerCall(napi_env env, napi_callback_info info);
   // Percorso generico di UnaryPointerCall e DirectPointerCall, con gli
   // argomenti extra già presi (TakeTypedExtras): SimpleCall o CallFromInfo.
   napi_value PointerCallFallback(napi_env env,
                                  napi_callback_info info,
                                  std::span<napi_value> args,
                                  size_t argc,
-                                 TypedExtras typed);
+                                 TypedExtras typed,
+                                 bool try_extra_frame = true);
   // UnaryPointerCall con argomenti extra in attesa: li prende e passa a PointerCallFallback.
   CTYPES_NOINLINE napi_value PendingPointerCall(napi_env env,
                                                 napi_callback_info info,
@@ -397,20 +406,25 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   // Sempre espansa: con più chiamanti gcc ne farebbe una copia fuori linea
   // (+10% sulle chiamate brevi). WithStructExtras: converte anche le strutture
   // extra di `typed` (solo da StructExtrasCall); senza, typed.structs è nullptr.
-  template <ArgumentList Args, bool HasErrcheck = true, bool Entry = false, bool WithStructExtras = false>
+  template <ArgumentList Args,
+            bool HasErrcheck = true,
+            bool Entry = false,
+            bool WithStructExtras = false,
+            bool CheckExtraFrame = true>
   [[nodiscard]] CTYPES_ALWAYS_INLINE bool SimpleCall(const Args& info,
                                                      Napi::Value& result,
                                                      const Napi::Function* errcheck,
                                                      bool* needs_js = nullptr,
                                                      TypedExtras typed = {});
-  template <ArgumentList Args, bool HasErrcheck>
+  template <ArgumentList Args, bool HasErrcheck, bool Entry = false>
   [[nodiscard]] CTYPES_NOINLINE bool TryExtraFrameCall(Napi::Env env,
                                                        const Args& info,
                                                        size_t argc,
                                                        size_t expected_argc,
                                                        Napi::Value& result,
                                                        const Napi::Function* errcheck,
-                                                       TypedExtras typed);
+                                                       TypedExtras typed,
+                                                       bool* entry_deferred = nullptr);
   // Copia una stringa lunga in scratch_.strings da heap_offset; std::nullopt
   // se il valore non è una stringa.
   [[nodiscard]] std::optional<size_t> CopyStringToScratch(const Napi::Value& val, size_t heap_offset);
@@ -425,7 +439,8 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   Napi::Value CallAsyncArguments(const FunctionArguments& info,
                                  const Napi::Function* errcheck,
                                  const Napi::Object* call = nullptr,
-                                 TypedExtras typed = {});
+                                 TypedExtras typed = {},
+                                 bool use_cached_result_handler = false);
   // Il codice di _setTypedExtras e i layout di _setStructExtras valgono solo
   // per la chiamata che il wrapper JS fa subito dopo: li prende (azzerandoli)
   // ogni ingresso che riceve argomenti convertiti dal JavaScript, prima di
@@ -552,7 +567,8 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
                  std::vector<size_t>&& large_arg_indices,
                  uint8_t inline_large_arg_index,
                  const Napi::Function* errcheck,
-                 bool result_handler);
+                 bool result_handler,
+                 bool use_cached_result_handler = false);
     ~PreparedCall();
     PreparedCall(const PreparedCall&) = delete;
     PreparedCall& operator=(const PreparedCall&) = delete;
@@ -606,6 +622,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
     Napi::Promise::Deferred deferred_;
     Napi::FunctionReference errcheck_ref_;
     bool result_handler_;
+    bool use_cached_result_handler_;
     Napi::ObjectReference args_ref_;  // argomenti JS, per errcheck(result, func, args)
     // use_last_error / use_errno: snapshot sul thread nativo subito dopo la chiamata.
     bool capture_last_error_;
@@ -633,7 +650,8 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   template <typename Target>
   [[nodiscard]] std::unique_ptr<Target> PrepareAsyncCall(const FunctionArguments& info,
                                                          const Napi::Function* errcheck,
-                                                         TypedExtras typed);
+                                                         TypedExtras typed,
+                                                         bool use_cached_result_handler = false);
 
   // Esegue una PreparedCall incorporata per valore su un worker del pool libuv
   // (callAsync): una sola allocazione heap per invocazione.
@@ -741,7 +759,9 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   // ============================================================
   // Callback di controllo degli errori (errcheck di Python ctypes)
   // ============================================================
-  Napi::FunctionReference errcheck_callback_;  // debole: il callback appartiene alla WeakMap JS dell'environment
+  Napi::FunctionReference errcheck_callback_;     // debole: il callback appartiene alla WeakMap JS dell'environment
+  Napi::FunctionReference async_result_handler_;  // debole: l'handler appartiene alla WeakMap JS asyncResultHandlers
+  size_t async_result_word_size_ = 0;
 
   // Helper per applicare errcheck callback
   Napi::Value ApplyErrcheck(Napi::Env env,

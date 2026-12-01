@@ -20,6 +20,23 @@ namespace {
   return true;
 }
 
+[[nodiscard]] bool IsAddressCType(CType type) noexcept {
+  switch (type) {
+    case CType::CTYPES_POINTER:
+    case CType::CTYPES_STRING:
+    case CType::CTYPES_WSTRING:
+    case CType::CTYPES_INT64:
+    case CType::CTYPES_UINT64:
+    case CType::CTYPES_SIZE_T:
+    case CType::CTYPES_SSIZE_T:
+    case CType::CTYPES_LONG:
+    case CType::CTYPES_ULONG:
+      return true;
+    default:
+      return false;
+  }
+}
+
 }  // namespace
 
 // ============================================================================
@@ -42,14 +59,21 @@ void StructInfo::Finalize() {
   }
   CalculateLayout();
   finalized_ = true;
+  bool has_address = forced_address_fields_;
   for (const auto& field : fields_) {
     if (field.struct_type) {
       field.struct_type->Finalize();
-    }
-    if (field.array_type) {
+      has_address = has_address || field.struct_type->HasAddressFields();
+    } else if (field.array_type) {
       field.array_type->Finalize();
+      const auto elem = field.array_type->GetElementStruct();
+      has_address =
+        has_address || (elem ? elem->HasAddressFields() : IsAddressCType(field.array_type->GetElementType()));
+    } else if (IsAddressCType(field.type)) {
+      has_address = true;
     }
   }
+  has_address_fields_ = has_address;
 }
 
 size_t StructInfo::GetTypeAlignment(CType type, std::shared_ptr<StructInfo> nested, std::shared_ptr<ArrayInfo> array) {

@@ -279,13 +279,16 @@ ro[0] = 1; // TypeError: cannot modify read-only memory
 
 A writable view is a Buffer over the memory. JavaScript has no read-only
 Buffer, so a read-only view is a `Proxy` of one: index writes and mutating
-methods (`fill`, `set`, `write*`, `swap*`, …) throw `TypeError`
-`cannot modify read-only memory`, `.buffer` is `undefined`, and
+methods (`fill`, `set`, `write*`, `swap*`, and, where available, `setFromHex`
+and `setFromBase64`) throw `TypeError`
+`cannot modify read-only memory`, `.buffer` and `.parent` are `undefined`, and
 `T.from_buffer(ro)` throws `TypeError` `underlying buffer is not writable`
-(`from_buffer_copy()` works). Without external buffers (Electron,
+(`from_buffer_copy()` works). Subviews and the view passed to iteration
+callbacks remain live and read-only. Without external buffers (Electron,
 `NODE_CTYPES_NO_EXTERNAL_BUFFERS=1`) a view of native memory is also a
 `Proxy`, which re-reads the memory before reads and writes it back after
-writes. `Buffer.from(view)` copies any view. A negative size throws
+writes. In-place decoders also write back a valid prefix if decoding then
+throws `SyntaxError`, as on a regular Buffer. `Buffer.from(view)` copies any view. A negative size throws
 `RangeError` `memoryview_at: size is negative (or overflowed): -1`, and a
 NULL address with a non-zero size `RangeError` `NULL pointer access`.
 

@@ -125,8 +125,10 @@ Napi::Function FFIFunction::GetClass(Napi::Env env) {
                      {
                        InstanceMethod("call", &FFIFunction::Call),
                        InstanceMethod("callAsync", &FFIFunction::CallAsync),
+                       InstanceMethod("_callAsyncResult", &FFIFunction::CallAsyncResult),
                        InstanceMethod("_callWithErrcheck", &FFIFunction::CallChecked),
                        InstanceMethod("_callAsyncWithErrcheck", &FFIFunction::CallAsyncChecked),
+                       InstanceMethod("_setAsyncResultHandler", &FFIFunction::SetAsyncResultHandler),
                        InstanceMethod("callOn", &FFIFunction::CallOn),
                        InstanceMethod("_callOnWithErrcheck", &FFIFunction::CallOnChecked),
                        InstanceMethod("_makeCheckedCall", &FFIFunction::MakeCheckedCall),
@@ -345,7 +347,7 @@ void FFIFunction::SetupFixedCall() {
 
 #ifndef CTYPES_DISABLE_DIRECT_CALLS
   if (arg_types_.size() <= direct::kMaxDirectArgs) {
-    fixed_invoker_ = direct::Select(return_type_, arg_types_);
+    fixed_invoker_ = direct::Select(return_type_, arg_types_, return_struct_info_.get(), arg_struct_infos_);
   }
 #endif
 }

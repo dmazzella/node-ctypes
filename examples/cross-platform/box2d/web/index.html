@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Box2D v3 + node-ctypes · Live b2DebugDraw Visualizer</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <canvas id="view"></canvas>
+
+  <div class="hud-top">
+    <div class="group">
+      <span class="label">Tool</span>
+      <button data-tool="spawn_box" class="active">Box</button>
+      <button data-tool="spawn_circle">Ball</button>
+      <button data-tool="spawn_capsule">Capsule</button>
+      <button data-tool="explode">Explode</button>
+      <button data-tool="raycast">Raycast</button>
+      <span class="hint">Right-click: explode · Wheel: zoom · Shift+drag: pan</span>
+    </div>
+
+    <div class="group">
+      <span class="label">Scene</span>
+      <select id="preset">
+        <option value="pyramid">Pyramid</option>
+        <option value="domino">Dominoes</option>
+        <option value="tower">Mixed Tower</option>
+      </select>
+      <button id="pauseBtn">Pause</button>
+      <button id="stepBtn">Step</button>
+      <button id="resetBtn">Reset</button>
+    </div>
+
+    <div class="group">
+      <span class="label">Gravity</span>
+      <button data-grav="-10" class="active">Earth -10</button>
+      <button data-grav="-1.62">Moon -1.6</button>
+      <button data-grav="0">Zero-G</button>
+    </div>
+  </div>
+
+  <div class="debug-bar">
+    <span class="label">b2DebugDraw</span>
+    <label><input type="checkbox" data-dbg="drawShapes" checked /> Shapes</label>
+    <label><input type="checkbox" data-dbg="drawBounds" /> AABBs</label>
+    <label><input type="checkbox" data-dbg="drawContacts" /> Contacts</label>
+    <label><input type="checkbox" data-dbg="drawContactNormals" /> Normals</label>
+    <label><input type="checkbox" data-dbg="drawMass" /> Mass/COM</label>
+    <label><input type="checkbox" data-dbg="drawIslands" /> Islands</label>
+    <label><input type="checkbox" data-dbg="drawGraphColors" /> Graph Colors</label>
+  </div>
+
+  <div class="stats" id="stats">Connecting to Box2D SSE stream...</div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

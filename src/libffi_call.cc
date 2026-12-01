@@ -123,6 +123,7 @@ bool FFIFunction::PrepareExtraFFI(Napi::Env env, ExtraCallCache& entry) {
     types.insert(types.end(), extras.begin(), extras.end());
     entry.frame.Prepare(return_type_, types, named_args);
   }
+  entry.needs_typed_extras = std::ranges::any_of(extras, [](CType t) { return t != CType::CTYPES_INT32; });
   entry.cif_prepared = true;
   return true;
 }

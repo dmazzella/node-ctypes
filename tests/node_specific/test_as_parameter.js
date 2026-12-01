@@ -71,6 +71,25 @@ describe("Node-specific parameter adapters", function () {
     }
   });
 
+  it("bounds function-pointer adapter recursion without rejecting a getter that later resolves", async function (t) {
+    const P = c.CFUNCTYPE(c.c_int32, c.c_int32);
+    const cb = c.threadSafeCallback((i) => i + 7, c.c_int32, [c.c_int32]);
+    t.after(() => cb.release());
+    const run = lib.func("fixture_callback_loop", c.c_int64, [P, c.c_int32]);
+    let chain = cb;
+    for (let i = 0; i < 256; i++) chain = { _as_parameter_: chain };
+    assert.equal(await run.callAsync(chain, 1), 7n);
+    const adapter = (steps) => ({
+      get _as_parameter_() {
+        return --steps > 0 ? this : cb;
+      },
+    });
+    assert.equal(run(adapter(3), 1), 7n);
+    const recursionError = (e) => e instanceof c.ArgumentError && /argument 1: .*recursion/.test(e.message);
+    assert.throws(() => run(adapter(1100), 1), recursionError);
+    await assert.rejects(run.callAsync(adapter(1100), 1), recursionError);
+  });
+
   it("async class parameters reject other aggregate classes and raw bytes but keep JS field and struct() inputs", async function (t) {
     class Point extends c.Structure {
       static _fields_ = [

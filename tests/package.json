@@ -26,9 +26,9 @@
     "node-ctypes": "file:.."
   },
   "devDependencies": {
-    "koffi": "^3.3.8"
+    "koffi": "^3.4.0"
   },
   "allowScripts": {
-    "koffi@3.3.8": true
+    "koffi@3.4.0": true
   }
 }

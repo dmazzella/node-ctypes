@@ -162,6 +162,86 @@ describe("returned structure and union ownership", { skip: !existsSync(fixture) 
     return kind === "prototype" ? factory([symbol, lib]) : factory(lib.symbol(symbol));
   }
 
+  it("snapshots the result before even looking up toObject", async function () {
+    const type = c.struct({ x: c.c_int32, y: c.c_int32 });
+    const original = type.toObject;
+    const make = bind("func", "fixture_point_make", type, [c.c_int32, c.c_int32]);
+    let nested,
+      reads = 0;
+    Object.defineProperty(type, "toObject", {
+      get() {
+        if (++reads % 2 === 1) nested = make(90, 91);
+        return original;
+      },
+    });
+    assert.deepEqual(make(1, 2), { x: 1, y: 2 });
+    assert.deepEqual(nested, { x: 90, y: 91 });
+    assert.deepEqual(await make.callAsync(3, 4), { x: 3, y: 4 });
+    assert.deepEqual(nested, { x: 90, y: 91 });
+    assert.equal(reads, 4);
+  });
+
+  it("marshals only own fields and reads each present field once", async function () {
+    const type = c.struct({ x: c.c_int32, y: c.c_int32 });
+    const sum = bind("func", "fixture_point_sum", c.c_int32, [type]);
+    let reads = 0;
+    const input = new Proxy(
+      {
+        get x() {
+          reads++;
+          return 1;
+        },
+      },
+      {
+        get(target, key, receiver) {
+          if (key === "y") throw new Error("must not read an absent field");
+          return Reflect.get(target, key, receiver);
+        },
+      },
+    );
+    const value = type.create(input);
+    assert.deepEqual([value.x, value.y, reads], [1, 0, 1]);
+    assert.equal(sum({ x: 1, y: 9 }), 10);
+    assert.equal(sum(input), 1);
+    assert.equal(await sum.callAsync(input), 1);
+    sum.errcheck = (result) => result;
+    assert.equal(sum(input), 1);
+    assert.equal(reads, 4);
+  });
+
+  it("preserves padding and independent storage for a custom reader of a small struct", async function () {
+    for (const [size, last] of [
+      [4, c.c_uint16],
+      [8, c.c_uint32],
+    ]) {
+      const type = c.struct({ first: c.c_uint8, last });
+      const echo = bind("func", `fixture_bytes_${size}_echo`, type, [type]);
+      const input = Buffer.from(Array.from({ length: size }, (_, i) => 0xf0 + i));
+      const other = Buffer.alloc(size, 3);
+      let nested;
+      Object.defineProperty(type, "toObject", {
+        get() {
+          if (nested === undefined) {
+            nested = null;
+            nested = echo(other);
+          }
+          return function (bytes) {
+            assert.equal(this, type);
+            return bytes;
+          };
+        },
+      });
+      const sync = echo(input);
+      nested = undefined;
+      const async = await echo.callAsync(input);
+      assert.deepEqual(sync, input);
+      assert.deepEqual(async, input);
+      assert.deepEqual(nested, other);
+      assert.notEqual(sync.buffer, async.buffer);
+      assert.notEqual(nested.buffer, async.buffer);
+    }
+  });
+
   for (const kind of ["func", "attribute", "prototype", "address"]) {
     for (const test of cases) {
       for (const mode of ["sync", "async"]) {
@@ -368,5 +448,67 @@ describe("returned structure and union ownership", { skip: !existsSync(fixture) 
     const child = spawnSync(process.execPath, ["--enable-sharedarraybuffer-per-context", "--input-type=module", "-e", script], { encoding: "utf8" });
     assert.equal(child.status, 0, child.stderr);
     assert.deepEqual(JSON.parse(child.stdout), ["undefined", 3, 4, 1, 2, true, 5, 6]);
+  });
+
+  it("packed struct with pointer fields stays alive while queued asynchronously", async function () {
+    const script = `
+      import * as c from ${JSON.stringify(import.meta.resolve("node-ctypes"))};
+      const lib = new c.CDLL(${JSON.stringify(fixture)});
+      const waitUs = lib.func("fixture_busy_wait_us", c.c_uint32, [c.c_uint32]);
+      const exec = new c.Executor({ spin: 0 });
+      class PackedPtr extends c.Structure {
+        static _pack_ = 4;
+        static _fields_ = [["tag", c.c_int32], ["ptr", c.c_char_p]];
+      }
+      const fn = lib.func("fixture_bytes_12_echo", PackedPtr, [PackedPtr]);
+      let completed = false;
+      const blocker = waitUs.callOn(exec, 500_000);
+      const { weakBuf, p } = (() => {
+        const s = new PackedPtr(1, "hello_packed_structure_uaf_test");
+        return {
+          weakBuf: new WeakRef(s._buffer),
+          p: fn._ffi.callOn({ executor: exec, signal: undefined, job: 0 }, s._buffer).finally(() => {
+            completed = true;
+          }),
+        };
+      })();
+      for (let i = 0; i < 5; i++) {
+        gc();
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const aliveWhileQueued = !completed && weakBuf.deref() !== undefined;
+      await Promise.all([blocker, p]);
+      await exec.close();
+      console.log(JSON.stringify(aliveWhileQueued));
+    `;
+    const child = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], { encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(JSON.parse(child.stdout), true);
+  });
+
+  it("cached async result handler on struct()-returning functions does not prevent GC", function () {
+    const script = `
+      import * as c from ${JSON.stringify(import.meta.resolve("node-ctypes"))};
+      const Point = c.struct({ x: c.c_int32, y: c.c_int32 });
+      const { weakFn, p } = (() => {
+        const l = new c.CDLL(${JSON.stringify(fixture)});
+        const fn = l.func("fixture_point_make", Point, [c.c_int32, c.c_int32]);
+        return { weakFn: new WeakRef(fn), p: fn.callAsync(1, 2) };
+      })();
+      const res = await p;
+      for (let i = 0; i < 12; i++) {
+        gc();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      console.log(JSON.stringify([res.x, res.y, weakFn.deref() === undefined]));
+    `;
+    const child = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], { encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), [1, 2, true]);
+  });
+
+  it("raw _callAsyncResult rejects/throws without an installed handler", async function () {
+    const fn = lib.func("fixture_busy_wait_us", c.c_uint32, [c.c_uint32]);
+    assert.throws(() => fn._ffi._callAsyncResult(1), TypeError);
   });
 });
