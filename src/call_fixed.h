@@ -2,15 +2,26 @@
 
 // Firme scalari esatte e aggregati ABI comuni (piccoli GP/SSE, HFA AArch64,
 // indiretti fino a 64 B) senza libffi su AArch64, x86-64 System V e Win64.
-#include "layout.h"
-#include "types.h"
+#include <concepts>
+#include <memory>
+#include <ranges>
 
-namespace ctypes::direct {
-namespace {
+#include "call_plan.h"
+
+// Gli invoker condividono una definizione fra le unità C++, ma non sono
+// simboli pubblici della libreria caricata da Node.
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility push(hidden)
+#endif
+
+namespace ctypes::abi::direct {
 
 enum class Abi { None, AArch64, SysV, Win64 };
 
-#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ILP32__)
+#if defined(CTYPES_DISABLE_DIRECT_CALLS)
+#define CTYPES_DIRECT_ABI_64 0
+inline constexpr Abi kAbi = Abi::None;
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ILP32__)
 #define CTYPES_DIRECT_ABI_64 1
 inline constexpr Abi kAbi = Abi::AArch64;
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(_WIN32)
@@ -24,9 +35,7 @@ inline constexpr Abi kAbi = Abi::SysV;
 inline constexpr Abi kAbi = Abi::None;
 #endif
 
-inline constexpr size_t kMaxDirectArgs = 4;
-inline constexpr size_t kMaxDirectAggregateSize = 64;
-using Invoker = void (*)(void* fn, void** args, void* ret);
+using Invoker = FixedInvoker;
 
 #if CTYPES_DIRECT_ABI_64
 static_assert(sizeof(void*) == 8);
@@ -292,7 +301,7 @@ struct AArch64HfaWalk {
     leaf_count += repeat;
   }
 
-  void Walk(const StructInfo& info) {
+  void Walk(const auto& info) {
     if (info.IsUnion() || info.HasMemoryClass()) {
       valid = false;
       return;
@@ -302,7 +311,7 @@ struct AArch64HfaWalk {
         return;
       }
       if (field.array_type) {
-        const ArrayInfo& array = *field.array_type;
+        const auto& array = *field.array_type;
         if (array.GetCount() == 0) {
           valid = false;
           return;
@@ -357,7 +366,7 @@ struct SysvWalk {
     }
   }
 
-  void Walk(const StructInfo& info, size_t base) {
+  void Walk(const auto& info, size_t base) {
     if (info.IsUnion() || info.HasMemoryClass()) {
       valid = false;
       return;
@@ -368,7 +377,7 @@ struct SysvWalk {
       }
       const size_t offset = base + field.offset;
       if (field.array_type) {
-        const ArrayInfo& array = *field.array_type;
+        const auto& array = *field.array_type;
         if (array.GetCount() == 0) {
           valid = false;
           return;
@@ -390,7 +399,7 @@ struct SysvWalk {
   }
 };
 
-[[nodiscard]] inline AggregateShape ClassifyAggregate(const StructInfo* info, [[maybe_unused]] bool for_arg) {
+[[nodiscard]] inline AggregateShape ClassifyAggregate(const auto* info, [[maybe_unused]] bool for_arg) {
   if constexpr (kAbi == Abi::None) {
     return AggregateShape::kNone;
   }
@@ -733,10 +742,11 @@ constexpr Invoker VisitCommonScalar(CType type, Factory make) {
   return nullptr;
 }
 
+template <typename Layout, typename LayoutPtr>
 [[nodiscard]] inline Invoker SelectAggregate(CType result,
                                              std::span<const CType> args,
-                                             const StructInfo* return_struct,
-                                             std::span<const std::shared_ptr<StructInfo>> arg_structs) {
+                                             const Layout* return_struct,
+                                             std::span<const LayoutPtr> arg_structs) {
   if (result == CType::CTYPES_STRUCT) {
     const AggregateShape ret_shape = ClassifyAggregate(return_struct, false);
     if (ret_shape == AggregateShape::kNone) {
@@ -749,7 +759,7 @@ constexpr Invoker VisitCommonScalar(CType type, Factory make) {
       if (args.size() == 1) {
         if (args[0] == CType::CTYPES_STRUCT) {
           const AggregateShape arg_shape =
-            arg_structs.empty() ? AggregateShape::kNone : ClassifyAggregate(arg_structs[0].get(), true);
+            arg_structs.empty() ? AggregateShape::kNone : ClassifyAggregate(std::to_address(arg_structs[0]), true);
           return arg_shape == ret_shape ? &Invoke<R, R> : nullptr;
         }
         return VisitCommonScalar(args[0], []<Scalar A>() -> Invoker { return &Invoke<R, A>; });
@@ -771,7 +781,7 @@ constexpr Invoker VisitCommonScalar(CType type, Factory make) {
 
   if (args.size() == 1 && args[0] == CType::CTYPES_STRUCT) {
     const AggregateShape arg_shape =
-      arg_structs.empty() ? AggregateShape::kNone : ClassifyAggregate(arg_structs[0].get(), true);
+      arg_structs.empty() ? AggregateShape::kNone : ClassifyAggregate(std::to_address(arg_structs[0]), true);
     if (arg_shape == AggregateShape::kNone) {
       return nullptr;
     }
@@ -786,10 +796,11 @@ constexpr Invoker VisitCommonScalar(CType type, Factory make) {
   return nullptr;
 }
 
+template <typename Layout, typename LayoutPtr>
 [[nodiscard]] inline Invoker Select(CType result,
                                     std::span<const CType> args,
-                                    const StructInfo* return_struct = nullptr,
-                                    std::span<const std::shared_ptr<StructInfo>> arg_structs = {}) {
+                                    const Layout* return_struct,
+                                    std::span<const LayoutPtr> arg_structs) {
   if (!kCFunctionTypesCompatible || args.size() > kMaxDirectArgs) {
     return nullptr;
   }
@@ -804,10 +815,8 @@ constexpr Invoker VisitCommonScalar(CType type, Factory make) {
 
 #else
 
-[[nodiscard]] inline Invoker Select(CType,
-                                    std::span<const CType>,
-                                    const StructInfo* = nullptr,
-                                    std::span<const std::shared_ptr<StructInfo>> = {}) noexcept {
+template <typename Layout, typename LayoutPtr>
+[[nodiscard]] inline Invoker Select(CType, std::span<const CType>, const Layout*, std::span<const LayoutPtr>) noexcept {
   return nullptr;
 }
 
@@ -815,5 +824,8 @@ constexpr Invoker VisitCommonScalar(CType type, Factory make) {
 
 #undef CTYPES_DIRECT_ABI_64
 
-}  // namespace
-}  // namespace ctypes::direct
+}  // namespace ctypes::abi::direct
+
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility pop
+#endif

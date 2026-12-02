@@ -117,8 +117,8 @@ bool FFIFunction::PrepareExtraFFI(Napi::Env env, ExtraCallCache& entry) {
   entry.plan = ffi_call_plan_alloc(&entry.cif);
   // Una firma fissa (senza argtypes, o con kVariadicExtras falso) va sempre al
   // frame; una variadica solo dove il frame la passa come una funzione
-  // variadica (frame::kVariadicCalls). Le strutture extra passano solo da libffi.
-  if (UsesDefaultABI() && entry.extra_structs.empty() && (named_args == 0 || frame::kVariadicCalls)) {
+  // variadica (abi::frame::kVariadicCalls). Le strutture extra passano solo da libffi.
+  if (UsesDefaultABI() && entry.extra_structs.empty() && (named_args == 0 || abi::frame::kVariadicCalls)) {
     std::vector<CType> types(arg_types_);
     types.insert(types.end(), extras.begin(), extras.end());
     entry.frame.Prepare(return_type_, types, named_args);

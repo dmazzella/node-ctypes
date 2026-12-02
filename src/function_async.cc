@@ -128,7 +128,7 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
     if (!PrepareAsyncFFI(env, argc, extra_types, extra_structs, libffi)) {
       return nullptr;
     }
-  } else if (!fixed_invoker_ && !PrepareFFI(env)) {
+  } else if (!abi_plan_.fixed && !PrepareFFI(env)) {
     return nullptr;
   }
 
@@ -333,7 +333,7 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
                                      ? inline_arg_storage.size()
                                      : std::min(argc, PreparedCall::kInlineArgs) * ARG_SLOT_SIZE;
   return std::make_unique<Target>(
-    env, this, is_variadic ? nullptr : fixed_invoker_, fn_ptr_, return_type_, return_struct_info_, return_array_info_,
+    env, this, is_variadic ? nullptr : abi_plan_.fixed, fn_ptr_, return_type_, return_struct_info_, return_array_info_,
     argc, std::span(inline_arg_storage).first(inline_copy_bytes), std::move(heap_arg_storage),
     std::move(async_string_buffer), std::move(string_fixups), std::move(wstring_fixups), std::move(buffer_refs),
     checked_refs, std::move(libffi), std::move(large_arg_buffers), std::move(large_arg_indices), inline_large_arg_index,
@@ -404,7 +404,7 @@ Napi::Value FFIFunction::CallAsyncArguments(const FunctionArguments& info,
 
 FFIFunction::PreparedCall::PreparedCall(Napi::Env env,
                                         FFIFunction* parent,
-                                        FixedInvoker invoker,
+                                        abi::FixedInvoker invoker,
                                         void* fn_ptr,
                                         CType return_type,
                                         std::shared_ptr<StructInfo> return_struct_info,

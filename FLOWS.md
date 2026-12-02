@@ -77,10 +77,10 @@ tipi. Non viene compilato codice C per ogni firma dichiarata dall'applicazione.
 Gli invoker diretti C++ vengono selezionati al binding per le firme scalari
 (inclusi argomenti `float`/`double` su x86-64 System V e Win64) e per gli
 aggregati/HFA comuni per valore fino a 64 byte (`SelectAggregate` in
-[direct_call.h](./src/direct_call.h)) sull'ABI di default effettiva, con
+[call_fixed.h](./src/call_fixed.h)) sull'ABI di default effettiva, con
 backend abilitato, a 64 bit little-endian:
 al binding non servono tipi, CIF o call plan libffi. `SimpleCall` può usare un
-frame preparato da [frame_call.h](./src/frame_call.h) con al massimo 32 argomenti
+frame preparato da [call_frame.h](./src/call_frame.h) con al massimo 32 argomenti
 effettivi (sezione 6). Il percorso sincrono generale, anche in caso di rientranza,
 usa l'invoker fisso o libffi, non il frame. Le chiamate asincrone con firma fissa
 riusano l'invoker diretto, se disponibile; altrimenti usano libffi. Con
@@ -103,11 +103,14 @@ Fonti: [index.js](./lib/index.js), [Library.js](./lib/core/Library.js),
 
 ### 1.1. Confini dei sorgenti nativi
 
-La directory `src` resta piatta. I prefissi identificano implementazioni concrete,
-non backend virtuali con interfacce di conversione parallele:
+Gli header delle chiamate native sono direttamente in `src`.
+[call_prepare.h](./src/call_prepare.h) prepara il piano per la firma C++ senza
+dipendere da Node-API o libffi. Nell'addon restano la conversione JS, gli owner,
+la preparazione del CIF di fallback e i callback; non ci sono interfacce di conversione parallele.
 
-- [call_abi.h](./src/call_abi.h), [types.h](./src/types.h) e
-  [layout.cc](./src/layout.cc) mantengono convenzioni, metadati e conversioni comuni.
+- [call_platform.h](./src/call_platform.h) e [c_types.h](./src/c_types.h) definiscono
+  convenzioni, tipi scalari e slot di ritorno. [types.h](./src/types.h) e
+  [layout.cc](./src/layout.cc) mantengono le conversioni JS e i layout dell'addon.
   I descrittori contengono i metadati di layout (incluso `StructInfo::HasAddressFields()`, calcolato in `Finalize` per distinguere le struct prive di campi puntatore, stringa o 64-bit) e una cache libffi lazy; `Finalize` congela ricorsivamente il layout senza preparare i tipi libffi.
   Lo storage dei ritorni conserva il contratto condiviso di estensione degli interi.
   Nella catena degli include di progetto, tipi scalari e invoker diretti non includono libffi:
@@ -130,10 +133,11 @@ non backend virtuali con interfacce di conversione parallele:
   condividono il nucleo di esecuzione sul thread JS (`InvokeCallbackOnJsThread` su
   `CallbackBaseData`) e separano `Callback` da `ThreadSafeCallback` (`TSFN`, `nativeContext`,
   `drain`, `EnvClosingListener`).
-  [direct_call.h](./src/direct_call.h) implementa il percorso C++ diretto su
+  [call_fixed.h](./src/call_fixed.h) implementa il percorso C++ diretto su
   AArch64, x86-64 System V e Win64 per firme scalari esatte e aggregati ABI comuni
-  fino a 64 byte (usando `VisitScalarCType` da [types.h](./src/types.h) e `StructInfo` da [layout.h](./src/layout.h)).
-  [frame_call.h](./src/frame_call.h) calcola per ABI (AArch64, x86-64 System V,
+  fino a 64 byte. Usa `VisitScalarCType` da [c_types.h](./src/c_types.h) e legge
+  i layout finalizzati forniti dall'addon, senza dipendere da `StructInfo`.
+  [call_frame.h](./src/call_frame.h) calcola per ABI (AArch64, x86-64 System V,
   Win64) l'offset in byte di ogni argomento e seleziona la firma C++ per tipo di
   ritorno e numero arrotondato di slot di stack; non include libffi.
 - [addon.h](./src/addon.h) contiene lo stato per environment condiviso da
@@ -636,10 +640,12 @@ flowchart TD
     PLAN -->|"No"| FFICALL --> RESULT
 ```
 
-`PrepareCall` finalizza i layout e seleziona l'invoker diretto prima di
-costruire metadati libffi. Se trova un invoker compatibile, non prepara né
+`FFIFunction::PrepareCall` finalizza i layout e delega ad
+[`abi::PrepareCall`](./src/call_prepare.h) la selezione del
+[piano](./src/call_plan.h) prima di costruire metadati libffi.
+Se trova un invoker compatibile, non prepara né
 il frame né il CIF per la firma fissa. Altrimenti, solo con l'ABI predefinita,
-prova a preparare anche il piano a registri (`frame::Plan::Prepare`).
+prova a preparare anche il piano a registri (`abi::frame::Plan::Prepare`).
 In assenza di invoker diretto prepara il CIF e tenta di creare il call plan
 libffi, anche se il frame è disponibile: serve un percorso alternativo per
 le chiamate che non possono usare il frame, inclusi i worker async.
@@ -669,7 +675,7 @@ ingresso specializzato al posto del generico `FastEntry`:
   multi-argomento FP). Tra gli interi, solo `int64` e `uint64` restituiscono
   `bigint`. Un oggetto o funzione passa al wrapper JS prima della chiamata C;
   arità diverse seguono il percorso ordinario.
-- **Singola stringa `c_char_p → R` (`UnaryStringEntry`)**: con `frame_plan_.invoker`
+- **Singola stringa `c_char_p → R` (`UnaryStringEntry`)**: con `abi_plan_.frame.invoker`
   disponibile e ritorno diretto puntatore/scalare (`IsDirectPointerReturn`:
   `void`, `bool`, interi fino a 64 bit, `long`/`ulong`, `size_t`/`ssize_t`,
   `float`, `double`, `void*`, `c_char_p`). Con
@@ -680,22 +686,22 @@ ingresso specializzato al posto del generico `FastEntry`:
   registri; i valori non stringa ricadono su `FastEntry<2>`.
 - **Firme direct 0–4 argomenti `{int32, double, float}` con ritorno scalare
   o struct (`CoreDirectEntry<R>` e `CoreDirectEntry<StructReturn>`)**: con
-  `fixed_invoker_` disponibile, copre `void`, `int32`, `float`, `double`, tutti
+  `abi_plan_.fixed` disponibile, copre `void`, `int32`, `float`, `double`, tutti
   gli altri ritorni scalari/puntatore tramite `AnyScalarReturn` (`uint32`,
   `int64`, `uint64`, interi a 8/16 bit, `bool`, `void*`) e ritorni `struct`
   fino a 64 byte e allineamento fino a 16 tramite `StructReturn` (`StructResult`).
   Converte gli argomenti direttamente in un piccolo array di 4 slot sullo stack
-  (senza `frame_words`, stringhe o puntatori), invoca `fixed_invoker_` e
+  (senza `frame_words`, stringhe o puntatori), invoca `abi_plan_.fixed` e
   converte direttamente il ritorno. Un oggetto o funzione rinvia a
   `CallEntryFallback`; arità o valori non gestiti ricadono su `FastEntry<4>`.
 - **Firme omogenee di soli `int32` da 1 a 32 argomenti (`AllInt32Entry<Capacity>`)**:
-  con `frame_plan_.invoker` disponibile e ritorno diretto scalare/puntatore.
+  con `abi_plan_.frame.invoker` disponibile e ritorno diretto scalare/puntatore.
   Converte ogni argomento come `int32` direttamente nel frame (con `Capacity`
   in 2, 4, 8, 16 o 32) senza switch sul tipo per argomento e restituisce tramite
   `ReturnScalar`; oggetti/funzioni vanno a `CallEntryFallback`, il resto a
   `FastEntry<Capacity>`.
 - **Firme numeriche miste da 0 a 32 argomenti (`ScalarFrameEntry<Capacity>`)**:
-  con `frame_plan_.invoker` disponibile e ritorno diretto scalare/puntatore
+  con `abi_plan_.frame.invoker` disponibile e ritorno diretto scalare/puntatore
   (incluse firme nullarie/unarie miste o con ritorno `void`), scrive direttamente
   in `frame_words` (con `Capacity` in 2, 4, 8, 16 o 32) evitando lo stato di
   stringhe/puntatori/variadici di `SimpleCall`.
@@ -708,12 +714,12 @@ ingresso specializzato al posto del generico `FastEntry`:
   oggetto passa `this` e gli argomenti originali; gli altri casi ricadono su
   `FastEntry`.
 
-Per qualsiasi firma unaria `POINTER → R` con `frame_plan_.invoker` disponibile,
+Per qualsiasi firma unaria `POINTER → R` con `abi_plan_.frame.invoker` disponibile,
 `!scalar_as_buffer_` e ritorno diretto (`IsDirectPointerReturn`: `void`, `bool`,
 interi, `long`/`ulong`, `size_t`/`ssize_t`, `float`, `double`, `void*`,
 `c_char_p`), `InstallFastCall` specializza il metodo `call` con
 `UnaryPointerCall` (e per firme unarie `CTYPES_STRUCT → R` / `Struct` fino a
-64 byte con allineamento fino a 16 byte, se `fixed_invoker_ != nullptr`,
+64 byte con allineamento fino a 16 byte, se `abi_plan_.fixed != nullptr`,
 con `UnaryStructCall<ReturnsStruct>`; per firme `2–4` argomenti di
 puntatori/interi con ritorno diretto, con `DirectPointerCall`). Con `argc == 1`,
 `simple_call_`, senza rientranza né `errcheck` nativo,
@@ -722,7 +728,7 @@ puntatore tramite l'helper condiviso `FFIFunction::ResolveHintedPointer` usando
 `pointer_hints_` per posizione (`kBigInt`, `kNullish`, `kNone`): accetta viste
 `Buffer`/TypedArray (`TryViewData`), indirizzi `BigInt` (`TryBigIntWord`),
 `null` e `undefined` e invoca direttamente `InvokeUnaryPointer` /
-`frame_plan_.invoker` + `ReturnScalar` (che converte anche `CTYPES_STRING` in
+`abi_plan_.frame.invoker` + `ReturnScalar` (che converte anche `CTYPES_STRING` in
 stringa UTF-8 o `null`) senza allocare gli slot di `SimpleCall`, mantenendo
 `LibraryCallScope`, `CountScope`, `ScopelessCallbacks`, scambio errori e
 controllo `IsDetachedView` al cambio di `CallbackEpoch` (solo quando `memory`
@@ -817,7 +823,7 @@ Per `c_void_p` la sequenza prova gia per prima la vista, quindi il suggerimento
 vista serve solo a `c_char_p`, che prova prima la copia della stringa; dalla
 funzione d'ingresso, per `c_char_p`, vale solo il suggerimento `null`.
 
-**Chiamata a registri.** Il piano (`frame::Plan`) assegna a ogni argomento un
+**Chiamata a registri.** Il piano (`abi::frame::Plan`) assegna a ogni argomento un
 offset nel frame per un registro intero o floating point oppure per lo stack.
 Con un frame fisso, `SimpleCall` converte direttamente in quella posizione;
 con un frame concreto per gli extra copia una parola per argomento dagli slot.
@@ -838,7 +844,7 @@ registri interi. Su AArch64 il prototipo resta fisso: Apple ARM64 mette sullo
 stack gli argomenti _anonimi_, Windows ARM64 usa i registri interi per i valori
 floating point variadici. Non è una garanzia generale di compatibilità tra tipi C++.
 
-Apple ARM64 impacchetta lo stack (`frame::kPackedStack`): per gli argomenti fissi
+Apple ARM64 impacchetta lo stack (`abi::frame::kPackedStack`): per gli argomenti fissi
 ogni scalare eleggibile occupa la sua dimensione al suo allineamento naturale
 (`CTypeSize`, `CTypeAlignment`), come fa `allocate_to_stack` di libffi, invece
 di uno slot di 8 byte. Il piano memorizza per ogni argomento un offset in byte
@@ -851,13 +857,13 @@ rifiuta un argomento la cui parola uscirebbe dal frame (o oltre 32 argomenti).
 Con lo stack impacchettato `Plan::Clear` azzera i registri con lunghezza fissa a
 compilazione (`std::fill_n`) e tutti gli slot di stack passati, perché allineamenti
 e argomenti stretti lasciano byte non scritti dentro le parole occupate.
-Per le chiamate variadiche su Apple ARM64 (`frame::kAppleArm64`, incluso in
-`frame::kVariadicCalls`), `Plan::Prepare(result, args, fixed_args)` alloca i
+Per le chiamate variadiche su Apple ARM64 (`abi::frame::kAppleArm64`, incluso in
+`abi::frame::kVariadicCalls`), `Plan::Prepare(result, args, fixed_args)` alloca i
 primi `fixed_args` argomenti nei registri e nello stack impacchettato, poi
 esaurisce entrambi i banchi di registri (`gp = kGpRegisters`, `fp = kFpRegisters`)
 e colloca ogni argomento anonimo (`i >= fixed_args`) sullo stack in slot da 8 byte
 allineati a 8 byte, corrispondenti esattamente agli slot `Word` di `CallBanks`.
-In `SimpleCall`, il flag `use_frame` richiede `fixed_invoker_ == nullptr`
+In `SimpleCall`, il flag `use_frame` richiede `abi_plan_.fixed == nullptr`
 quando `num_extra == 0`, evitando di azzerare il frame se viene invocato un
 invoker diretto.
 
@@ -871,7 +877,7 @@ Il percorso diretto richiede target 64-bit little-endian (`AArch64`, `x86-64
 System V` oppure `Win64`), ABI default, massimo quattro argomenti e una delle
 firme scalari esatte o forme aggregato/HFA comuni fino a 64 byte (`() -> S`,
 `(scalar) -> S`, `(T, T) -> S`, `(S) -> S`, `(S) -> void | scalar`) selezionate
-in `direct_call.h` (che protegge internamente strutture ABI, `static_assert` e
+in `call_fixed.h` (che protegge internamente strutture ABI, `static_assert` e
 invoker con `#if CTYPES_DIRECT_ABI_64`, esponendo lo stub `Select -> nullptr`
 sui target 32-bit / ILP32). Non comprende puntatori o stringhe. Non basta che due tipi
 occupino registri compatibili: deve esistere l'invoker per i tipi effettivi o
@@ -932,8 +938,8 @@ struct o ottenuti con `addressof()`.
 thread JavaScript durante la chiamata usano lo scope degli handle della
 chiamata esterna invece di aprirne uno ciascuno (sezione 13).
 
-Fonti: [function.cc](./src/function.cc), [direct_call.h](./src/direct_call.h),
-[frame_call.h](./src/frame_call.h), [libffi_call.cc](./src/libffi_call.cc),
+Fonti: [function.cc](./src/function.cc), [call_fixed.h](./src/call_fixed.h),
+[call_frame.h](./src/call_frame.h), [libffi_call.cc](./src/libffi_call.cc),
 [callback.cc](./src/callback.cc), [addon.h](./src/addon.h).
 
 `ffi_call_plan_invoke` non implica una stessa ottimizzazione su ogni target:
@@ -1007,7 +1013,7 @@ Su Windows la scelta segue CPython 3.14: `_ctypes/callproc.c` usa
 `ffi_prep_cif_var` solo con `HAVE_FFI_PREP_CIF_VAR`, definita soltanto da
 `configure.ac` (build POSIX) e mai dalla build PCbuild. Anche con un prefisso
 dichiarato, `ffi_prep_cif` prepara quindi un CIF ordinario con tutti gli
-argomenti (`kVariadicExtras` in [call_abi.h](./src/call_abi.h), una costante di
+argomenti (`kVariadicExtras` in [call_platform.h](./src/call_platform.h), una costante di
 piattaforma usata da `PrepareExtraFFI` e `PrepareAsyncFFI`). Su Windows x64 non
 cambia nulla di osservabile, perché libffi carica ogni argomento sia nel
 registro intero sia in quello XMM. Su Windows ARM64 gli extra seguono la
@@ -1017,13 +1023,13 @@ registri FP, mentre una funzione davvero variadica non riceve correttamente
 gli argomenti floating point anonimi, come in CPython.
 
 Con l'ABI predefinita `PrepareExtraFFI` può tentare il piano a registri concreto
-(`ExtraCallCache::frame`, passando a `frame::Plan::Prepare` il numero di
+(`ExtraCallCache::frame`, passando a `abi::frame::Plan::Prepare` il numero di
 argomenti nominati, 0 per un CIF ordinario);
 `SimpleCall` lo usa, se preparato, dopo `Plan::Clear` e copia degli slot. Senza
 prefisso, o su Windows, tutti i tipi sono fissi, non per questo sempre eleggibili:
 contano backend, larghezza ed endianness, tipi, ritorno, spazio sullo stack e
 limite di 32 argomenti di `SimpleCall`. Con prefisso non vuoto su POSIX il
-tentativo è abilitato su SysV x86-64 e Apple ARM64 (`frame::kVariadicCalls`):
+tentativo è abilitato su SysV x86-64 e Apple ARM64 (`abi::frame::kVariadicCalls`):
 su Apple ARM64 il suffisso anonimo è allocato sullo stack in slot da 8 byte
 allineati a 8 byte dopo aver chiuso i registri (§6). Su Linux AArch64 il
 suffisso anonimo resta a libffi. Il percorso generico e quello async
@@ -1041,7 +1047,7 @@ prima di scorrere i 16 slot. In `SimpleCall` e in `ExtraPointerCall` (`_callExtr
 un percorso rapido per gli argomenti fissi `CTYPES_INT32` (`TryExactInt`) e un
 ciclo rapido per soli `int32_t` extra quando `typed.code == 0 && !mru->needs_typed_extras`
 (flag impostato in `PrepareExtraFFI` solo se compaiono tipi extra diversi da `CTYPES_INT32`),
-usando un percorso MRU speculativo diretto nel `frame::Plan` di `last_extra_cache_` senza
+usando un percorso MRU speculativo diretto nel `abi::frame::Plan` di `last_extra_cache_` senza
 passare dagli `slots[]` intermedi; `PrepareExtraFFI` viene chiamato solo quando
 `!cache_entry->cif_prepared` (quindi può ancora ritentare dopo un errore precedente).
 Prepara vettore dei tipi e CIF, tenta il call plan e, dove ammesso, il frame.
@@ -1090,8 +1096,8 @@ Fonti: [conversions.js](./lib/core/conversions.js), `coerceVariadic`;
 [function_marshal.cc](./src/function_marshal.cc) e [function_fast.cc](./src/function_fast.cc) (`InferVariadic`, `TryExtraFrameCall`, `ConvertEntryExtras`);
 [function.cc](./src/function.cc) (`AcquireExtraCall`) e [function_async.cc](./src/function_async.cc) (`CallAsyncArguments`);
 [libffi_call.cc](./src/libffi_call.cc), `PrepareExtraFFI` e `PrepareAsyncFFI`;
-[call_abi.h](./src/call_abi.h), `kVariadicExtras`;
-[frame_call.h](./src/frame_call.h), `frame::kVariadicCalls`;
+[call_platform.h](./src/call_platform.h), `kVariadicExtras`;
+[call_frame.h](./src/call_frame.h), `abi::frame::kVariadicCalls`;
 [function.h](./src/function.h) per i limiti e lo storage.
 
 ## 8. Chiamata asincrona
@@ -1922,7 +1928,7 @@ Fuori da quel percorso, dopo l'eventuale adattamento JS, si usa `JSToC`;
 `StoreNarrowIntegerValue` estende gli interi più stretti dello slot di ritorno.
 
 Lo stesso contratto vale per i ritorni delle chiamate: libffi (`ffi_arg`) e
-gli invoker diretti (`StoreReturnValue` in [types.h](./src/types.h)) scrivono
+gli invoker diretti (`StoreReturnValue` in [c_types.h](./src/c_types.h)) scrivono
 un intero più stretto della parola ABI esteso alla parola intera, e ogni
 lettore dello slot (`ReturnScalar`, i ritorni come Buffer di `ConvertReturn`,
 le entry rapide di [function_fast.cc](./src/function_fast.cc)) lo legge con
@@ -2353,10 +2359,10 @@ arbitraria: occorre ancora fermare i produttori C e conservarne gli owner.
 
 Il ciclo di vita della TSFN trattiene lo stato condiviso fino al finalizzatore,
 dopo lo svuotamento della coda, anche se il wrapper viene raccolto dal GC.
-La closure di un `threadSafeCallback` appartiene a quello stato: `release()`
-non la libera, perché un thread esterno può trovarsi nel trampoline in qualunque
-momento; la liberano il GC del wrapper e il finalizzatore della TSFN, quando lo
-stato viene distrutto. Fino ad allora un'invocazione dopo il rilascio
+La closure libffi di un `threadSafeCallback` appartiene a quello stato: `release()`
+non la libera, perché un thread esterno può trovarsi nel trampoline. Viene liberata
+quando finisce anche l'ultimo owner (wrapper, TSFN o chiamata in corso).
+Fino ad allora un'invocazione dopo il rilascio
 restituisce zero senza eseguire JS, invece di eseguire una closure liberata o
 riallocata per un altro callback. Questo non sostituisce il protocollo
 applicativo di arresto dei chiamanti C.
@@ -2478,7 +2484,7 @@ questo sottoinsieme.
 | 5: adattamenti, from_param e owner               | Coppie [test_as_parameter.py](./tests/cpython_parity/calls/test_as_parameter.py)/[.js](./tests/cpython_parity/calls/test_as_parameter.js), [test_from_param.py](./tests/cpython_parity/pointers/test_from_param.py)/[.js](./tests/cpython_parity/pointers/test_from_param.js), [test_parameter_conversions.py](./tests/cpython_parity/calls/test_parameter_conversions.py)/[.js](./tests/cpython_parity/calls/test_parameter_conversions.js), [adattatori Node](./tests/node_specific/test_as_parameter.js), [test_call_lifetime_runtime.js](./tests/node_specific/test_call_lifetime_runtime.js)                                                                                                               |
 | 5, 7: scalari, alias, endian e snapshot          | Coppie [test_scalar_marshalling.py](./tests/cpython_parity/calls/test_scalar_marshalling.py)/[.js](./tests/cpython_parity/calls/test_scalar_marshalling.js), [test_platform_aliases.py](./tests/cpython_parity/scalars/test_platform_aliases.py)/[.js](./tests/cpython_parity/scalars/test_platform_aliases.js), [test_byte_swapped_types.py](./tests/cpython_parity/scalars/test_byte_swapped_types.py)/[.js](./tests/cpython_parity/scalars/test_byte_swapped_types.js), [test_pointer_scalars.py](./tests/cpython_parity/scalars/test_pointer_scalars.py)/[.js](./tests/cpython_parity/scalars/test_pointer_scalars.js), [regressioni Node](./tests/node_specific/test_scalar_marshalling.js)                |
 | 6-7: sync, fallback e variadici                  | [test_call_fast_path_runtime.js](./tests/node_specific/test_call_fast_path_runtime.js) (puntatori `c_void_p` e `c_char_p`, `UnaryPointerCall` / `DirectPointerCall` con `BigInt`/`null`/`undefined`/viste e ritorni `CTYPES_STRING`, `readValue` nativo per `c_void_p`/`c_bool`, `Case 4` `c_char_p`, stringhe lunghe/corte e `long_string_hints_`, ingressi specializzati `FastEntry<bool>`, `CoreDirectEntry<AnyScalarReturn|StructReturn>`, `AllInt32Entry`, `ScalarFrameEntry`, `UnaryStringEntry`, `UnaryStructCall`, `_callExtra` (`ExtraPointerCall`), `TryExtraFrameCall` (`needs_typed_extras`) e `ConvertEntryExtras`), [test_native_call_extensions.js](./tests/node_specific/test_native_call_extensions.js); benchmark percorsi JS in [benchmark_js_paths.js](./tests/benchmarks/benchmark_js_paths.js), [ab_js_paths.js](./tests/benchmarks/ab_js_paths.js) ([test_benchmark_comparison.js](./tests/node_specific/test_benchmark_comparison.js)) e [benchmark_koffi.js](./tests/benchmarks/benchmark_koffi.js) |
-| 6-8, 10: ABI sync/async e firme dedotte          | [test_function_abi.js](./tests/node_specific/test_function_abi.js) e [test_call_async_conversions.js](./tests/node_specific/test_call_async_conversions.js): riferimento C compilato su AArch64 e x86-64 (SysV/Win64, aggregati/HFA `direct_call.h` ed encoder/reader `compiledScalarSpec`), stack GP/FP, aggregati e HFA, `Structure`/`Union` per valore oltre `argtypes`, `StructInfo::HasAddressFields()` in `PrepareAsyncCall`, stringhe wide variadiche, `callAsync`/`callOn` sempre Promise-rejecting, storage privato, promozioni, soglie inline e rientranza della cache                                                                                                                                                                                                                                                                                               |
+| 6-8, 10: ABI sync/async e firme dedotte          | [test_function_abi.js](./tests/node_specific/test_function_abi.js) e [test_call_async_conversions.js](./tests/node_specific/test_call_async_conversions.js): riferimento C compilato su AArch64 e x86-64 (SysV/Win64, aggregati/HFA `call_fixed.h` ed encoder/reader `compiledScalarSpec`), stack GP/FP, aggregati e HFA, `Structure`/`Union` per valore oltre `argtypes`, `StructInfo::HasAddressFields()` in `PrepareAsyncCall`, stringhe wide variadiche, `callAsync`/`callOn` sempre Promise-rejecting, storage privato, promozioni, soglie inline e rientranza della cache                                                                                                                                                                                                                                                                                               |
 | 8-9: async, risultati e hook                     | [test_errcheck_lifetime_runtime.js](./tests/node_specific/test_errcheck_lifetime_runtime.js), [test_result_lifetime_runtime.js](./tests/node_specific/test_result_lifetime_runtime.js) (risultati per invocazione con `_callAsyncResult` e `_callAsyncWithErrcheck`), coppia [test_restype.js](./tests/cpython_parity/calls/test_restype.js)/[.py](./tests/cpython_parity/calls/test_restype.py), [test_native_call_extensions.js](./tests/node_specific/test_native_call_extensions.js) |
 | 8.1: Executor e callOn                           | [test_executor_runtime.js](./tests/node_specific/test_executor_runtime.js): un solo thread diverso da quello JavaScript, FIFO ed esattamente una volta, loop libero, pool libuv occupato, conversioni/out/struct/variadici/errcheck come `callAsync`, paramflags, `CFUNCTYPE` e attributi, annullamento in coda e chiamata avviata, `close()` con drain, GC con errcheck rientrante, `worker.terminate()` con `join()` e `NotifyEnvClosing()` su `threadSafeCallback`, opzione `spin`, budget per funzione (`spinLimit`), notifiche coalescenti; per la modalità mirror, eseguire anche con `NODE_CTYPES_NO_EXTERNAL_BUFFERS=1`                                                                                 |
 | 10: layout, CField, Union e aggregati            | [test_layout.js](./tests/cpython_parity/aggregates/test_layout.js), [test_struct_by_value.js](./tests/cpython_parity/aggregates/test_struct_by_value.js), coppie [test_field_descriptors.js](./tests/cpython_parity/aggregates/test_field_descriptors.js)/[.py](./tests/cpython_parity/aggregates/test_field_descriptors.py), [test_anonymous_fields.js](./tests/cpython_parity/aggregates/test_anonymous_fields.js)/[.py](./tests/cpython_parity/aggregates/test_anonymous_fields.py), [test_field_assignment.js](./tests/cpython_parity/aggregates/test_field_assignment.js)/[.py](./tests/cpython_parity/aggregates/test_field_assignment.py)                                                                |

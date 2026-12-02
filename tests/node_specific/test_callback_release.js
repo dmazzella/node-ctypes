@@ -5,9 +5,11 @@
  * callback is no longer available (reading it or passing the wrapper throws).
  */
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { Worker } from "node:worker_threads";
 import * as c from "node-ctypes";
 
 const FIXTURE = path.join(import.meta.dirname, "..", "..", "build", "fixture", `ctypes_test_fixture${process.platform === "win32" ? ".dll" : process.platform === "darwin" ? ".dylib" : ".so"}`);
@@ -105,6 +107,28 @@ describe("callback release while in use", function () {
     }
     assert.throws(() => typedQsort(values, values.length, 4, instance), { message: /Callback has been released/ });
     assert.deepEqual([...values], [3, 1, 2]);
+  });
+
+  it("keeps live addresses and JS handlers distinct across Worker environments", { skip: !existsSync(FIXTURE) && "native fixture not built" }, async function (t) {
+    using lib = new c.CDLL(FIXTURE);
+    using local = c.callback((v) => v - 4, c.c_int32, [c.c_int32]);
+    const invoke = lib.func("fixture_callback_i32", c.c_int32, [c.c_void_p, c.c_int32]);
+    const source = `
+      import { parentPort, workerData } from "node:worker_threads";
+      const { threadSafeCallback, c_int32 } = await import(workerData);
+      const callback = threadSafeCallback((v) => v + 21, c_int32, [c_int32]);
+      parentPort.once("message", () => { callback.release(); parentPort.close(); });
+      parentPort.postMessage(callback.pointer);`;
+    const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(source)}`), { execArgv: [], workerData: new URL("../../lib/index.js", import.meta.url).href });
+    t.after(() => worker.terminate());
+    const [remote] = await once(worker, "message");
+    assert.notEqual(remote, local.pointer);
+    assert.equal(invoke(local, 7), 3);
+    assert.equal(await invoke.callAsync(remote, 7), 28);
+    const exited = once(worker, "exit");
+    worker.postMessage("release");
+    assert.deepEqual(await exited, [0]);
+    assert.equal(invoke(local, 7), 3);
   });
 
   it("threadSafeCallback release() while native threads keep calling it", { skip: !existsSync(FIXTURE) && "native fixture not built" }, async function () {

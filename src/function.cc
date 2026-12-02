@@ -1,10 +1,7 @@
 #include "addon.h"
 #include "array.h"
+#include "call_prepare.h"
 #include "function_marshal.h"
-
-#ifndef CTYPES_DISABLE_DIRECT_CALLS
-#include "direct_call.h"
-#endif
 
 namespace ctypes {
 
@@ -102,22 +99,6 @@ Napi::Error ForeignFaultError(Napi::Env env, const ForeignFault& fault) {
 #else
   return Napi::Error::New(env, std::format("exception: 0x{:08X}", fault.code));
 #endif
-}
-
-CallConv StringToCallConv(std::string_view name) {
-  if (name == "cdecl" || name == "default") {
-    return CallConv::CTYPES_CDECL;
-  }
-  if (name == "stdcall") {
-    return CallConv::CTYPES_STDCALL;
-  }
-  if (name == "fastcall") {
-    return CallConv::CTYPES_FASTCALL;
-  }
-  if (name == "thiscall") {
-    return CallConv::CTYPES_THISCALL;
-  }
-  return CallConv::CTYPES_DEFAULT;
 }
 
 Napi::Function FFIFunction::GetClass(Napi::Env env) {
@@ -305,11 +286,9 @@ bool FFIFunction::PrepareCall(Napi::Env env) {
     }
   }
 
-  SetupFixedCall();
-  if (!fixed_invoker_ && UsesDefaultABI()) {
-    frame_plan_.Prepare(return_type_, arg_types_);
-  }
-  if (!fixed_invoker_) {
+  abi_plan_ = abi::PrepareCall(UsesDefaultABI(), return_type_, arg_types_, return_struct_info_.get(),
+                               std::span(std::as_const(arg_struct_infos_)));
+  if (!abi_plan_.fixed) {
     if (!PrepareFFI(env)) {
       return false;
     }
@@ -335,23 +314,6 @@ bool FFIFunction::PrepareCall(Napi::Env env) {
   return true;
 }
 
-void FFIFunction::SetupFixedCall() {
-  fixed_invoker_ = nullptr;
-
-  if constexpr (sizeof(void*) != 8 || std::endian::native != std::endian::little) {
-    return;
-  }
-  if (!UsesDefaultABI()) {
-    return;
-  }
-
-#ifndef CTYPES_DISABLE_DIRECT_CALLS
-  if (arg_types_.size() <= direct::kMaxDirectArgs) {
-    fixed_invoker_ = direct::Select(return_type_, arg_types_, return_struct_info_.get(), arg_struct_infos_);
-  }
-#endif
-}
-
 // ============================================================================
 // Call - Ottimizzato con fast paths
 // ============================================================================
@@ -366,7 +328,7 @@ bool FFIFunction::ValidateAndResolveArgc(Napi::Env env,
                                          const FunctionArguments& info,
                                          size_t& out_argc,
                                          bool& out_is_variadic) const {
-  if (!fixed_invoker_ && !cif_prepared_) [[unlikely]] {
+  if (!abi_plan_.fixed && !cif_prepared_) [[unlikely]] {
     Napi::Error::New(env, "FFI call interface not prepared").ThrowAsJavaScriptException();
     return false;
   }
@@ -828,7 +790,7 @@ Napi::Value FFIFunction::CallArguments(const FunctionArguments& info,
   // =====================================================================
   // Gestione variadic ottimizzata (ispirata a CPython ctypes)
   // =====================================================================
-  LibffiCallContext libffi = GetLibffiContext(fixed_invoker_ == nullptr);
+  LibffiCallContext libffi = GetLibffiContext(abi_plan_.fixed == nullptr);
   ExtraCallCache* cache_entry = nullptr;
   std::optional<ExtraCallCache> fallback_entry;
   size_t num_extra = 0;  // Numero di argomenti extra variadic
@@ -947,9 +909,9 @@ Napi::Value FFIFunction::CallArguments(const FunctionArguments& info,
   const uint64_t epoch = CallbackEpoch();
   const CTypesAddon::ScopelessCallbacks scopeless(addon_);
   ForeignFault fault;
-  if (cache_entry == nullptr && fixed_invoker_) [[likely]] {
+  if (cache_entry == nullptr && abi_plan_.fixed) [[likely]] {
     const SavedErrorState saved_errors = SwapInErrorState();
-    InvokeForeign(fault, fixed_invoker_, fn_ptr_, ctx.arg_values, ctx.return_ptr);
+    InvokeForeign(fault, abi_plan_.fixed, fn_ptr_, ctx.arg_values, ctx.return_ptr);
     CaptureErrorState(saved_errors);
   } else {
     const SavedErrorState saved_errors = SwapInErrorState();

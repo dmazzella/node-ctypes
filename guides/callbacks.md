@@ -28,6 +28,9 @@ cmp.release();
 cmp2.release();
 ```
 
+If C stores the callback pointer, keep the wrapper alive until you have
+unregistered the callback and all calls in flight have returned. Then call `release()`.
+
 `CFUNCTYPE` and `WINFUNCTYPE` weakly intern live prototypes by the complete
 identity and order of their argument/return types, separately for each calling
 convention. Repeated requests reuse the same live prototype, as in Python,

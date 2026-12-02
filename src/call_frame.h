@@ -28,20 +28,29 @@
 //   posizione arriva in entrambi e la callee legge quello del suo tipo (anche
 //   una funzione variadica dichiarata con argtypes, come con libffi).
 
-#include "types.h"
+#include <array>
+#include <bit>
+#include <span>
+#include <utility>
 
-namespace ctypes::frame {
-namespace {
+#include "c_types.h"
+
+// Come per gli invoker fissi: linkage comune nel modulo, non esportato.
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility push(hidden)
+#endif
+
+namespace ctypes::abi::frame {
 
 enum class Abi { None, AArch64, SysV, Win64 };
 
 #if defined(CTYPES_DISABLE_DIRECT_CALLS)
 inline constexpr Abi kAbi = Abi::None;
-#elif defined(__aarch64__) || defined(_M_ARM64)
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ILP32__)
 inline constexpr Abi kAbi = Abi::AArch64;
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(_WIN32)
 inline constexpr Abi kAbi = Abi::Win64;
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) && !defined(__ILP32__)
 inline constexpr Abi kAbi = Abi::SysV;
 #else
 inline constexpr Abi kAbi = Abi::None;
@@ -192,7 +201,9 @@ Invoker Select(size_t stack_words) {
   return type == CType::CTYPES_FLOAT || type == CType::CTYPES_DOUBLE;
 }
 
-}  // namespace
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility pop
+#endif
 
 // Piano di una firma: la posizione nel frame di ogni argomento e l'invoker per
 // il tipo restituito e gli slot di stack.
@@ -291,4 +302,4 @@ struct Plan {
   }
 };
 
-}  // namespace ctypes::frame
+}  // namespace ctypes::abi::frame

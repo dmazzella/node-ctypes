@@ -401,19 +401,32 @@ CTYPES_ALWAYS_INLINE void MarshalIntegerBits(uint64_t bits, CType type, uint8_t*
   }
 }
 
+template <typename T>
+  requires(std::same_as<T, int8_t> || std::same_as<T, uint8_t> || std::same_as<T, int16_t> || std::same_as<T, uint16_t>)
+[[nodiscard]] CTYPES_ALWAYS_INLINE T NarrowFromNumber(const Napi::Value& value, double number) {
+  // Lo stesso limite per segno e senza segno: il cast a int64 è sempre definito, quello a T conserva i bit bassi.
+  if (std::abs(number) < 0x1p63) [[likely]] {
+    const auto whole = static_cast<int64_t>(number);
+    if (static_cast<double>(whole) == number) [[likely]] {
+      return static_cast<T>(whole);
+    }
+  }
+  return static_cast<T>(IntegerBitsFromDouble(value, number));
+}
+
 CTYPES_ALWAYS_INLINE void MarshalNumber(const Napi::Value& val, double d, CType type, uint8_t* slot) {
   switch (type) {
     case CType::CTYPES_INT8:
-      StoreArgument(slot, static_cast<int8_t>(Int32FromNumber(val, d)));
+      StoreArgument(slot, NarrowFromNumber<int8_t>(val, d));
       break;
     case CType::CTYPES_UINT8:
-      StoreArgument(slot, static_cast<uint8_t>(Uint32FromNumber(val, d)));
+      StoreArgument(slot, NarrowFromNumber<uint8_t>(val, d));
       break;
     case CType::CTYPES_INT16:
-      StoreArgument(slot, static_cast<int16_t>(Int32FromNumber(val, d)));
+      StoreArgument(slot, NarrowFromNumber<int16_t>(val, d));
       break;
     case CType::CTYPES_UINT16:
-      StoreArgument(slot, static_cast<uint16_t>(Uint32FromNumber(val, d)));
+      StoreArgument(slot, NarrowFromNumber<uint16_t>(val, d));
       break;
     case CType::CTYPES_INT32:
       StoreArgument(slot, Int32FromNumber(val, d));
@@ -501,7 +514,7 @@ CTYPES_ALWAYS_INLINE void MarshalNumber(const Napi::Value& val, double d, CType 
 }
 
 // Chiamata diretta R(const void*) per funzioni a 1 argomento puntatore/stringa
-// su ABI 64-bit predefinita (stesso registro intero di frame_call.h, senza frame).
+// su ABI 64-bit predefinita (stesso registro intero di call_frame.h, senza frame).
 CTYPES_ALWAYS_INLINE void InvokeUnaryPointer(void* fn, CType return_type, const void* ptr, void* ret) {
   switch (return_type) {
     case CType::CTYPES_VOID:

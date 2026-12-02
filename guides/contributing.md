@@ -108,27 +108,37 @@ converted result, public callable and original arguments to the captured
 when adding a return type or changing how a call completes.
 
 The maintained outgoing paths are the bounded C++ direct invokers, register-frame
-calls and libffi. Register-frame calls cover any signature of scalars, pointers
-and strings up to 32 arguments on AArch64, x86-64 System V and Win64: each
+calls and libffi. Register-frame calls cover eligible scalar and pointer
+signatures (including `c_char_p`) up to 32 arguments on AArch64, x86-64 System V and Win64: each
 argument is converted straight into its register or stack word, and one C++
 signature per ABI passes the whole frame (on Apple ARM64 fixed stack arguments
 are packed by size and natural alignment, and anonymous variadic arguments use
 8-byte aligned stack slots, as the platform ABI requires).
-libffi remains for aggregates, other calling conventions
+libffi remains for unsupported aggregate shapes, other calling conventions
 and the remaining cases. `CDLL.func()` and prototype calls return the native
 function itself when the arguments need no JavaScript conversion (scalars,
 `c_char_p` strings), as Koffi does; objects, `errcheck` and the other
 signatures are forwarded to the JavaScript converters.
-Callbacks use libffi closures and the shared Node-API bridge; up to 64 callbacks
+Ordinary and thread-safe callbacks each use a libffi closure, independently of
+the outgoing call path. They share the Node-API bridge; up to 2048 callbacks
 running inside one synchronous call reuse its handle scope instead of opening
-their own. The source tree stays flat, with backend-specific files prefixed
-where needed:
+their own.
+
+The C++20 call headers live directly in `src` and do not depend on Node-API or libffi.
+After finalizing the layouts, `FFIFunction` calls [abi::PrepareCall](../src/call_prepare.h)
+once for the declared signature. It selects a fixed invoker first, otherwise a
+register frame when supported; the plan retains no layout pointers. The addon
+still prepares libffi whenever there is no fixed invoker, **even if a frame was
+selected**: the general and asynchronous calls cannot use that frame. Argument
+conversion, buffer ownership, error state and callback delivery stay in the addon.
 
 | Files                                                                                              | Responsibility                                                                              |
 | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| [call_abi.h](../src/call_abi.h), [types.h](../src/types.h)                                         | Shared calling conventions, ABI return words and scalar conversions, without libffi headers |
-| [direct_call.h](../src/direct_call.h)                                                              | Exact fixed-signature C++ invokers                                                          |
-| [frame_call.h](../src/frame_call.h)                                                                | Register-frame calls: argument placement per ABI and one C++ signature per return type      |
+| [call_platform.h](../src/call_platform.h), [c_types.h](../src/c_types.h)                           | Calling conventions, C types, sizes, alignments and ABI return words                        |
+| [call_plan.h](../src/call_plan.h), [call_prepare.h](../src/call_prepare.h)                         | Declared-signature plan and backend selection from finalized layouts                        |
+| [types.h](../src/types.h), [types.cc](../src/types.cc) | JavaScript/native scalar conversion |
+| [call_fixed.h](../src/call_fixed.h)                                                                | Exact fixed-signature C++ invokers                                                          |
+| [call_frame.h](../src/call_frame.h)                                                                | Register-frame calls: argument placement per ABI and one C++ signature per return type       |
 | [libffi_types.cc](../src/libffi_types.cc), [libffi_types.h](../src/libffi_types.h)                 | Primitive mapping and aggregate descriptor factories                                        |
 | [libffi_type_cache.h](../src/libffi_type_cache.h)                                                  | Concrete owned aggregate cache used by layout metadata                                      |
 | [libffi_call.cc](../src/libffi_call.cc), [libffi_call.h](../src/libffi_call.h)                     | Calling conventions, CIFs, reusable plans and worker-owned extra-call interfaces            |
@@ -187,7 +197,7 @@ internals.
 **Extra arguments on Windows.** As CPython 3.14, whose Windows build never
 defines `HAVE_FFI_PREP_CIF_VAR`, node-ctypes prepares the arguments beyond a
 non-empty `argtypes` with `ffi_prep_cif` on Windows and with `ffi_prep_cif_var`
-on POSIX (`kVariadicExtras` in [call_abi.h](../src/call_abi.h)). Windows never
+on POSIX (`kVariadicExtras` in [call_platform.h](../src/call_platform.h)). Windows never
 reaches libffi's variadic AArch64 path, so the upstream defect with HFA
 arguments of variadic calls on Windows ARM64
 ([libffi/libffi#1059](https://github.com/libffi/libffi/issues/1059)) does not

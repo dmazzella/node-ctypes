@@ -4,18 +4,9 @@
 #include "array.h"
 #include "function_marshal.h"
 
-#ifndef CTYPES_DISABLE_DIRECT_CALLS
-#include "direct_call.h"
-#endif
-
 namespace ctypes {
 
 namespace {
-
-constexpr size_t kCoreDirectMaxArgs = 4;
-#ifndef CTYPES_DISABLE_DIRECT_CALLS
-static_assert(kCoreDirectMaxArgs == direct::kMaxDirectArgs);
-#endif
 
 // CoreDirectEntry per gli altri ritorni scalari (uint32, int64, bool,
 // puntatore, ...): il valore è convertito da ReturnScalar secondo return_type_.
@@ -375,7 +366,7 @@ Napi::Value FFIFunction::MakeEntry(const Napi::CallbackInfo& info) {
   napi_callback callback = default_callback;
   constexpr std::array mixed = {CType::CTYPES_INT8, CType::CTYPES_UINT8, CType::CTYPES_INT16, CType::CTYPES_UINT16};
   // Solo prototipi esatti T() e T(T), già ammessi dall'invoker per questa ABI.
-  if (fixed_invoker_ && !scalar_as_buffer_ && (declared == 0 || (declared == 1 && arg_types_[0] == return_type_))) {
+  if (abi_plan_.fixed && !scalar_as_buffer_ && (declared == 0 || (declared == 1 && arg_types_[0] == return_type_))) {
     const auto entry = [declared]<typename T>() { return declared == 0 ? &FastEntry<2, 0, T> : &FastEntry<2, 1, T>; };
     switch (return_type_) {
       case CType::CTYPES_BOOL:
@@ -416,10 +407,10 @@ Napi::Value FFIFunction::MakeEntry(const Napi::CallbackInfo& info) {
     }
   }
   if (callback == default_callback && !scalar_as_buffer_) {
-    if (declared == 1 && arg_types_[0] == CType::CTYPES_STRING && frame_plan_.invoker &&
+    if (declared == 1 && arg_types_[0] == CType::CTYPES_STRING && abi_plan_.frame.invoker &&
         IsDirectPointerReturn(return_type_)) {
       callback = &FFIFunction::UnaryStringEntry;
-    } else if (fixed_invoker_ && declared <= kCoreDirectMaxArgs && std::ranges::all_of(arg_types_, [](CType t) {
+    } else if (abi_plan_.fixed && declared <= abi::kMaxDirectArgs && std::ranges::all_of(arg_types_, [](CType t) {
                  return t == CType::CTYPES_INT32 || t == CType::CTYPES_DOUBLE || t == CType::CTYPES_FLOAT;
                })) {
       switch (return_type_) {
@@ -447,14 +438,14 @@ Napi::Value FFIFunction::MakeEntry(const Napi::CallbackInfo& info) {
           }
           break;
       }
-    } else if (frame_plan_.invoker && declared <= kMaxSimpleArgs && IsDirectScalarReturn(return_type_) &&
+    } else if (abi_plan_.frame.invoker && declared <= kMaxSimpleArgs && IsDirectScalarReturn(return_type_) &&
                declared >= 1 && std::ranges::all_of(arg_types_, [](CType t) { return t == CType::CTYPES_INT32; })) {
       callback = declared <= 2               ? &FFIFunction::AllInt32Entry<2>
                  : declared <= 4             ? &FFIFunction::AllInt32Entry<4>
                  : declared <= kFastCallArgs ? &FFIFunction::AllInt32Entry<kFastCallArgs>
                  : declared <= 16            ? &FFIFunction::AllInt32Entry<16>
                                              : &FFIFunction::AllInt32Entry<kMaxSimpleArgs>;
-    } else if (frame_plan_.invoker && declared <= kMaxSimpleArgs && IsDirectScalarReturn(return_type_) &&
+    } else if (abi_plan_.frame.invoker && declared <= kMaxSimpleArgs && IsDirectScalarReturn(return_type_) &&
                std::ranges::all_of(arg_types_, IsNumericCType)) {
       callback = declared <= 2               ? &FFIFunction::ScalarFrameEntry<2>
                  : declared <= 4             ? &FFIFunction::ScalarFrameEntry<4>
@@ -463,7 +454,7 @@ Napi::Value FFIFunction::MakeEntry(const Napi::CallbackInfo& info) {
                                              : &FFIFunction::ScalarFrameEntry<kMaxSimpleArgs>;
     }
   }
-  if (!scalar_as_buffer_ && frame_plan_.invoker &&
+  if (!scalar_as_buffer_ && abi_plan_.frame.invoker &&
       (return_type_ == CType::CTYPES_INT32 || return_type_ == CType::CTYPES_INT64) && declared >= 4 && declared <= 16 &&
       (declared % 4 == 0 || declared > 8)) {
     const auto groups = std::span(arg_types_);
@@ -527,9 +518,7 @@ Napi::Value FFIFunction::MakeCheckedCall(const Napi::CallbackInfo& info) {
 // forte all'oggetto wrapper, quindi l'istanza nativa sopravvive a ogni
 // riferimento a `call` staccato dall'oggetto.
 void FFIFunction::InstallFastCall(Napi::Env env) {
-#ifndef CTYPES_DISABLE_DIRECT_CALLS
-  static_assert(kMaxSimpleStructReturn >= direct::kMaxDirectAggregateSize);
-#endif
+  static_assert(kMaxSimpleStructReturn >= abi::kMaxDirectAggregateSize);
   Napi::Object self = Value();
   const size_t declared = arg_types_.size();
   napi_callback callback = declared <= 2               ? &FFIFunction::FastCall<2>
@@ -537,10 +526,10 @@ void FFIFunction::InstallFastCall(Napi::Env env) {
                            : declared <= kFastCallArgs ? &FFIFunction::FastCall<kFastCallArgs>
                            : declared <= 16            ? &FFIFunction::FastCall<16>
                                                        : &FFIFunction::FastCall<kMaxSimpleArgs>;
-  if (declared == 1 && arg_types_[0] == CType::CTYPES_POINTER && frame_plan_.invoker && !scalar_as_buffer_ &&
+  if (declared == 1 && arg_types_[0] == CType::CTYPES_POINTER && abi_plan_.frame.invoker && !scalar_as_buffer_ &&
       IsDirectPointerReturn(return_type_)) {
     callback = &FFIFunction::UnaryPointerCall<false>;
-  } else if (declared == 1 && arg_types_[0] == CType::CTYPES_STRUCT && fixed_invoker_ != nullptr &&
+  } else if (declared == 1 && arg_types_[0] == CType::CTYPES_STRUCT && abi_plan_.fixed != nullptr &&
              !scalar_as_buffer_ && !arg_struct_infos_.empty() && arg_struct_infos_[0] != nullptr) {
     if (return_type_ == CType::CTYPES_STRUCT && struct_result_data_ != nullptr && return_struct_info_ != nullptr &&
         return_struct_info_->GetSize() <= kMaxSimpleStructReturn) {
@@ -548,7 +537,7 @@ void FFIFunction::InstallFastCall(Napi::Env env) {
     } else if (IsDirectScalarReturn(return_type_)) {
       callback = &FFIFunction::UnaryStructCall<false>;
     }
-  } else if (declared >= 2 && declared <= 4 && frame_plan_.invoker && !scalar_as_buffer_ &&
+  } else if (declared >= 2 && declared <= 4 && abi_plan_.frame.invoker && !scalar_as_buffer_ &&
              IsDirectPointerReturn(return_type_) &&
              std::ranges::any_of(arg_types_, [](CType t) { return t == CType::CTYPES_POINTER; }) &&
              std::ranges::all_of(arg_types_, [](CType t) {
@@ -693,7 +682,7 @@ CTYPES_NOINLINE bool FFIFunction::TryExtraFrameCall(Napi::Env env,
       mru->frame.invoker == nullptr) {
     return false;
   }
-  alignas(16) std::array<frame::Word, frame::kWords> frame_words;
+  alignas(16) std::array<abi::frame::Word, abi::frame::kWords> frame_words;
   mru->frame.Clear(frame_words.data());
   const CountScope cache_scope(&mru->in_use);
   const CountScope depth_scope(&call_depth_);
@@ -874,10 +863,10 @@ bool FFIFunction::SimpleCall(const Args& info,
   size_t heap_offset = 0;
   // Chiamata a registri: ogni argomento è convertito direttamente nella sua
   // parola del frame (registro o slot di stack), senza slot intermedi.
-  const bool use_frame = fixed_invoker_ == nullptr && frame_plan_.invoker != nullptr && num_extra == 0;
-  alignas(16) std::array<frame::Word, frame::kWords> frame_words;
+  const bool use_frame = abi_plan_.fixed == nullptr && abi_plan_.frame.invoker != nullptr && num_extra == 0;
+  alignas(16) std::array<abi::frame::Word, abi::frame::kWords> frame_words;
   if (use_frame) {
-    frame_plan_.Clear(frame_words.data());
+    abi_plan_.frame.Clear(frame_words.data());
   }
   // Argomenti che sono memoria JS (bit i): dopo un callback JS durante la
   // chiamata solo questi possono essere stati staccati.
@@ -885,8 +874,8 @@ bool FFIFunction::SimpleCall(const Args& info,
   uint32_t memory_args = 0;
 
   for (size_t i = 0; i < argc; i++) {
-    uint8_t* slot =
-      use_frame ? frame_plan_.At(frame_words.data(), i) : reinterpret_cast<uint8_t*>(slots.data()) + i * ARG_SLOT_SIZE;
+    uint8_t* slot = use_frame ? abi_plan_.frame.At(frame_words.data(), i)
+                              : reinterpret_cast<uint8_t*>(slots.data()) + i * ARG_SLOT_SIZE;
     values[i] = slot;
     Napi::Value val = info[i];
     CType type;
@@ -1168,16 +1157,16 @@ bool FFIFunction::SimpleCall(const Args& info,
   const SavedErrorState saved_errors = SwapInErrorState();
   ForeignFault fault;
   InvokeForeign(fault, [&]() CTYPES_INLINE_LAMBDA {
-    if (cache_entry == nullptr && fixed_invoker_) [[likely]] {
-      fixed_invoker_(fn_ptr_, values.data(), return_value);
+    if (cache_entry == nullptr && abi_plan_.fixed) [[likely]] {
+      abi_plan_.fixed(fn_ptr_, values.data(), return_value);
     } else if (use_frame) {
-      frame_plan_.invoker(fn_ptr_, frame_words.data(), return_value);
+      abi_plan_.frame.invoker(fn_ptr_, frame_words.data(), return_value);
     } else if (cache_entry != nullptr && cache_entry->frame.invoker != nullptr) {
       // Firma con argomenti dedotti: gli slot (parole intere, vedi
       // StoreArgument) al loro posto nel frame.
       cache_entry->frame.Clear(frame_words.data());
       for (size_t i = 0; i < argc; i++) {
-        memcpy(cache_entry->frame.At(frame_words.data(), i), values[i], sizeof(frame::Word));
+        memcpy(cache_entry->frame.At(frame_words.data(), i), values[i], sizeof(abi::frame::Word));
       }
       cache_entry->frame.invoker(fn_ptr_, frame_words.data(), return_value);
     } else if (cache_entry != nullptr) {
@@ -1248,8 +1237,8 @@ napi_value FFIFunction::MixedEntry(napi_env env, napi_callback_info info) {
     bool needs_js = false;
     if (argc == expected && !self->entry_defer_ && self->call_depth_ == 0 && self->errcheck_callback_.IsEmpty()) {
       const LibraryCallScope scope(self->library_, env);
-      alignas(16) std::array<frame::Word, frame::kWords> words;
-      self->frame_plan_.Clear(words.data());
+      alignas(16) std::array<abi::frame::Word, abi::frame::kWords> words;
+      self->abi_plan_.frame.Clear(words.data());
       const auto convert = [&]<CType T>(size_t i) {
         Napi::Value val(env, args[i]);
         double number;
@@ -1257,14 +1246,15 @@ napi_value FFIFunction::MixedEntry(napi_env env, napi_callback_info info) {
           const auto kind = val.Type();
           if (kind == napi_bigint) {
             bool lossless;
-            MarshalIntegerBits(val.As<Napi::BigInt>().Uint64Value(&lossless), T, self->frame_plan_.At(words.data(), i));
+            MarshalIntegerBits(val.As<Napi::BigInt>().Uint64Value(&lossless), T,
+                               self->abi_plan_.frame.At(words.data(), i));
             return true;
           }
           needs_js = kind == napi_object || kind == napi_function;
           return false;
         }
         try {
-          MarshalNumber(val, number, T, self->frame_plan_.At(words.data(), i));
+          MarshalNumber(val, number, T, self->abi_plan_.frame.At(words.data(), i));
         } catch (const Napi::Error& e) {
           throw ArgumentErrorFor(env, i, e);
         }
@@ -1290,7 +1280,7 @@ napi_value FFIFunction::MixedEntry(napi_env env, napi_callback_info info) {
         alignas(16) std::array<std::byte, kMaxSimpleStructReturn> out{};
         const auto saved = self->SwapInErrorState();
         ForeignFault fault;
-        InvokeForeign(fault, self->frame_plan_.invoker, self->fn_ptr_, words.data(), out.data());
+        InvokeForeign(fault, self->abi_plan_.frame.invoker, self->fn_ptr_, words.data(), out.data());
         self->CaptureErrorState(saved);
         ThrowIfForeignFault(Napi::Env(env), fault);
         if (self->return_type_ == CType::CTYPES_INT64) {
@@ -1313,7 +1303,7 @@ napi_value FFIFunction::MixedEntry(napi_env env, napi_callback_info info) {
 template <typename R>
 napi_value FFIFunction::CoreDirectEntry(napi_env env, napi_callback_info info) {
   return GuardNapiCall(env, [&]() -> napi_value {
-    std::array<napi_value, kCoreDirectMaxArgs> args;
+    std::array<napi_value, abi::kMaxDirectArgs> args;
     size_t argc = 0;
     void* data = nullptr;
     if (!napi_fast::GetArguments(env, info, args, argc, data)) [[unlikely]] {
@@ -1325,8 +1315,8 @@ napi_value FFIFunction::CoreDirectEntry(napi_env env, napi_callback_info info) {
     if (argc == expected && !self->entry_defer_ && self->call_depth_ == 0 && self->errcheck_callback_.IsEmpty())
       [[likely]] {
       const LibraryCallScope scope(self->library_, env);
-      alignas(16) std::array<uint64_t, kCoreDirectMaxArgs> slots;
-      std::array<void*, kCoreDirectMaxArgs> ptrs;
+      alignas(16) std::array<uint64_t, abi::kMaxDirectArgs> slots;
+      std::array<void*, abi::kMaxDirectArgs> ptrs;
       bool complete = true;
       for (size_t i = 0; i < expected; i++) {
         uint8_t* slot = reinterpret_cast<uint8_t*>(&slots[i]);
@@ -1383,7 +1373,7 @@ napi_value FFIFunction::CoreDirectEntry(napi_env env, napi_callback_info info) {
         alignas(kOutAlign) std::array<std::byte, kOutSize> out{};
         const auto saved = self->SwapInErrorState();
         ForeignFault fault;
-        InvokeForeign(fault, self->fixed_invoker_, self->fn_ptr_, ptrs.data(), out.data());
+        InvokeForeign(fault, self->abi_plan_.fixed, self->fn_ptr_, ptrs.data(), out.data());
         self->CaptureErrorState(saved);
         ThrowIfForeignFault(Napi::Env(env), fault);
         if constexpr (std::is_void_v<R>) {
@@ -1425,7 +1415,7 @@ napi_value FFIFunction::CoreDirectEntry(napi_env env, napi_callback_info info) {
       }
       return self->CallEntryFallback(env, info);
     }
-    return FastEntry<kCoreDirectMaxArgs>(env, info);
+    return FastEntry<abi::kMaxDirectArgs>(env, info);
   });
 }
 
@@ -1444,19 +1434,19 @@ napi_value FFIFunction::AllInt32Entry(napi_env env, napi_callback_info info) {
     if (argc == expected && !self->entry_defer_ && self->call_depth_ == 0 && self->errcheck_callback_.IsEmpty())
       [[likely]] {
       const LibraryCallScope scope(self->library_, env);
-      alignas(16) std::array<frame::Word, frame::kWords> words;
-      self->frame_plan_.Clear(words.data());
+      alignas(16) std::array<abi::frame::Word, abi::frame::kWords> words;
+      self->abi_plan_.frame.Clear(words.data());
       bool complete = true;
       for (size_t i = 0; i < expected; i++) {
         const Napi::Value val(env, args[i]);
         double number;
         if (napi_fast::TryDouble(val, number)) [[likely]] {
           if (int32_t v; TryExactInt(number, v)) [[likely]] {
-            StoreArgument(self->frame_plan_.At(words.data(), i), v);
+            StoreArgument(self->abi_plan_.frame.At(words.data(), i), v);
             continue;
           }
           try {
-            StoreArgument(self->frame_plan_.At(words.data(), i), Int32FromNumber(val, number));
+            StoreArgument(self->abi_plan_.frame.At(words.data(), i), Int32FromNumber(val, number));
           } catch (const Napi::Error& e) {
             throw ArgumentErrorFor(env, i, e);
           }
@@ -1464,10 +1454,10 @@ napi_value FFIFunction::AllInt32Entry(napi_env env, napi_callback_info info) {
           const auto kind = val.Type();
           if (kind == napi_bigint) {
             bool lossless;
-            StoreArgument(self->frame_plan_.At(words.data(), i),
+            StoreArgument(self->abi_plan_.frame.At(words.data(), i),
                           static_cast<int32_t>(val.As<Napi::BigInt>().Uint64Value(&lossless)));
           } else if (kind == napi_boolean) {
-            StoreArgument(self->frame_plan_.At(words.data(), i),
+            StoreArgument(self->abi_plan_.frame.At(words.data(), i),
                           static_cast<int32_t>(val.As<Napi::Boolean>().Value() ? 1 : 0));
           } else {
             needs_js = kind == napi_object || kind == napi_function;
@@ -1482,7 +1472,7 @@ napi_value FFIFunction::AllInt32Entry(napi_env env, napi_callback_info info) {
         alignas(8) std::array<std::byte, 8> out{};
         const auto saved = self->SwapInErrorState();
         ForeignFault fault;
-        InvokeForeign(fault, self->frame_plan_.invoker, self->fn_ptr_, words.data(), out.data());
+        InvokeForeign(fault, self->abi_plan_.frame.invoker, self->fn_ptr_, words.data(), out.data());
         self->CaptureErrorState(saved);
         ThrowIfForeignFault(Napi::Env(env), fault);
         return ReturnScalar(env, self->return_type_, out.data());
@@ -1512,12 +1502,12 @@ napi_value FFIFunction::ScalarFrameEntry(napi_env env, napi_callback_info info) 
     if (argc == expected && !self->entry_defer_ && self->call_depth_ == 0 && self->errcheck_callback_.IsEmpty())
       [[likely]] {
       const LibraryCallScope scope(self->library_, env);
-      alignas(16) std::array<frame::Word, frame::kWords> words;
-      self->frame_plan_.Clear(words.data());
+      alignas(16) std::array<abi::frame::Word, abi::frame::kWords> words;
+      self->abi_plan_.frame.Clear(words.data());
       const CType* const types = self->arg_types_.data();
       bool complete = true;
       for (size_t i = 0; i < expected; i++) {
-        uint8_t* const slot = self->frame_plan_.At(words.data(), i);
+        uint8_t* const slot = self->abi_plan_.frame.At(words.data(), i);
         const Napi::Value val(env, args[i]);
         const CType type = types[i];
         double number;
@@ -1576,7 +1566,7 @@ napi_value FFIFunction::ScalarFrameEntry(napi_env env, napi_callback_info info) 
         alignas(8) std::array<std::byte, 8> out{};
         const auto saved = self->SwapInErrorState();
         ForeignFault fault;
-        InvokeForeign(fault, self->frame_plan_.invoker, self->fn_ptr_, words.data(), out.data());
+        InvokeForeign(fault, self->abi_plan_.frame.invoker, self->fn_ptr_, words.data(), out.data());
         self->CaptureErrorState(saved);
         ThrowIfForeignFault(Napi::Env(env), fault);
         return ReturnScalar(env, self->return_type_, out.data());
@@ -1783,7 +1773,7 @@ napi_value FFIFunction::UnaryStructCall(napi_env env, napi_callback_info info) {
         alignas(kOutAlign) std::array<std::byte, kOutSize> out{};
         const auto saved = self->SwapInErrorState();
         ForeignFault fault;
-        InvokeForeign(fault, self->fixed_invoker_, self->fn_ptr_, &arg_data, out.data());
+        InvokeForeign(fault, self->abi_plan_.fixed, self->fn_ptr_, &arg_data, out.data());
         self->CaptureErrorState(saved);
         ThrowIfForeignFault(Napi::Env(env), fault);
         if constexpr (ReturnsStruct) {
@@ -1817,12 +1807,12 @@ napi_value FFIFunction::DirectPointerCall(napi_env env, napi_callback_info info)
     if (argc == expected && self->simple_call_ && self->call_depth_ == 0 && self->errcheck_callback_.IsEmpty())
       [[likely]] {
       const LibraryCallScope scope(self->library_, env);
-      alignas(16) std::array<frame::Word, frame::kWords> words;
-      self->frame_plan_.Clear(words.data());
+      alignas(16) std::array<abi::frame::Word, abi::frame::kWords> words;
+      self->abi_plan_.frame.Clear(words.data());
       uint32_t memory_args = 0;
       bool complete = true;
       for (size_t i = 0; i < expected; i++) {
-        uint8_t* slot = self->frame_plan_.At(words.data(), i);
+        uint8_t* slot = self->abi_plan_.frame.At(words.data(), i);
         const Napi::Value val(env, args[i]);
         switch (self->arg_types_[i]) {
           case CType::CTYPES_POINTER: {
@@ -1897,7 +1887,7 @@ napi_value FFIFunction::DirectPointerCall(napi_env env, napi_callback_info info)
         alignas(8) std::array<std::byte, 8> out{};
         const auto saved = self->SwapInErrorState();
         ForeignFault fault;
-        InvokeForeign(fault, self->frame_plan_.invoker, self->fn_ptr_, words.data(), out.data());
+        InvokeForeign(fault, self->abi_plan_.frame.invoker, self->fn_ptr_, words.data(), out.data());
         self->CaptureErrorState(saved);
         ThrowIfForeignFault(Napi::Env(env), fault);
         if (self->CallbackEpoch() != epoch && memory_args != 0) [[unlikely]] {

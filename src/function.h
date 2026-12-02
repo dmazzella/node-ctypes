@@ -1,9 +1,8 @@
 #pragma once
 
 #include "addon.h"
-#include "call_abi.h"
+#include "call_plan.h"
 #include "foreign_fault.h"
-#include "frame_call.h"
 #include "layout.h"
 #include "libffi_call.h"
 #include "library.h"
@@ -49,7 +48,7 @@ inline constexpr size_t kInlineReturnAlignment = 16;
 
 // Firme concrete dedotte o variadiche, con CIF/plan libffi lazy.
 struct ExtraCallCache : LibffiExtraCallState {
-  static_assert(frame::Plan::kMaxArgs == kMaxSimpleArgs);
+  static_assert(abi::frame::Plan::kMaxArgs == kMaxSimpleArgs);
   size_t total_args = 0;  // Numero totale argomenti (fissi + variadici)
   size_t extra_count = 0;
   std::array<CType, kMaxSimpleArgs> extra_types{};  // Tipi degli argomenti extra (inline fino a kMaxSimpleArgs)
@@ -66,7 +65,7 @@ struct ExtraCallCache : LibffiExtraCallState {
   // callback) non può ricostruire lo slot mentre la chiamata esterna lo usa.
   uint32_t in_use = 0;
   // Chiamata a registri della firma completa (SimpleCall), se consentita.
-  frame::Plan frame;
+  abi::frame::Plan frame;
 
   [[nodiscard]] std::span<const CType> ExtraTypes() const noexcept {
     return extra_types_overflow.empty() ? std::span<const CType>(extra_types.data(), extra_count)
@@ -328,8 +327,6 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
                               std::vector<Napi::ObjectReference>* owners = nullptr);
 
  private:
-  using FixedInvoker = void (*)(void* fn, void** args, void* ret);
-
   bool PrepareCall(Napi::Env env);
   void PrepareFFITypes();
   [[nodiscard]] bool PrepareFFI(Napi::Env env);
@@ -390,7 +387,6 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   Napi::Value CallFromInfo(const Napi::CallbackInfo& info, TypedExtras typed = {});
   static Napi::Value FastCheckedCall(const Napi::CallbackInfo& info);
   void InstallFastCall(Napi::Env env);
-  void SetupFixedCall();
 
   // Firma semplice (vedi SimpleCall): scalari, puntatori, stringhe e piccoli
   // aggregati negli slot inline. Calcolato in PrepareCall.
@@ -549,7 +545,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
 
     PreparedCall(Napi::Env env,
                  FFIFunction* ffi_function,
-                 FixedInvoker invoker,
+                 abi::FixedInvoker invoker,
                  void* fn_ptr,
                  CType return_type,
                  std::shared_ptr<StructInfo> return_struct_info,
@@ -595,7 +591,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
     void FixupPointers();
 
     FFIFunction* ffi_function_;
-    FixedInvoker invoker_;
+    abi::FixedInvoker invoker_;
     void* fn_ptr_;
     CType return_type_;
     std::shared_ptr<StructInfo> return_struct_info_;
@@ -674,11 +670,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   void* fn_ptr_;
   std::string name_;
 
-  // Direct per la firma fissa; nullptr seleziona libffi.
-  FixedInvoker fixed_invoker_ = nullptr;
-  // Senza invoker direct: chiamata a registri (frame_call.h) delle firme
-  // semplici in SimpleCall, se la piattaforma e la firma la consentono.
-  frame::Plan frame_plan_;
+  abi::CallPlan abi_plan_;
 
   // Argomenti puntatore di SimpleCall: il tipo di valore visto l'ultima volta in
   // ogni posizione (un call site passa di solito sempre lo stesso), letto per

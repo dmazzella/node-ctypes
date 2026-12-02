@@ -34,6 +34,8 @@
 #include <utility>
 #include <vector>
 
+#include "call_platform.h"
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -48,12 +50,6 @@
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
-#endif
-
-// ssize_t non esiste su Windows MSVC
-#ifdef _MSC_VER
-#include <BaseTsd.h>
-using ssize_t = SSIZE_T;
 #endif
 
 // Force-inline portable. Applicato agli helper di FFIFunction::Call
@@ -93,17 +89,6 @@ template <typename T>
 concept TypeTaggedWrap = std::derived_from<T, Napi::ObjectWrap<T>> && requires {
   { T::kTypeTag } -> std::convertible_to<const napi_type_tag&>;
 };
-
-// Valore di tipo T letto da memoria grezza (risultati di libffi, slot degli
-// argomenti, memoria C). memcpy è il modo definito dallo standard
-// (std::start_lifetime_as è C++23); il compilatore lo riduce a un load.
-template <typename T>
-  requires std::is_trivially_copyable_v<T>
-[[nodiscard]] inline T LoadAs(const void* p) noexcept {
-  T value;
-  std::memcpy(&value, p, sizeof(T));
-  return value;
-}
 
 // Istanza nativa di `value` se è un oggetto creato da T, altrimenti nullptr.
 template <TypeTaggedWrap T>

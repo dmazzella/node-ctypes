@@ -5,6 +5,69 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.16.4] - 2026-12-02
+
+Modular C++20 native call-backend headers, narrow integer marshalling cleanup,
+ILP32/GCC visibility fixes, multi-worker callback regression test, and updated
+architecture documentation.
+
+### Changed
+
+- **Modular Node-API/libffi-free C++20 call headers**
+  ([`src/call_platform.h`](./src/call_platform.h),
+  [`src/c_types.h`](./src/c_types.h),
+  [`src/call_plan.h`](./src/call_plan.h),
+  [`src/call_prepare.h`](./src/call_prepare.h),
+  [`src/call_fixed.h`](./src/call_fixed.h),
+  [`src/call_frame.h`](./src/call_frame.h)):
+  - Replaced `src/call_abi.h`, `src/direct_call.h`, and `src/frame_call.h`
+    with dedicated C++20 ABI/call headers independent of Node-API, libffi,
+    and `StructInfo`.
+  - Moved calling conventions (`CallConv`, `StringToCallConv`), `CType`
+    scalar metadata/sizes/alignments, `AbiWord`, `LoadAs`, return-value
+    load/store helpers, and `VisitScalarCType` out of
+    [`src/shared.h`](./src/shared.h) and [`src/types.h`](./src/types.h) into
+    [`src/call_platform.h`](./src/call_platform.h) and
+    [`src/c_types.h`](./src/c_types.h).
+  - Unified fixed-invoker and register-frame selection into `abi::CallPlan`
+    and `abi::PrepareCall`, replacing separate `fixed_invoker_`/`frame_plan_`
+    fields across [`src/function.h`](./src/function.h),
+    [`src/function.cc`](./src/function.cc),
+    [`src/function_fast.cc`](./src/function_fast.cc),
+    [`src/function_async.cc`](./src/function_async.cc), and
+    [`src/libffi_call.cc`](./src/libffi_call.cc).
+- **Narrow integer marshalling**
+  ([`src/function_marshal.h`](./src/function_marshal.h)): added
+  `NarrowFromNumber<T>` for `int8`/`uint8`/`int16`/`uint16` JS `number`
+  arguments using a direct `int64_t` fast path with low-bit truncation and
+  fallback to `IntegerBitsFromDouble`.
+- **Documentation** ([`FLOWS.md`](./FLOWS.md),
+  [`guides/contributing.md`](./guides/contributing.md),
+  [`guides/callbacks.md`](./guides/callbacks.md)): aligned diagrams and
+  contributor architecture notes with the new `src/call_*.h` and
+  `src/c_types.h` layout, corrected the synchronous callback handle-scope
+  reuse budget to `2048`, and documented keeping stored C callback wrappers
+  alive until unregistered and all in-flight calls return.
+
+### Added
+
+- Multi-worker callback isolation test in
+  [`tests/node_specific/test_callback_release.js`](./tests/node_specific/test_callback_release.js)
+  verifying that live callback pointers and JS handlers remain distinct across
+  `worker_threads` `Worker` environments.
+
+### Fixed
+
+- Guarded 64-bit register-frame ABI selection in
+  [`src/call_frame.h`](./src/call_frame.h) with `!defined(__ILP32__)` so
+  AArch64 ILP32 and x86-64 x32 targets cleanly fall back instead of matching
+  LP64 paths, and scoped `#pragma GCC visibility push(hidden)` strictly to
+  internal invokers (restoring `#pragma GCC visibility pop` before
+  `struct Plan` to prevent GCC `-Wattributes` diagnostics).
+- Updated the `v2.16.3` changelog reference to `src/direct_call.h` to link
+  directly to the `v2.16.3` tag blob so it remains valid after the rename to
+  [`src/call_fixed.h`](./src/call_fixed.h).
+
 ## [2.16.3] - 2026-12-01
 
 Performance improvements for by-value struct/HFA calls, x86-64 System V and
@@ -38,7 +101,7 @@ Win64 direct invokers, async struct calls, and variadic/inferred calls.
 ### Performance
 
 - **Direct C++ invokers for aggregates and full x86-64 parity**
-  ([`src/direct_call.h`](./src/direct_call.h),
+  ([`src/direct_call.h`](https://github.com/dmazzella/node-ctypes/blob/v2.16.3/src/direct_call.h),
   [`src/function_fast.cc`](./src/function_fast.cc)):
   - Extended `direct::Select` to common by-value struct and HFA shapes up to 64
     bytes (`() -> S`, `(scalar) -> S`, `(T, T) -> S`, `(S) -> S`, and
@@ -3223,7 +3286,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.16.3...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.16.4...HEAD
+[2.16.4]: https://github.com/dmazzella/node-ctypes/compare/v2.16.3...v2.16.4
 [2.16.3]: https://github.com/dmazzella/node-ctypes/compare/v2.16.2...v2.16.3
 [2.16.2]: https://github.com/dmazzella/node-ctypes/compare/v2.16.1...v2.16.2
 [2.16.1]: https://github.com/dmazzella/node-ctypes/compare/v2.16.0...v2.16.1
