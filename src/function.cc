@@ -263,10 +263,6 @@ FFIFunction::~FFIFunction() {
   if (!errcheck_callback_.IsEmpty()) {
     errcheck_callback_.Reset();
   }
-
-  // Free reusable call plan della signature fissa (le entry variadiche
-  // liberano il proprio nel distruttore).
-  call_plan_.reset();
 }
 
 bool FFIFunction::PrepareCall(Napi::Env env) {
@@ -292,7 +288,6 @@ bool FFIFunction::PrepareCall(Napi::Env env) {
     if (!PrepareFFI(env)) {
       return false;
     }
-    PreparePlan();
   }
 
   if (struct_as_buffer_ && return_type_ == CType::CTYPES_STRUCT && return_struct_info_) {
@@ -648,8 +643,6 @@ ExtraCallCache* FFIFunction::AcquireExtraCall(size_t argc,
   entry.valid = false;
   entry.cif_prepared = false;
   entry.ResetPlan();
-  entry.frame = {};
-  entry.ffi_types.clear();
   entry.total_args = argc;
   entry.extra_types_overflow.clear();
   entry.extra_structs.assign(extra_structs.begin(), extra_structs.end());
@@ -790,7 +783,7 @@ Napi::Value FFIFunction::CallArguments(const FunctionArguments& info,
   // =====================================================================
   // Gestione variadic ottimizzata (ispirata a CPython ctypes)
   // =====================================================================
-  LibffiCallContext libffi = GetLibffiContext(abi_plan_.fixed == nullptr);
+  AotCallContext aot = GetAotContext(abi_plan_.fixed == nullptr);
   ExtraCallCache* cache_entry = nullptr;
   std::optional<ExtraCallCache> fallback_entry;
   size_t num_extra = 0;  // Numero di argomenti extra variadic
@@ -851,7 +844,7 @@ Napi::Value FFIFunction::CallArguments(const FunctionArguments& info,
     if (!PrepareExtraFFI(env, *cache_entry)) {
       return env.Undefined();
     }
-    libffi = cache_entry->GetLibffiContext();
+    aot = cache_entry->GetAotContext();
   }
   const CountScope cache_scope(cache_entry != nullptr ? &cache_entry->in_use : nullptr);
 
@@ -865,7 +858,7 @@ Napi::Value FFIFunction::CallArguments(const FunctionArguments& info,
   ctx.errcheck = errcheck;
   ctx.argc = argc;
   ctx.expected_argc = expected_argc;
-  ctx.libffi = libffi;
+  ctx.aot = aot;
   ctx.cache_entry = cache_entry;
   ctx.num_extra = num_extra;
   ctx.num_marshaled_extra = num_marshaled_extra;
@@ -915,7 +908,7 @@ Napi::Value FFIFunction::CallArguments(const FunctionArguments& info,
     CaptureErrorState(saved_errors);
   } else {
     const SavedErrorState saved_errors = SwapInErrorState();
-    InvokeForeign(fault, [&] { InvokeLibffi(ctx.libffi, fn_ptr_, ctx.return_ptr, ctx.arg_values); });
+    InvokeForeign(fault, [&] { InvokeAot(ctx.aot, fn_ptr_, ctx.return_ptr, ctx.arg_values); });
     CaptureErrorState(saved_errors);
   }
   ThrowIfForeignFault(env, fault);

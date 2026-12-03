@@ -36,6 +36,26 @@ class LibraryCallScope {
   Library* library_;
 };
 
+// Come LibraryCallScope per ingressi noexcept che hanno già verificato
+// library == nullptr || library->IsLoaded() prima di iniziare la chiamata.
+class ActiveLibraryCallScope {
+ public:
+  explicit ActiveLibraryCallScope(Library* library) noexcept : library_(library) {
+    if (library_ != nullptr) {
+      library_->BeginCall();
+    }
+  }
+  ~ActiveLibraryCallScope() noexcept {
+    if (library_ != nullptr) {
+      library_->EndCall();
+    }
+  }
+  ActiveLibraryCallScope(const ActiveLibraryCallScope&) = delete;
+  ActiveLibraryCallScope& operator=(const ActiveLibraryCallScope&) = delete;
+
+ private:
+  Library* library_;
+};
 // Incrementa un contatore (se non nullo) per la durata dello scope: profondità
 // di rientranza, uso di uno slot della cache variadica.
 class CountScope {
@@ -106,8 +126,14 @@ inline uintptr_t AddressFromBigInt(const Napi::Value& val) {
   return static_cast<uintptr_t>(val.As<Napi::BigInt>().Uint64Value(&lossless));
 }
 
-inline uintptr_t AddressFromNumber(const Napi::Value& val) {
-  return static_cast<uintptr_t>(IntegerBitsFromDouble(val, val.As<Napi::Number>().DoubleValue()));
+inline uintptr_t AddressFromNumber(const Napi::Value& val, double d, CType type) {
+  if (int64_t address; TryExactInt(d, address)) [[likely]] {
+    return static_cast<uintptr_t>(address);
+  }
+  if (!std::isfinite(d) || d != std::trunc(d)) [[unlikely]] {
+    ThrowWrongType(val, type);
+  }
+  return static_cast<uintptr_t>(IntegerBitsFromDouble(val, d));
 }
 
 inline void MarshalOther(const Napi::Value& val, CType type, uint8_t* slot) {
@@ -126,7 +152,7 @@ inline void* PointerArg(const Napi::Value& val, napi_valuetype kind, CType type)
     case napi_bigint:
       return reinterpret_cast<void*>(AddressFromBigInt(val));
     case napi_number:
-      return reinterpret_cast<void*>(AddressFromNumber(val));
+      return reinterpret_cast<void*>(AddressFromNumber(val, val.As<Napi::Number>().DoubleValue(), type));
     case napi_boolean:
       if (type == CType::CTYPES_POINTER) {
         return reinterpret_cast<void*>(static_cast<uintptr_t>(val.As<Napi::Boolean>().Value()));
@@ -251,6 +277,10 @@ CTYPES_ALWAYS_INLINE napi_value GuardNapiCall(napi_env env, Fn&& fn) noexcept {
     Napi::Error::New(env, "A native exception was thrown").ThrowAsJavaScriptException();
   }
   return nullptr;
+}
+
+[[nodiscard]] CTYPES_NOINLINE inline napi_value RaiseForeignFault(napi_env env, const ForeignFault& fault) noexcept {
+  return GuardNapiCall(env, [&]() -> napi_value { ThrowForeignFault(Napi::Env(env), fault); });
 }
 
 // Valore di un argomento nel suo slot (almeno 8 byte), sempre come parola
@@ -513,8 +543,60 @@ CTYPES_ALWAYS_INLINE void MarshalNumber(const Napi::Value& val, double d, CType 
   }
 }
 
+[[nodiscard]] CTYPES_NOINLINE inline napi_value RawReturnScalarSlow(napi_env env,
+                                                                    CType type,
+                                                                    const void* ret) noexcept {
+  return GuardNapiCall(env, [&]() -> napi_value { return ReturnScalar(Napi::Env(env), type, ret); });
+}
+
+[[nodiscard]] CTYPES_ALWAYS_INLINE napi_value RawReturnScalar(napi_env env, CType type, const void* ret) noexcept {
+  switch (type) {
+    case CType::CTYPES_VOID:
+      return napi_fast::RawUndefined(env);
+    case CType::CTYPES_BOOL:
+      return napi_fast::RawBool(env, LoadReturnValue<uint8_t>(ret) != 0);
+    case CType::CTYPES_INT8:
+      return napi_fast::RawInt32(env, LoadReturnValue<int8_t>(ret));
+    case CType::CTYPES_UINT8:
+      return napi_fast::RawUint32(env, LoadReturnValue<uint8_t>(ret));
+    case CType::CTYPES_INT16:
+      return napi_fast::RawInt32(env, LoadReturnValue<int16_t>(ret));
+    case CType::CTYPES_UINT16:
+      return napi_fast::RawUint32(env, LoadReturnValue<uint16_t>(ret));
+    case CType::CTYPES_INT32:
+      return napi_fast::RawInt32(env, LoadReturnValue<int32_t>(ret));
+    case CType::CTYPES_UINT32:
+      return napi_fast::RawUint32(env, LoadReturnValue<uint32_t>(ret));
+    case CType::CTYPES_INT64:
+      return napi_fast::RawInt64BigInt(env, LoadReturnValue<int64_t>(ret));
+    case CType::CTYPES_UINT64:
+      return napi_fast::RawUint64BigInt(env, LoadReturnValue<uint64_t>(ret));
+    case CType::CTYPES_SIZE_T:
+      return napi_fast::RawUint64BigInt(env, static_cast<uint64_t>(LoadReturnValue<size_t>(ret)));
+    case CType::CTYPES_SSIZE_T:
+      return napi_fast::RawInt64BigInt(env, static_cast<int64_t>(LoadReturnValue<ssize_t>(ret)));
+    case CType::CTYPES_LONG:
+      return napi_fast::RawInt64BigInt(env, static_cast<int64_t>(LoadReturnValue<long>(ret)));
+    case CType::CTYPES_ULONG:
+      return napi_fast::RawUint64BigInt(env, static_cast<uint64_t>(LoadReturnValue<unsigned long>(ret)));
+    case CType::CTYPES_FLOAT:
+      return napi_fast::RawDouble(env, static_cast<double>(LoadReturnValue<float>(ret)));
+    case CType::CTYPES_DOUBLE:
+      return napi_fast::RawDouble(env, LoadReturnValue<double>(ret));
+    case CType::CTYPES_POINTER: {
+      void* const ptr = LoadReturnValue<void*>(ret);
+      return ptr == nullptr ? napi_fast::RawNull(env)
+                            : napi_fast::RawUint64BigInt(env, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)));
+    }
+    case CType::CTYPES_STRING:
+      return napi_fast::RawUtf8String(env, LoadReturnValue<const char*>(ret));
+    default:
+      return RawReturnScalarSlow(env, type, ret);
+  }
+}
+
 // Chiamata diretta R(const void*) per funzioni a 1 argomento puntatore/stringa
-// su ABI 64-bit predefinita (stesso registro intero di call_frame.h, senza frame).
+// su ABI 64-bit predefinita (primo registro intero dell'ABI, senza frame).
 CTYPES_ALWAYS_INLINE void InvokeUnaryPointer(void* fn, CType return_type, const void* ptr, void* ret) {
   switch (return_type) {
     case CType::CTYPES_VOID:
@@ -573,7 +655,7 @@ CTYPES_ALWAYS_INLINE void InvokeUnaryPointer(void* fn, CType return_type, const 
 CTYPES_ALWAYS_INLINE SavedErrorState SwapErrorStateIn([[maybe_unused]] bool use_last_error,
                                                       bool use_errno,
                                                       [[maybe_unused]] uint32_t last_error,
-                                                      int errno_value) {
+                                                      int errno_value) noexcept {
   SavedErrorState saved;
 #ifdef _WIN32
   if (use_last_error) {
@@ -592,7 +674,7 @@ CTYPES_ALWAYS_INLINE void SwapErrorStateOut(bool use_last_error,
                                             bool use_errno,
                                             const SavedErrorState& saved,
                                             uint32_t& last_error,
-                                            int& errno_value) {
+                                            int& errno_value) noexcept {
   if (use_last_error) {
 #ifdef _WIN32
     last_error = static_cast<uint32_t>(::GetLastError());
@@ -634,7 +716,7 @@ CTYPES_ALWAYS_INLINE void StoreSystemLastError(uint32_t value) noexcept {
 }
 #endif
 
-CTYPES_ALWAYS_INLINE SavedErrorState FFIFunction::SwapInErrorState() {
+CTYPES_ALWAYS_INLINE SavedErrorState FFIFunction::SwapInErrorState() noexcept {
 #ifdef _WIN32
   // Il GetLastError() di sistema della chiamata precedente (vedi
   // CTypesAddon::system_last_error).
@@ -649,7 +731,7 @@ CTYPES_ALWAYS_INLINE SavedErrorState FFIFunction::SwapInErrorState() {
                           addon_ ? addon_->captured_errno : 0);
 }
 
-CTYPES_ALWAYS_INLINE void FFIFunction::CaptureErrorState(const SavedErrorState& saved) {
+CTYPES_ALWAYS_INLINE void FFIFunction::CaptureErrorState(const SavedErrorState& saved) noexcept {
 #ifdef _WIN32
   // Con use_last_error il valore di sistema resta quello di prima.
   if (!capture_last_error_ && addon_ != nullptr) [[likely]] {

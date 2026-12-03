@@ -41,46 +41,62 @@ jobs:
       - name: Check TypeScript declarations
         run: npm run test:types
 
-  # Verifies the pure-libffi fallback (-DCTYPES_ENABLE_DIRECT_CALLS=OFF) and
-  # runs the full JS suite (external + mirror) under UndefinedBehaviorSanitizer.
+  # Runs standalone aotffi CTest + full JS suite (external + mirror) under UndefinedBehaviorSanitizer on x64 and ARM64.
   sanitizers:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
-        with:
-          submodules: recursive
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: 24
 
+      - name: Build and test standalone aotffi under UBSan
+        env:
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          cmake -S deps/aotffi -B build-aotffi-ubsan -DCMAKE_BUILD_TYPE=Debug \
+            -DAOTFFI_MAX_CALLBACKS=${{ matrix.os == 'ubuntu-24.04-arm' && 1 || 4096 }} \
+            -DCMAKE_C_FLAGS_DEBUG="-O1 -g -fsanitize=undefined -fno-sanitize-recover=all" \
+            -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g -fsanitize=undefined -fno-sanitize-recover=all" \
+            -DCMAKE_EXE_LINKER_FLAGS_DEBUG="-fsanitize=undefined"
+          cmake --build build-aotffi-ubsan --config Debug
+          ctest --test-dir build-aotffi-ubsan -C Debug --output-on-failure
+
       - name: Install dependencies
         run: |
           npm install
           npm --prefix tests install
 
-      - name: Generate FFI headers
-        run: npm run generate-ffi-headers
-
-      - name: Build and test pure-libffi fallback (CTYPES_ENABLE_DIRECT_CALLS=OFF)
-        run: |
-          npx cmake-js rebuild --target ctypes --CDCTYPES_ENABLE_DIRECT_CALLS=OFF
-          npm run build:test-fixture
-          npm --prefix tests run test:js
-
       - name: Build and test under UBSan (external + mirror)
         run: |
+          npm run build:test-fixture
           npx cmake-js compile --target ctypes --out build-ubsan --debug \
             --CDCMAKE_CXX_FLAGS_DEBUG="-O1 -g -fsanitize=undefined -fno-sanitize-recover=all" \
             --CDCMAKE_SHARED_LINKER_FLAGS_DEBUG="-fsanitize=undefined"
           test "$(nm -u build-ubsan/Debug/ctypes.node | grep -c __ubsan_handle)" -gt 0
+          mkdir -p build/Release
           cp build-ubsan/Debug/ctypes.node build/Release/ctypes.node
           LIBUBSAN="$(ldd build-ubsan/Debug/ctypes.node | awk '/libubsan/{print $3}')"
           test -n "$LIBUBSAN"
           LD_PRELOAD="$LIBUBSAN" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" npm --prefix tests run test:js
           LD_PRELOAD="$LIBUBSAN" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" NODE_CTYPES_NO_EXTERNAL_BUFFERS=1 npm --prefix tests run test:js
+
+      - name: Reconfigure the addon for a single callback slot
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          npx cmake-js configure --out build-capacity --CDCTYPES_MAX_CALLBACKS=8
+          cmake -S . -B build-capacity -DCTYPES_MAX_CALLBACKS=1
+          cmake --build build-capacity --config Release --target ctypes
+          export NODE_CTYPES_NATIVE_PATH="$PWD/build-capacity/Release/ctypes.node"
+          node -e "require('node:assert/strict').equal(require(process.env.NODE_CTYPES_NATIVE_PATH).maxCallbacks, 1)"
+          node --test tests/node_specific/test_callback_release.js
 
   build:
     runs-on: ${{ matrix.os }}
@@ -119,8 +135,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
-        with:
-          submodules: recursive
 
       - name: Setup Node.js
         if: ${{ !matrix.container }}
@@ -136,9 +150,20 @@ jobs:
         if: ${{ !matrix.container }}
         run: npm install
 
-      - name: Generate FFI headers
+      - name: Build and test standalone aotffi
         if: ${{ !matrix.container }}
-        run: npm run generate-ffi-headers
+        shell: bash
+        run: |
+          extra_args=()
+          case "${{ matrix.artifact }}" in
+            win32-x64) extra_args=(-A x64) ;;
+            win32-arm64) extra_args=(-A ARM64) ;;
+            darwin-x64) extra_args=(-DCMAKE_OSX_ARCHITECTURES=x86_64) ;;
+            darwin-arm64) extra_args=(-DCMAKE_OSX_ARCHITECTURES=arm64) ;;
+          esac
+          cmake -S deps/aotffi -B build-aotffi -DCMAKE_BUILD_TYPE=Release "${extra_args[@]}"
+          cmake --build build-aotffi --config Release
+          ctest --test-dir build-aotffi -C Release --output-on-failure
 
       - name: Build
         if: ${{ !matrix.container }}
@@ -226,6 +251,15 @@ jobs:
 
       - name: Assemble multi-platform package
         run: node .github/scripts/package.mjs artifacts package
+
+      - name: Check Control Flow Guard on the packaged Windows addons
+        run: |
+          for arch in x64 arm64; do
+            config=$(llvm-readobj --coff-load-config "package/build/Release/ctypes-win32-$arch.node")
+            grep -q 'CF_INSTRUMENTED (' <<< "$config"
+            grep -q 'CF_FUNCTION_TABLE_PRESENT (' <<< "$config"
+            grep -Eq 'GuardCFFunctionCount: [1-9][0-9]*' <<< "$config"
+          done
 
       - name: Pack the distribution
         id: pack

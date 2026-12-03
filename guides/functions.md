@@ -25,28 +25,29 @@ auto-`HRESULT`-checking use `OleDLL`.
 
 How a call reaches C depends on its signature; the JavaScript API is the same:
 
-- Synchronous calls of scalars, pointers and strings, up to 32 arguments, are
-  register-frame calls on AArch64, x86-64 System V and Win64 with the default
-  calling convention: each argument is converted straight into its register
-  or stack slot, and one C++ call per ABI passes them. On Apple ARM64 fixed
-  stack arguments are packed by size and alignment, while anonymous variadic
-  arguments are placed in 8-byte aligned stack slots, as that ABI requires.
-- A bounded set of exact scalar signatures with up to four arguments uses fixed
-  C++ invokers instead (on x86-64 without `float`/`double` arguments, so that
-  a variadic function declared with `argtypes` gets its doubles as libffi
-  passes them).
-- Structures and unions by value, other calling conventions and the general
-  path use libffi. The call interface of the declared signature is prepared
-  when the function is bound; those of calls with extra (variadic or inferred)
-  arguments are kept in a small per-function cache.
-- `callAsync()` uses the fixed invoker of its signature or libffi.
+- A bounded set of exact scalar signatures (up to four arguments) and common
+  by-value aggregate/HFA shapes up to 64 bytes use fixed C++ direct invokers
+  on 64-bit little-endian targets (`call_fixed.h`), preserving System V `AL`
+  and Win64 dual GP/XMM register rules for floating-point arguments.
+- Other scalar, pointer and `c_char_p` signatures up to 32 arguments marshal
+  each argument straight into its precomputed register or stack offset inside
+  `DirectAotFrame` (`CallSignature::direct`) and invoke the static AOT assembly
+  trampoline (`ctypes_aot_call`) without intermediate slot arrays. On Apple
+  ARM64 fixed stack arguments are packed by size and alignment, while anonymous
+  variadic arguments are placed in 8-byte aligned stack slots, as that ABI
+  requires.
+- Arbitrary structures and unions by value, `long double`, large stack frames
+  and the general path use `ExecuteCall` over the same AOT `CallSignature` and
+  `ctypes_aot_call` trampoline. The `CallSignature` of the declared signature is
+  prepared when the function is bound (unless covered by a fixed invoker); those
+  of calls with extra (variadic or inferred) arguments are kept in a small
+  per-function cache.
+- `callAsync()` uses the fixed invoker of its signature or the AOT trampoline.
 
 `CDLL.func()` and `CFUNCTYPE` callers return the native function itself when
 the arguments need no JavaScript conversion (numbers, booleans, BigInt, and
 strings for `c_char_p`); calls with objects, an `errcheck` or other
-signatures go through the JavaScript converters. Building with
-`CTYPES_ENABLE_DIRECT_CALLS=OFF` disables the fixed invokers and the
-register-frame calls.
+signatures go through the JavaScript converters.
 
 ## Library loaders
 

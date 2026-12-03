@@ -36,8 +36,8 @@ enum class CType : int32_t {
   // `long double` del C (Python c_longdouble): 8 byte dove coincide con double
   // (Windows, macOS ARM64), 80 bit x87 in 12/16 byte (x86), IEEE binary128 in
   // 16 byte (Linux AArch64). In JS è un number: la conversione arrotonda a
-  // double, come il float di Python. Escluso da ogni percorso diretto o a
-  // registri (IsNumericCType è falso): le sue firme passano sempre da libffi.
+  // double, come il float di Python. Escluso dai percorsi scalari diretti
+  // (IsNumericCType è falso): le sue firme usano il frame AOT generale.
   CTYPES_LONGDOUBLE = 24,
 
   // Sentinel per validazione

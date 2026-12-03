@@ -5,6 +5,124 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.17.0] - 2026-12-03
+
+Standalone zero-dependency C++20/assembly AOT FFI backend (`deps/aotffi`)
+replacing `libffi`, Windows Control Flow Guard (`/guard:cf`) hardening, $O(1)$
+incremental aggregate layout construction, and synchronous Node-API hot-path
+entry optimizations.
+
+### Added
+
+- **Standalone `aotffi` static library (`deps/aotffi`, target `aotffi::aotffi`)**
+  ([`deps/aotffi/CMakeLists.txt`](./deps/aotffi/CMakeLists.txt),
+  [`deps/aotffi/README.md`](./deps/aotffi/README.md),
+  [`deps/aotffi/include/aotffi/`](./deps/aotffi/include/aotffi/aotffi.h),
+  [`deps/aotffi/src/`](./deps/aotffi/src/classify.cc)):
+  - Pure C++20 (`PUBLIC cxx_std_20`) and static `.text` assembly FFI engine with
+    zero Node-API or external runtime dependencies, covering Win64, System V
+    x86-64 (Linux, macOS), and ARM64 (Linux `glibc`/`musl`, Apple Silicon
+    Mach-O, Windows ARM64) for forward calls (`ExecuteCall`, `DirectCallFrame`),
+    variadic calls, by-value structs/unions/HFAs/over-aligned aggregates, `long
+    double` (x87 80-bit, IEEE binary128, binary64), and static W^X/CET/BTI/PAC
+    callback trampolines (`SlotHandle`, `AllocateCallbackSlot`,
+    `ActivateCallbackSlot`) with lock-free `in_flight` tracking and deferred
+    slot reclamation.
+  - Target-ABI-aware LP64/LLP64 scalar data model (`TypeSize`, `TypeAlignment`,
+    `IsCharSigned`, `IsWCharSigned`) supporting cross-ABI offline classification
+    and strict signature/layout validation (`IsHostExecutable()`).
+  - Dedicated standalone CTest suite (`npm run test:aotffi`:
+    `aotffi_test_classify`, `aotffi_test_calls`, `aotffi_test_callbacks`,
+    `aotffi_test_cfg_consumer`) wired into CI across Windows, Linux
+    (`glibc`/`musl` + UBSan), and macOS, including `CTYPES_MAX_CALLBACKS=1` /
+    `AOTFFI_MAX_CALLBACKS` capacity checks.
+- **Version and native callback capacity metadata**
+  ([`src/addon.cc`](./src/addon.cc), [`lib/index.d.ts`](./lib/index.d.ts)):
+  `Version.backend` reports `'aot'` (`Version.libffi = '0.0.0-aot'`), and the
+  native addon exposes `maxCallbacks` matching the compiled
+  `CTYPES_MAX_CALLBACKS` / `AOTFFI_MAX_CALLBACKS` pool size (default `4096`,
+  configurable in `1..65535`).
+- **Windows Control Flow Guard (`/guard:cf`) support**
+  ([`CMakeLists.txt`](./CMakeLists.txt),
+  [`deps/aotffi/CMakeLists.txt`](./deps/aotffi/CMakeLists.txt),
+  [`deps/aotffi/src/asm/aot_win64.asm`](./deps/aotffi/src/asm/aot_win64.asm),
+  [`deps/aotffi/src/asm/aot_win_arm64.asm`](./deps/aotffi/src/asm/aot_win_arm64.asm),
+  [`.github/workflows/build.yml`](./.github/workflows/build.yml)): indirect
+  calls in the Win64 and Windows ARM64 assembly trampolines dispatch through
+  `__guard_dispatch_icall_fptr` / `__guard_check_icall_fptr`, all static
+  callback stub symbols are exported into the PE `.gfids` table, and Release
+  Windows `.node` binaries are compiled, linked, and CI-verified with
+  `/guard:cf`.
+
+### Changed
+
+- **Addon AOT integration** ([`src/abi_call.h`](./src/abi_call.h),
+  [`src/abi_call.cc`](./src/abi_call.cc),
+  [`src/abi_callback.h`](./src/abi_callback.h),
+  [`src/abi_callback.cc`](./src/abi_callback.cc),
+  [`src/layout.h`](./src/layout.h), [`src/layout.cc`](./src/layout.cc)):
+  `FFIFunction`, `Callback`, `ThreadSafeCallback`, and `StructInfo` delegate
+  ABI classification, direct-frame offsets (`CallSignature::direct`), generic
+  calls, and static callback trampolines to `aotffi::aotffi`, with `StructInfo`
+  using `aotffi::StructLayout` as its single source of truth and preserving
+  strong exception safety (`std::bad_alloc`) when adding fields.
+
+### Removed
+
+- Removed the `third-party/libffi` submodule, `third-party/libffi_cmake`,
+  `src/libffi_*.{h,cc}`, and `src/call_frame.h`.
+
+### Fixed
+
+- **Linux ARM64 stack aggregate alignment**
+  ([`deps/aotffi/src/classify.cc`](./deps/aotffi/src/classify.cc)): distinguished
+  natural member-inherited alignment from external type alignment (`_align_`)
+  when placing spilled composite arguments on the AAPCS64 stack and
+  reconstructing callback argument pointers under UBSan.
+- **Windows ARM64 variadic composite arguments**
+  ([`deps/aotffi/src/classify.cc`](./deps/aotffi/src/classify.cc)): disabled HFA
+  register unpacking for variadic arguments on `kWinArm64`, packing `<= 16 B`
+  composites into general-purpose registers and passing `> 16 B` composites by
+  indirect pointer.
+- **Narrow integer return normalization in `InvokeDirectFrame`**
+  ([`deps/aotffi/include/aotffi/call.h`](./deps/aotffi/include/aotffi/call.h)):
+  sign- and zero-extends narrow integer return values into `AbiWord` identically
+  to `ExecuteCall`.
+- **Immutable finalized layouts and one-shot callback slot activation**
+  ([`deps/aotffi/include/aotffi/types.h`](./deps/aotffi/include/aotffi/types.h),
+  [`deps/aotffi/include/aotffi/callback.h`](./deps/aotffi/include/aotffi/callback.h),
+  [`deps/aotffi/src/callback.cc`](./deps/aotffi/src/callback.cc)): froze
+  `StructLayout` and `ArrayLayout` against post-`Finalize()` mutation and move
+  emptying, enforced transitive acyclicity, made numeric `SlotHandle` adoption
+  private, and restricted `ActivateCallbackSlot` to a single
+  reserved-to-active transition.
+- **Pointer hint `ArgumentError` parity**
+  ([`lib/core/conversions.js`](./lib/core/conversions.js),
+  [`src/function_marshal.h`](./src/function_marshal.h)): kept fractional number
+  rejection messages (`0.5` on `c_void_p` / `c_char_p`) identical between cold
+  and hinted pointer paths.
+
+### Performance
+
+- **Zero-EH-frame `noexcept` synchronous Node-API entries**
+  ([`src/napi_fast.h`](./src/napi_fast.h),
+  [`src/function_fast.cc`](./src/function_fast.cc),
+  [`src/function_marshal.h`](./src/function_marshal.h),
+  [`src/foreign_fault.h`](./src/foreign_fault.h),
+  [`src/callback_threadsafe.cc`](./src/callback_threadsafe.cc)): flattened
+  `NullaryEntry<T>`, `UnarySameEntry<T>`, `MixedEntry<Count>`,
+  `CoreDirectEntry<R>`, `DirectPointerCall`, and host-thread
+  `DispatchThreadSafeNative` with checked raw Node-API helpers, inline MSVC
+  `__try/__except` fault guards, inline $\le 64\text{ B}$ `InitDirectFrame`
+  stack zeroing, and `AOTFFI_ALWAYS_INLINE` scalar extension in
+  `ExtendScalarToGpWord` (~20–30% faster nullary, narrow-integer, and `i64`
+  calls on native Windows ARM64).
+- **$O(1)$ incremental `StructLayout` construction**
+  ([`deps/aotffi/include/aotffi/types.h`](./deps/aotffi/include/aotffi/types.h),
+  [`src/layout.cc`](./src/layout.cc)): replaced quadratic per-field rescans with
+  incremental offset/alignment updates (~80x faster layout construction on
+  2048-field structures).
+
 ## [2.16.4] - 2026-12-02
 
 Modular C++20 native call-backend headers, narrow integer marshalling cleanup,
@@ -19,7 +137,7 @@ architecture documentation.
   [`src/call_plan.h`](./src/call_plan.h),
   [`src/call_prepare.h`](./src/call_prepare.h),
   [`src/call_fixed.h`](./src/call_fixed.h),
-  [`src/call_frame.h`](./src/call_frame.h)):
+  [`src/call_frame.h`](https://github.com/dmazzella/node-ctypes/blob/v2.16.4/src/call_frame.h)):
   - Replaced `src/call_abi.h`, `src/direct_call.h`, and `src/frame_call.h`
     with dedicated C++20 ABI/call headers independent of Node-API, libffi,
     and `StructInfo`.
@@ -35,7 +153,7 @@ architecture documentation.
     [`src/function.cc`](./src/function.cc),
     [`src/function_fast.cc`](./src/function_fast.cc),
     [`src/function_async.cc`](./src/function_async.cc), and
-    [`src/libffi_call.cc`](./src/libffi_call.cc).
+    [`src/libffi_call.cc`](https://github.com/dmazzella/node-ctypes/blob/v2.16.4/src/libffi_call.cc).
 - **Narrow integer marshalling**
   ([`src/function_marshal.h`](./src/function_marshal.h)): added
   `NarrowFromNumber<T>` for `int8`/`uint8`/`int16`/`uint16` JS `number`
@@ -59,7 +177,7 @@ architecture documentation.
 ### Fixed
 
 - Guarded 64-bit register-frame ABI selection in
-  [`src/call_frame.h`](./src/call_frame.h) with `!defined(__ILP32__)` so
+  [`src/call_frame.h`](https://github.com/dmazzella/node-ctypes/blob/v2.16.4/src/call_frame.h) with `!defined(__ILP32__)` so
   AArch64 ILP32 and x86-64 x32 targets cleanly fall back instead of matching
   LP64 paths, and scoped `#pragma GCC visibility push(hidden)` strictly to
   internal invokers (restoring `#pragma GCC visibility pop` before
@@ -144,7 +262,7 @@ Win64 direct invokers, async struct calls, and variadic/inferred calls.
     `makeSyncPlainResolver`.
 - **Variadic and inferred call fast paths**
   ([`src/function_fast.cc`](./src/function_fast.cc),
-  [`src/libffi_call.cc`](./src/libffi_call.cc),
+  [`src/libffi_call.cc`](https://github.com/dmazzella/node-ctypes/blob/v2.16.3/src/libffi_call.cc),
   [`lib/core/invocation.js`](./lib/core/invocation.js),
   [`lib/core/conversions.js`](./lib/core/conversions.js),
   [`lib/types/scalar-protocol.js`](./lib/types/scalar-protocol.js)): split
@@ -3286,7 +3404,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.16.4...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.17.0...HEAD
+[2.17.0]: https://github.com/dmazzella/node-ctypes/compare/v2.16.4...v2.17.0
 [2.16.4]: https://github.com/dmazzella/node-ctypes/compare/v2.16.3...v2.16.4
 [2.16.3]: https://github.com/dmazzella/node-ctypes/compare/v2.16.2...v2.16.3
 [2.16.2]: https://github.com/dmazzella/node-ctypes/compare/v2.16.1...v2.16.2

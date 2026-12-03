@@ -1,8 +1,8 @@
 #pragma once
 
+#include "abi_callback.h"
 #include "addon.h"
 #include "array.h"
-#include "libffi_callback.h"
 #include "shared.h"
 #include "types.h"
 
@@ -10,7 +10,7 @@ namespace ctypes {
 
 // Stato condiviso da Callback e ThreadSafeCallback: metadati della firma,
 // riferimenti JS, pool di snapshot, stato di rilascio e diagnostica.
-struct CallbackBaseData : LibffiCallbackState {
+struct CallbackBaseData : AotCallbackState {
   Napi::FunctionReference js_function_ref;
   Napi::FunctionReference buffer_allocator_ref;
   Napi::FunctionReference error_handler_ref;  // Error handler opzionale
@@ -71,7 +71,7 @@ class Callback : public Napi::ObjectWrap<Callback> {
  private:
   // Libera closure (subito se nessun callback JS è in esecuzione, from_js) e riferimenti.
   void ReleaseResources(bool from_js);
-  std::unique_ptr<CallbackData> data_;
+  std::shared_ptr<CallbackData> data_;
 };
 
 // ========================================================================

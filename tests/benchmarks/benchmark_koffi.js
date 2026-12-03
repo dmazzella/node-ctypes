@@ -510,19 +510,23 @@ try {
     () => otherInferredStack(...stackArgs),
     385,
   );
-  const doubleValues = Array.from({ length: 10 }, (_, i) => i + 0.25);
-  const doubleCValues = doubleValues.map((value) => new c.c_double(value));
-  const variadicDouble = bindExtra("fixture_variadic_double_sum", c.c_double, [c.c_int32], [10, ...doubleCValues], 47.5);
-  const otherVariadicDouble = other.func("double fixture_variadic_double_sum(int32_t count, ...)");
-  const otherDoubleArgs = doubleValues.flatMap((value) => ["double", value]);
-  add(
-    "variadic doubles (10 values)",
-    "Variadic calls",
-    "number",
-    () => variadicDouble(10, ...doubleCValues),
-    () => otherVariadicDouble(10, ...otherDoubleArgs),
-    47.5,
-  );
+  if (process.platform === "win32" && process.arch === "arm64") {
+    unsupported.push("Variadic floating-point calls on Windows ARM64: extra arguments follow the fixed calling convention, as in CPython on Windows.");
+  } else {
+    const doubleValues = Array.from({ length: 10 }, (_, i) => i + 0.25);
+    const doubleCValues = doubleValues.map((value) => new c.c_double(value));
+    const variadicDouble = bindExtra("fixture_variadic_double_sum", c.c_double, [c.c_int32], [10, ...doubleCValues], 47.5);
+    const otherVariadicDouble = other.func("double fixture_variadic_double_sum(int32_t count, ...)");
+    const otherDoubleArgs = doubleValues.flatMap((value) => ["double", value]);
+    add(
+      "variadic doubles (10 values)",
+      "Variadic calls",
+      "number",
+      () => variadicDouble(10, ...doubleCValues),
+      () => otherVariadicDouble(10, ...otherDoubleArgs),
+      47.5,
+    );
+  }
   addAsync("inferred mixed", "number", inferred, otherInferred, inferredCArgs, 322, inferredArgs);
   if (typeof otherVariadic.async === "function") {
     addAsync("variadic sum", "number", variadic, otherVariadic, [null, 3, 7, 8, 9], 24, [null, 3, "int", 7, "int", 8, "int", 9]);
@@ -541,13 +545,13 @@ try {
     unsupported,
     notes: [
       "Both libraries call the same C fixture with matching native signatures.",
-      "Sync bindings of scalars, pointers and strings use direct invokers or register-frame calls (AArch64, x86-64 System V, Win64) when enabled; aggregates and the other signatures use libffi. Both are controlled at build time. Fixed async bindings use direct invokers or libffi.",
+      "Sync bindings use fixed C++ direct invokers (bounded scalars and common <= 64 B aggregates) or the static AOT assembly trampoline (with direct-slot frame marshalling up to 32 simple arguments). Fixed async bindings use direct invokers or the AOT trampoline.",
       "CFUNCTYPE rows use independently bound functions to keep optimization feedback separate from direct-call rows.",
       "String lengths and the narrow/inferred-stack i64 results are normalized to Number; BigInt-to-Number conversion is included.",
       "Wide i64 values return BigInt in both APIs. Struct results are plain objects in both APIs.",
-      "The aggregate workloads use natural structs/HFAs, including large double5 arguments/results. Fixed async workers reuse their binding's direct invoker or prepared libffi interface.",
+      "The aggregate workloads use natural structs/HFAs, including large double5 arguments/results. Fixed async workers reuse their binding's direct invoker or prepared AOT CallSignature.",
       "The i32 C-loop row performs 64 completed callbacks inside one native invocation. Times are ns/op per 64-callback batch, not per callback; the int64 sum is normalized to Number in both APIs.",
-      "Callback trampolines use libffi, independently of the C caller's outgoing backend. Aggregate arguments are by-value snapshots with equivalent field values, using ctypes objects versus Koffi plain objects. Thread-safe sync rows run on the host thread; async rows include foreign-thread delivery and scheduling. The bytes33 callback result is normalized to Number in both APIs.",
+      "Callback trampolines use static AOT stubs in .text, independently of the C caller's outgoing backend. Aggregate arguments are by-value snapshots with equivalent field values, using ctypes objects versus Koffi plain objects. Thread-safe sync rows run on the host thread; async rows include foreign-thread delivery and scheduling. The bytes33 callback result is normalized to Number in both APIs.",
       "node-ctypes uses owned, non-reused pooled snapshots for ordinary aggregate/derived-scalar callback arguments and prototype-backed struct/array views. Native raw callbacks and over-aligned snapshots retain the Node-API allocator. Snapshot bytes and object identity/lifetime remain independent across reentry and later calls.",
       "Inferred rows omit node-ctypes argtypes, while Koffi uses an explicit fixed signature for the same C function. Doubles in inferred and variadic node-ctypes rows are c_double instances created once, as CPython requires; Koffi variadic rows include explicit extra type tags.",
       "Async compares fixed, inferred and variadic calls at concurrency 1 and 8, including Promise completion; the libraries use different worker pools.",

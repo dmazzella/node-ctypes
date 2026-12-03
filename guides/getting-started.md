@@ -43,10 +43,9 @@ convention.
 
 ## Building from source
 
-Requires Node.js >= 24, CMake >= 3.15, and a C++20 compiler and standard library.
-libffi is built from its git submodule (`third-party/libffi`): clone with
-`git clone --recursive`, or run `git submodule update --init` in an existing
-checkout. Then, from the source checkout:
+Requires Node.js >= 24, CMake >= 3.15, and a C++20 compiler, standard library
+and platform assembler (MSVC `ml64`/`armasm64` on Windows, Clang or GCC on macOS
+and Linux). There are no external C/FFI submodules. From the source checkout:
 
 ```bash
 npm install

@@ -395,6 +395,41 @@ describe("Native callback ABI", { skip: !existsSync(fixture) && "native fixture 
           assert.equal(safe ? await call.callAsync(cb, 100n) : call(cb, 100n), 777777n + 110n + 140n + 123n);
         }
       });
+
+      it("receives 16-byte over-aligned single-field structs and single-double unions without register clobbering", async () => {
+        const Aligned16Double = c.struct({ d: c.c_double }, { align: 16 });
+        const Aligned16Int = c.struct({ x: c.c_int32 }, { align: 16 });
+        const Aligned16Union = c.union({ a: c.c_double, b: c.c_double }, { align: 16 });
+
+        const cbD = make((tag, v) => tag * 100 + v.d, c.c_double, [c.c_int32, Aligned16Double]);
+        const callD = caller("fixture_aligned16_double_callback", c.c_double, [c.c_int32, c.c_double]);
+        assert.equal(safe ? await callD.callAsync(cbD, 37, 2.5) : callD(cbD, 37, 2.5), 3702.5);
+
+        const cbI = make((tag, v) => BigInt(tag) * 1000n + BigInt(v.x), c.c_int64, [c.c_int32, Aligned16Int]);
+        const callI = caller("fixture_aligned16_int_callback", c.c_int64, [c.c_int32, c.c_int32]);
+        assert.equal(safe ? await callI.callAsync(cbI, 41, 19) : callI(cbI, 41, 19), 41019n);
+
+        const cbU = make((u, gpAfter, fpAfter) => BigInt(Math.trunc(u.a * 10)) + gpAfter * 100n + BigInt(Math.trunc(fpAfter * 1000)), c.c_int64, [Aligned16Union, c.c_int64, c.c_double]);
+        const callU = caller("fixture_aligned16_union_double_callback", c.c_int64, [c.c_double, c.c_int64, c.c_double]);
+        assert.equal(safe ? await callU.callAsync(cbU, 2.5, 7n, 0.239) : callU(cbU, 2.5, 7n, 0.239), 964n);
+      });
+
+      it("dispatches callbacks with more than 16 arguments through the heap scratch path", async () => {
+        const argTypes = [...Array(10).fill(c.c_int32), ...Array(10).fill(c.c_double)];
+        const cb = make(
+          (...vals) => {
+            assert.equal(vals.length, 20);
+            let sum = 0;
+            for (let i = 0; i < 20; i++) sum += vals[i];
+            return BigInt(Math.round(sum * 10));
+          },
+          c.c_int64,
+          argTypes,
+        );
+        const call20 = caller("fixture_callback_20_args", c.c_int64, [c.c_int32]);
+        // Ints: 11..20 -> sum = 155; Doubles: 0.5..9.5 -> sum = 50; total = 205 -> *10 = 2050
+        assert.equal(safe ? await call20.callAsync(cb, 10) : call20(cb, 10), 2050n);
+      });
     });
   }
 });

@@ -120,6 +120,17 @@ After `release()`, reading `.pointer` (or
 or a `CFUNCTYPE` instance over it, as an argument throws instead of passing
 a dangling address.
 
+Because callbacks use precompiled static AOT trampolines in `.text` from
+[`aotffi`](../deps/aotffi/README.md) (with no
+runtime executable memory allocation), a Node.js process shares a fixed pool of
+**4,096** trampoline slots across the main thread and any `worker_threads`
+(configurable at build time with `-DCTYPES_MAX_CALLBACKS=<1..65535>` when building `node-ctypes`, or `-DAOTFFI_MAX_CALLBACKS=<1..65535>` when building `deps/aotffi` standalone). Exceeding
+the available slots throws `Error: Failed to allocate FFI closure`. Calling
+`callback.release()` outside an active callback returns its slot to the pool
+immediately; a `threadSafeCallback()` returns its slot once the wrapper has been
+garbage-collected, its `ThreadSafeFunction` queue has finalized, and any
+in-flight native trampoline call has returned.
+
 ## Callbacks from other threads
 
 Callbacks invoked by native threads need `threadSafeCallback()`: the
@@ -212,7 +223,7 @@ The host JS handler must acquire/release its own runtime context around native A
 operations. The ordinary callback path is unchanged when no hooks are supplied.
 
 Both callback implementations store narrow integer results in a complete
-libffi `ffi_arg`, with the declared signedness; failures zero that complete
-slot. Floating-point results retain their own storage width. The native
+64-bit ABI return word (`AbiWord`), with the declared signedness; failures zero
+that complete slot. Floating-point results retain their own storage width. The native
 `Callback` / `ThreadSafeCallback` classes also expose `getPointer()`, which
 throws after release.

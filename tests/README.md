@@ -252,13 +252,12 @@ certify those targets; a local run is not a cross-platform result.
 
 ## Native backends and ABI regressions
 
-The [native source map](../guides/contributing.md#native-backends-and-upstream-libffi)
-separates direct invokers and `libffi_*` descriptors/CIFs/plans/closures from
-shared Node-API conversions, sync/async ownership and TSFN delivery. CMake
-discovers sources recursively with `GLOB_RECURSE`/`CONFIGURE_DEPENDS`.
-Scalar/direct headers do not include libffi; shared return-word widths are
-checked against libffi and return-slot tests preserve sign extension and bounds.
-Layout metadata intentionally keeps a concrete owned libffi aggregate cache.
+The [native source map](../guides/contributing.md) separates direct invokers,
+register-frame calls and `abi_*` C++20/AOT assembly trampolines from shared
+Node-API conversions, sync/async ownership and TSFN delivery. CMake discovers
+C++ sources recursively with `GLOB_RECURSE`/`CONFIGURE_DEPENDS` and compiles
+the platform assembly trampoline in `src/asm/`. Return-slot tests preserve
+sign extension and bounds across all call tiers.
 
 [test_function_abi.js](./node_specific/test_function_abi.js) checks scalar
 register/stack overflow, 1-16-byte GP aggregates, nested/homogeneous float/double
@@ -273,27 +272,21 @@ native storage widths: `c_long` and `c_ulong` always produce `BigInt`, including
 32-bit C longs on Windows. Their 32-bit boundary values are exercised on every
 host, with 64-bit extremes added only when the native type supports them.
 
-The libffi submodule is at the v3.8.2 tag. The stack-tag probe and the
-large-aggregate dereferencing variants after a narrow stack scalar run on every
+The AOT backend verifies the stack-tag probe and the
+large-aggregate dereferencing variants after a narrow stack scalar on every
 target, Darwin ARM64 included, and a 16-aligned aggregate is passed after an
 odd number of stack slots.
 
-Validate both build-time routes and both memory models, using the existing
-configured source build:
+Validate both memory models on the configured build:
 
 ```sh
-npx --no-install cmake-js configure --CDCTYPES_ENABLE_DIRECT_CALLS=OFF
 cmake --build build --target ctypes ctypes_test_fixture
 node --test --test-timeout=5000 tests/node_specific/test_function_abi.js tests/node_specific/test_callback_abi.js
 npm --prefix tests run test:js
 NODE_CTYPES_NO_EXTERNAL_BUFFERS=1 npm --prefix tests run test:js
-npx --no-install cmake-js configure --CDCTYPES_ENABLE_DIRECT_CALLS=ON
-cmake --build build --target ctypes ctypes_test_fixture
-npm --prefix tests run test:js
-NODE_CTYPES_NO_EXTERNAL_BUFFERS=1 npm --prefix tests run test:js
 ```
 
-Keep the final ordinary build direct-enabled. Run TypeScript declarations,
+Run TypeScript declarations,
 Python reference parity and TypeDoc validation using the commands above.
 Native CI is still required to certify other operating systems/architectures.
 

@@ -320,4 +320,158 @@ inline std::atomic<bool> buffer_info_checks_type{true};
   return Napi::Value(env, result);
 }
 
+// Helper noexcept per ingressi caldi senza frame C++ EH: ogni stato di ritorno
+// N-API diverso da napi_ok viene convertito in eccezione JS fuori linea.
+[[nodiscard]] CTYPES_NOINLINE inline napi_value RaiseNapiStatusError(napi_env env, napi_status status) noexcept {
+  if (status == napi_pending_exception) {
+    return nullptr;
+  }
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+    return nullptr;
+  }
+  try {
+    Napi::Error::New(env).ThrowAsJavaScriptException();
+  } catch (...) {
+  }
+  return nullptr;
+}
+
+[[nodiscard]] inline bool TryGetArityAndData(napi_env env,
+                                             napi_callback_info info,
+                                             size_t& argc,
+                                             void*& data) noexcept {
+  argc = 0;
+  return napi_get_cb_info(env, info, &argc, nullptr, nullptr, &data) == napi_ok;
+}
+
+[[nodiscard]] inline bool TryGetArguments(napi_env env,
+                                          napi_callback_info info,
+                                          std::span<napi_value> argv,
+                                          size_t& argc,
+                                          void*& data) noexcept {
+  argc = argv.size();
+  return napi_get_cb_info(env, info, &argc, argv.data(), nullptr, &data) == napi_ok;
+}
+
+[[nodiscard]] inline bool TryRawDouble(napi_env env, napi_value value, double& out) noexcept {
+  return napi_get_value_double(env, value, &out) == napi_ok;
+}
+
+[[nodiscard]] inline bool TryRawBool(napi_env env, napi_value value, bool& out) noexcept {
+  return napi_get_value_bool(env, value, &out) == napi_ok;
+}
+
+[[nodiscard]] inline bool TryRawBigIntWord(napi_env env, napi_value value, uint64_t& out) noexcept {
+  bool lossless = false;
+  return napi_get_value_bigint_uint64(env, value, &out, &lossless) == napi_ok;
+}
+
+[[nodiscard]] inline bool TryRawType(napi_env env, napi_value value, napi_valuetype& kind) noexcept {
+  if (value == nullptr) {
+    kind = napi_undefined;
+    return true;
+  }
+  return napi_typeof(env, value, &kind) == napi_ok;
+}
+
+[[nodiscard]] inline void* TryRawViewData(napi_env env, napi_value value) noexcept {
+  if (!buffer_info_checks_type.load(std::memory_order_relaxed)) [[unlikely]] {
+    bool is_buf = false;
+    if (napi_is_buffer(env, value, &is_buf) != napi_ok || !is_buf) {
+      return nullptr;
+    }
+  }
+  void* data = nullptr;
+  size_t bytes = 0;
+  if (napi_get_buffer_info(env, value, &data, &bytes) != napi_ok || bytes == 0) {
+    return nullptr;
+  }
+  return data;
+}
+
+[[nodiscard]] inline napi_value RawUndefined(napi_env env) noexcept {
+  napi_value result = nullptr;
+  const napi_status status = napi_get_undefined(env, &result);
+  if (status != napi_ok) [[unlikely]] {
+    return RaiseNapiStatusError(env, status);
+  }
+  return result;
+}
+
+[[nodiscard]] inline napi_value RawNull(napi_env env) noexcept {
+  napi_value result = nullptr;
+  const napi_status status = napi_get_null(env, &result);
+  if (status != napi_ok) [[unlikely]] {
+    return RaiseNapiStatusError(env, status);
+  }
+  return result;
+}
+
+[[nodiscard]] inline napi_value RawBool(napi_env env, bool value) noexcept {
+  napi_value result = nullptr;
+  const napi_status status = napi_get_boolean(env, value, &result);
+  if (status != napi_ok) [[unlikely]] {
+    return RaiseNapiStatusError(env, status);
+  }
+  return result;
+}
+
+[[nodiscard]] inline napi_value RawInt32(napi_env env, int32_t value) noexcept {
+  napi_value result = nullptr;
+  const napi_status status = napi_create_int32(env, value, &result);
+  if (status != napi_ok) [[unlikely]] {
+    return RaiseNapiStatusError(env, status);
+  }
+  return result;
+}
+
+[[nodiscard]] inline napi_value RawUint32(napi_env env, uint32_t value) noexcept {
+  napi_value result = nullptr;
+  const napi_status status = napi_create_uint32(env, value, &result);
+  if (status != napi_ok) [[unlikely]] {
+    return RaiseNapiStatusError(env, status);
+  }
+  return result;
+}
+
+[[nodiscard]] inline napi_value RawDouble(napi_env env, double value) noexcept {
+  napi_value result = nullptr;
+  const napi_status status = napi_create_double(env, value, &result);
+  if (status != napi_ok) [[unlikely]] {
+    return RaiseNapiStatusError(env, status);
+  }
+  return result;
+}
+
+[[nodiscard]] inline napi_value RawInt64BigInt(napi_env env, int64_t value) noexcept {
+  napi_value result = nullptr;
+  const napi_status status = napi_create_bigint_int64(env, value, &result);
+  if (status != napi_ok) [[unlikely]] {
+    return RaiseNapiStatusError(env, status);
+  }
+  return result;
+}
+
+[[nodiscard]] inline napi_value RawUint64BigInt(napi_env env, uint64_t value) noexcept {
+  napi_value result = nullptr;
+  const napi_status status = napi_create_bigint_uint64(env, value, &result);
+  if (status != napi_ok) [[unlikely]] {
+    return RaiseNapiStatusError(env, status);
+  }
+  return result;
+}
+
+[[nodiscard]] inline napi_value RawUtf8String(napi_env env, const char* str) noexcept {
+  if (str == nullptr) {
+    return RawNull(env);
+  }
+  napi_value result = nullptr;
+  const napi_status status = napi_create_string_utf8(env, str, NAPI_AUTO_LENGTH, &result);
+  if (status != napi_ok) [[unlikely]] {
+    return RaiseNapiStatusError(env, status);
+  }
+  return result;
+}
+
 }  // namespace ctypes::napi_fast

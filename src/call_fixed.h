@@ -18,10 +18,7 @@ namespace ctypes::abi::direct {
 
 enum class Abi { None, AArch64, SysV, Win64 };
 
-#if defined(CTYPES_DISABLE_DIRECT_CALLS)
-#define CTYPES_DIRECT_ABI_64 0
-inline constexpr Abi kAbi = Abi::None;
-#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ILP32__)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ILP32__)
 #define CTYPES_DIRECT_ABI_64 1
 inline constexpr Abi kAbi = Abi::AArch64;
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(_WIN32)

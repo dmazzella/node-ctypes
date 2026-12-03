@@ -2,7 +2,7 @@
  * node-ctypes - Python ctypes-like FFI for Node.js
  *
  * A foreign function interface library that mirrors the Python ctypes API,
- * built on libffi and N-API.
+ * built on a native C++20/assembly FFI backend and N-API.
  *
  * @example Loading a library and calling a function
  * ```javascript
@@ -146,7 +146,9 @@ export class Version {
   static get major(): number;
   static get minor(): number;
   static get patch(): number;
-  /** Version of the libffi node-ctypes is built with. */
+  /** Native FFI backend identifier (`"aot"`). */
+  static get backend(): string;
+  /** Legacy compatibility string (`"0.0.0-aot"`). */
   static get libffi(): string;
   static toString(): string;
 }

@@ -19,6 +19,54 @@ struct StructReturn {};
   return IsDirectScalarReturn(type) || type == CType::CTYPES_STRING;
 }
 
+template <typename T>
+  requires(std::same_as<T, int8_t> || std::same_as<T, uint8_t> || std::same_as<T, int16_t> || std::same_as<T, uint16_t>)
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryStoreNarrowNumber(napi_env env, napi_value val, uint8_t* slot) noexcept {
+  double number = 0;
+  if (!napi_fast::TryRawDouble(env, val, number) || !(std::abs(number) < 0x1p63)) [[unlikely]] {
+    return false;
+  }
+  const auto whole = static_cast<int64_t>(number);
+  if (static_cast<double>(whole) != number) [[unlikely]] {
+    return false;
+  }
+  StoreArgument(slot, static_cast<T>(whole));
+  return true;
+}
+
+template <size_t Count>
+[[nodiscard]] CTYPES_ALWAYS_INLINE uint8_t* MixedDirectSlot(const abi::aot::CallSignature& sig,
+                                                            abi::aot::DirectAotFrame& df,
+                                                            size_t index) noexcept {
+  if constexpr (Count != 0 && aotffi::kHostAbi != aotffi::AbiKind::kAppleArm64) {
+    constexpr size_t kGpRegs = aotffi::kHostAbi == aotffi::AbiKind::kWin64  ? 4
+                               : aotffi::kHostAbi == aotffi::AbiKind::kSysV ? 6
+                                                                            : 8;
+    if (index < kGpRegs) {
+      return reinterpret_cast<uint8_t*>(&df.frame.gp[index]);
+    }
+    return df.stack + (index - kGpRegs) * sizeof(uint64_t);
+  }
+  return sig.DirectAt(df, index);
+}
+
+[[nodiscard]] CTYPES_NOINLINE bool CheckDetachedRawArguments(napi_env env,
+                                                             const napi_value* argv,
+                                                             size_t argc,
+                                                             uint32_t memory_args) noexcept {
+  bool threw = false;
+  static_cast<void>(GuardNapiCall(env, [&]() -> napi_value {
+    for (size_t i = 0; memory_args != 0 && i < argc; i++, memory_args >>= 1) {
+      if ((memory_args & 1u) != 0 && IsDetachedView(Napi::Value(env, argv[i]))) {
+        threw = true;
+        throw Napi::Error::New(env, std::format("argument {}: {}", i + 1, kDetachedArgumentMessage));
+      }
+    }
+    return nullptr;
+  }));
+  return threw;
+}
+
 }  // namespace
 
 // Risolve un puntatore (Buffer/TypedArray, BigInt, null/undefined) aggiornando
@@ -52,6 +100,44 @@ CTYPES_ALWAYS_INLINE bool FFIFunction::ResolveHintedPointer(const Napi::Value& v
   }
   if (hint != PointerHint::kNullish) {
     if (const napi_valuetype kind = val.Type(); kind == napi_null || kind == napi_undefined) {
+      hint = PointerHint::kNullish;
+      return true;
+    }
+  }
+  return false;
+}
+
+CTYPES_ALWAYS_INLINE bool FFIFunction::ResolveRawHintedPointer(napi_env env,
+                                                               napi_value val,
+                                                               PointerHint& hint,
+                                                               void*& ptr,
+                                                               bool& memory) noexcept {
+  if (hint == PointerHint::kBigInt) {
+    if (uint64_t addr; napi_fast::TryRawBigIntWord(env, val, addr)) [[likely]] {
+      ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(addr));
+      return true;
+    }
+  } else if (hint == PointerHint::kNullish) {
+    if (napi_valuetype kind; napi_fast::TryRawType(env, val, kind) && (kind == napi_null || kind == napi_undefined))
+      [[likely]] {
+      return true;
+    }
+  }
+  ptr = napi_fast::TryRawViewData(env, val);
+  if (ptr != nullptr) {
+    memory = true;
+    hint = PointerHint::kNone;
+    return true;
+  }
+  if (hint != PointerHint::kBigInt) {
+    if (uint64_t addr; napi_fast::TryRawBigIntWord(env, val, addr)) {
+      ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(addr));
+      hint = PointerHint::kBigInt;
+      return true;
+    }
+  }
+  if (hint != PointerHint::kNullish) {
+    if (napi_valuetype kind; napi_fast::TryRawType(env, val, kind) && (kind == napi_null || kind == napi_undefined)) {
       hint = PointerHint::kNullish;
       return true;
     }
@@ -155,7 +241,11 @@ napi_value FFIFunction::SetTypedExtras(napi_env env, napi_callback_info info) {
 // Puntatore letto secondo il suggerimento della sua posizione (pointer_hints_):
 // false se il valore è di un altro tipo. Fuori linea: il percorso delle viste
 // per c_void_p, che non usa suggerimenti, resta compatto.
-CTYPES_NOINLINE bool FFIFunction::HintedPointer(const Napi::Value& val, PointerHint hint, void*& ptr, bool& memory) {
+CTYPES_NOINLINE bool FFIFunction::HintedPointer(const Napi::Value& val,
+                                                CType type,
+                                                PointerHint hint,
+                                                void*& ptr,
+                                                bool& memory) {
   switch (hint) {
     case PointerHint::kView:
       ptr = napi_fast::TryViewData(val);
@@ -169,7 +259,7 @@ CTYPES_NOINLINE bool FFIFunction::HintedPointer(const Napi::Value& val, PointerH
       return false;
     case PointerHint::kNumber:
       if (double number; napi_fast::TryDouble(val, number)) {
-        ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(IntegerBitsFromNumber(val, number)));
+        ptr = reinterpret_cast<void*>(AddressFromNumber(val, number, type));
         return true;
       }
       return false;
@@ -183,8 +273,199 @@ CTYPES_NOINLINE bool FFIFunction::HintedPointer(const Napi::Value& val, PointerH
   }
 }
 
+template <typename T>
+napi_value FFIFunction::NullaryEntry(napi_env env, napi_callback_info info) noexcept {
+  size_t argc = 0;
+  void* data = nullptr;
+  if (!napi_fast::TryGetArityAndData(env, info, argc, data)) [[unlikely]] {
+    return FastEntry<16>(env, info);
+  }
+  auto* const self = static_cast<FFIFunction*>(data);
+  Library* const lib = self->library_;
+  if (argc != 0 || self->entry_defer_ || self->call_depth_ != 0 || !self->errcheck_callback_.IsEmpty() ||
+      self->capture_last_error_ || self->capture_errno_ || (lib != nullptr && !lib->IsLoaded())) [[unlikely]] {
+    return FastEntry<16>(env, info);
+  }
+  CTypesAddon* const addon = self->addon_;
+  uint32_t saved_budget = 0;
+  if (lib != nullptr) {
+    lib->BeginCall();
+  }
+  self->call_depth_ = 1;
+  if (addon != nullptr) [[likely]] {
+    saved_budget = addon->EnterScopelessCallbacks();
+#ifdef _WIN32
+    StoreSystemLastError(addon->system_last_error);
+#endif
+  }
+  const auto leave = [&]() CTYPES_INLINE_LAMBDA {
+    if (addon != nullptr) [[likely]] {
+#ifdef _WIN32
+      addon->system_last_error = LoadSystemLastError();
+#endif
+      addon->LeaveScopelessCallbacks(saved_budget);
+    }
+    self->call_depth_ = 0;
+    if (lib != nullptr) {
+      lib->EndCall();
+    }
+  };
+  if constexpr (std::is_void_v<T>) {
+#if defined(_WIN32) && defined(_MSC_VER)
+    ForeignFault fault;
+    __try {
+      reinterpret_cast<void (*)() noexcept>(self->fn_ptr_)();
+    } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+      if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+        _resetstkoflw();
+      }
+      leave();
+      return RaiseForeignFault(env, fault);
+    }
+#else
+    reinterpret_cast<void (*)() noexcept>(self->fn_ptr_)();
+#endif
+    leave();
+    return napi_fast::RawUndefined(env);
+  } else {
+    using CallT = std::conditional_t<std::same_as<T, bool>, uint8_t, T>;
+    CallT out{};
+#if defined(_WIN32) && defined(_MSC_VER)
+    ForeignFault fault;
+    __try {
+      out = reinterpret_cast<CallT (*)() noexcept>(self->fn_ptr_)();
+    } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+      if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+        _resetstkoflw();
+      }
+      leave();
+      return RaiseForeignFault(env, fault);
+    }
+#else
+    out = reinterpret_cast<CallT (*)() noexcept>(self->fn_ptr_)();
+#endif
+    leave();
+    if constexpr (std::same_as<T, bool>) {
+      return napi_fast::RawBool(env, out != 0);
+    } else if constexpr (std::floating_point<T>) {
+      return napi_fast::RawDouble(env, static_cast<double>(out));
+    } else if constexpr (sizeof(T) == sizeof(uint64_t) && std::is_unsigned_v<T>) {
+      return napi_fast::RawUint64BigInt(env, out);
+    } else if constexpr (sizeof(T) == sizeof(uint64_t)) {
+      return napi_fast::RawInt64BigInt(env, out);
+    } else if constexpr (std::is_unsigned_v<T>) {
+      return napi_fast::RawUint32(env, out);
+    } else {
+      return napi_fast::RawInt32(env, out);
+    }
+  }
+}
+
+template <typename T>
+napi_value FFIFunction::UnarySameEntry(napi_env env, napi_callback_info info) noexcept {
+  static_assert(std::is_arithmetic_v<T>);
+  std::array<napi_value, 1> argv;
+  size_t argc = 0;
+  void* data = nullptr;
+  if (!napi_fast::TryGetArguments(env, info, argv, argc, data)) [[unlikely]] {
+    return FastEntry<2, 1, T>(env, info);
+  }
+  auto* const self = static_cast<FFIFunction*>(data);
+  Library* const lib = self->library_;
+  if (argc != 1 || self->entry_defer_ || self->call_depth_ != 0 || !self->errcheck_callback_.IsEmpty() ||
+      self->capture_last_error_ || self->capture_errno_ || (lib != nullptr && !lib->IsLoaded())) [[unlikely]] {
+    return FastEntry<2, 1, T>(env, info);
+  }
+  T arg{};
+  if constexpr (std::same_as<T, bool>) {
+    if (!napi_fast::TryRawBool(env, argv[0], arg)) [[unlikely]] {
+      return FastEntry<2, 1, T>(env, info);
+    }
+  } else if constexpr (std::floating_point<T>) {
+    double d = 0;
+    if (!napi_fast::TryRawDouble(env, argv[0], d)) [[unlikely]] {
+      return FastEntry<2, 1, T>(env, info);
+    }
+    arg = static_cast<T>(d);
+  } else if constexpr (sizeof(T) == sizeof(uint64_t)) {
+    uint64_t bits = 0;
+    if (napi_fast::TryRawBigIntWord(env, argv[0], bits)) [[likely]] {
+      arg = static_cast<T>(bits);
+    } else {
+      double d = 0;
+      int64_t v = 0;
+      if (!napi_fast::TryRawDouble(env, argv[0], d) || !TryExactInt(d, v)) [[unlikely]] {
+        return FastEntry<2, 1, T>(env, info);
+      }
+      arg = static_cast<T>(v);
+    }
+  } else {
+    using IntT = std::conditional_t<std::is_unsigned_v<T>, uint32_t, int32_t>;
+    double d = 0;
+    IntT v = 0;
+    if (!napi_fast::TryRawDouble(env, argv[0], d) || !TryExactInt(d, v)) [[unlikely]] {
+      return FastEntry<2, 1, T>(env, info);
+    }
+    arg = static_cast<T>(v);
+  }
+  CTypesAddon* const addon = self->addon_;
+  uint32_t saved_budget = 0;
+  if (lib != nullptr) {
+    lib->BeginCall();
+  }
+  self->call_depth_ = 1;
+  if (addon != nullptr) [[likely]] {
+    saved_budget = addon->EnterScopelessCallbacks();
+#ifdef _WIN32
+    StoreSystemLastError(addon->system_last_error);
+#endif
+  }
+  const auto leave = [&]() CTYPES_INLINE_LAMBDA {
+    if (addon != nullptr) [[likely]] {
+#ifdef _WIN32
+      addon->system_last_error = LoadSystemLastError();
+#endif
+      addon->LeaveScopelessCallbacks(saved_budget);
+    }
+    self->call_depth_ = 0;
+    if (lib != nullptr) {
+      lib->EndCall();
+    }
+  };
+  using CallT = std::conditional_t<std::same_as<T, bool>, uint8_t, T>;
+  CallT out{};
+#if defined(_WIN32) && defined(_MSC_VER)
+  ForeignFault fault;
+  __try {
+    out = reinterpret_cast<CallT (*)(CallT) noexcept>(self->fn_ptr_)(static_cast<CallT>(arg));
+  } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+    if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+      _resetstkoflw();
+    }
+    leave();
+    return RaiseForeignFault(env, fault);
+  }
+#else
+  out = reinterpret_cast<CallT (*)(CallT) noexcept>(self->fn_ptr_)(static_cast<CallT>(arg));
+#endif
+  leave();
+  if constexpr (std::same_as<T, bool>) {
+    return napi_fast::RawBool(env, out != 0);
+  } else if constexpr (std::floating_point<T>) {
+    return napi_fast::RawDouble(env, static_cast<double>(out));
+  } else if constexpr (sizeof(T) == sizeof(uint64_t) && std::is_unsigned_v<T>) {
+    return napi_fast::RawUint64BigInt(env, out);
+  } else if constexpr (sizeof(T) == sizeof(uint64_t)) {
+    return napi_fast::RawInt64BigInt(env, out);
+  } else if constexpr (std::is_unsigned_v<T>) {
+    return napi_fast::RawUint32(env, out);
+  } else {
+    return napi_fast::RawInt32(env, out);
+  }
+}
+
 template <size_t Capacity, int ShortArity, typename T>
-napi_value FFIFunction::FastEntry(napi_env env, napi_callback_info info) {
+napi_value FFIFunction::FastEntry(napi_env env, napi_callback_info info) noexcept {
   return GuardNapiCall(env, [&]() -> napi_value {
     std::array<napi_value, Capacity> argv;
     size_t argc = 0;
@@ -358,7 +639,10 @@ Napi::Value FFIFunction::MakeEntry(const Napi::CallbackInfo& info) {
   const Napi::Function fallback = info[0].As<Napi::Function>();
   const std::string name = info.Length() > 1 && info[1].IsString() ? info[1].As<Napi::String>().Utf8Value() : name_;
   const size_t declared = arg_types_.size();
-  const napi_callback default_callback = declared <= 2               ? &FFIFunction::FastEntry<2>
+  // Senza argtypes (declared == 0) la funzione è dedotta/variadica: legge fino a
+  // 16 argomenti nella prima napi_get_cb_info invece di chiamarla due volte.
+  const napi_callback default_callback = declared == 0               ? &FFIFunction::FastEntry<16>
+                                         : declared <= 2             ? &FFIFunction::FastEntry<2>
                                          : declared <= 4             ? &FFIFunction::FastEntry<4>
                                          : declared <= kFastCallArgs ? &FFIFunction::FastEntry<kFastCallArgs>
                                          : declared <= 16            ? &FFIFunction::FastEntry<16>
@@ -367,8 +651,15 @@ Napi::Value FFIFunction::MakeEntry(const Napi::CallbackInfo& info) {
   constexpr std::array mixed = {CType::CTYPES_INT8, CType::CTYPES_UINT8, CType::CTYPES_INT16, CType::CTYPES_UINT16};
   // Solo prototipi esatti T() e T(T), già ammessi dall'invoker per questa ABI.
   if (abi_plan_.fixed && !scalar_as_buffer_ && (declared == 0 || (declared == 1 && arg_types_[0] == return_type_))) {
-    const auto entry = [declared]<typename T>() { return declared == 0 ? &FastEntry<2, 0, T> : &FastEntry<2, 1, T>; };
+    const auto entry = [declared]<typename T>() -> napi_callback {
+      return declared == 0 ? &NullaryEntry<T> : &UnarySameEntry<T>;
+    };
     switch (return_type_) {
+      case CType::CTYPES_VOID:
+        if (declared == 0) {
+          callback = &NullaryEntry<void>;
+        }
+        break;
       case CType::CTYPES_BOOL:
         callback = entry.operator()<bool>();
         break;
@@ -407,7 +698,7 @@ Napi::Value FFIFunction::MakeEntry(const Napi::CallbackInfo& info) {
     }
   }
   if (callback == default_callback && !scalar_as_buffer_) {
-    if (declared == 1 && arg_types_[0] == CType::CTYPES_STRING && abi_plan_.frame.invoker &&
+    if (declared == 1 && arg_types_[0] == CType::CTYPES_STRING && UsesDefaultABI() &&
         IsDirectPointerReturn(return_type_)) {
       callback = &FFIFunction::UnaryStringEntry;
     } else if (abi_plan_.fixed && declared <= abi::kMaxDirectArgs && std::ranges::all_of(arg_types_, [](CType t) {
@@ -438,15 +729,16 @@ Napi::Value FFIFunction::MakeEntry(const Napi::CallbackInfo& info) {
           }
           break;
       }
-    } else if (abi_plan_.frame.invoker && declared <= kMaxSimpleArgs && IsDirectScalarReturn(return_type_) &&
-               declared >= 1 && std::ranges::all_of(arg_types_, [](CType t) { return t == CType::CTYPES_INT32; })) {
+    } else if (!abi_plan_.fixed && sig_.CanDirectFrame() && declared <= kMaxSimpleArgs &&
+               IsDirectScalarReturn(return_type_) && declared >= 1 &&
+               std::ranges::all_of(arg_types_, [](CType t) { return t == CType::CTYPES_INT32; })) {
       callback = declared <= 2               ? &FFIFunction::AllInt32Entry<2>
                  : declared <= 4             ? &FFIFunction::AllInt32Entry<4>
                  : declared <= kFastCallArgs ? &FFIFunction::AllInt32Entry<kFastCallArgs>
                  : declared <= 16            ? &FFIFunction::AllInt32Entry<16>
                                              : &FFIFunction::AllInt32Entry<kMaxSimpleArgs>;
-    } else if (abi_plan_.frame.invoker && declared <= kMaxSimpleArgs && IsDirectScalarReturn(return_type_) &&
-               std::ranges::all_of(arg_types_, IsNumericCType)) {
+    } else if (!abi_plan_.fixed && sig_.CanDirectFrame() && declared <= kMaxSimpleArgs &&
+               IsDirectScalarReturn(return_type_) && std::ranges::all_of(arg_types_, IsNumericCType)) {
       callback = declared <= 2               ? &FFIFunction::ScalarFrameEntry<2>
                  : declared <= 4             ? &FFIFunction::ScalarFrameEntry<4>
                  : declared <= kFastCallArgs ? &FFIFunction::ScalarFrameEntry<kFastCallArgs>
@@ -454,7 +746,7 @@ Napi::Value FFIFunction::MakeEntry(const Napi::CallbackInfo& info) {
                                              : &FFIFunction::ScalarFrameEntry<kMaxSimpleArgs>;
     }
   }
-  if (!scalar_as_buffer_ && abi_plan_.frame.invoker &&
+  if (!scalar_as_buffer_ && !abi_plan_.fixed && sig_.CanDirectFrame() &&
       (return_type_ == CType::CTYPES_INT32 || return_type_ == CType::CTYPES_INT64) && declared >= 4 && declared <= 16 &&
       (declared % 4 == 0 || declared > 8)) {
     const auto groups = std::span(arg_types_);
@@ -526,7 +818,7 @@ void FFIFunction::InstallFastCall(Napi::Env env) {
                            : declared <= kFastCallArgs ? &FFIFunction::FastCall<kFastCallArgs>
                            : declared <= 16            ? &FFIFunction::FastCall<16>
                                                        : &FFIFunction::FastCall<kMaxSimpleArgs>;
-  if (declared == 1 && arg_types_[0] == CType::CTYPES_POINTER && abi_plan_.frame.invoker && !scalar_as_buffer_ &&
+  if (declared == 1 && arg_types_[0] == CType::CTYPES_POINTER && UsesDefaultABI() && !scalar_as_buffer_ &&
       IsDirectPointerReturn(return_type_)) {
     callback = &FFIFunction::UnaryPointerCall<false>;
   } else if (declared == 1 && arg_types_[0] == CType::CTYPES_STRUCT && abi_plan_.fixed != nullptr &&
@@ -537,7 +829,7 @@ void FFIFunction::InstallFastCall(Napi::Env env) {
     } else if (IsDirectScalarReturn(return_type_)) {
       callback = &FFIFunction::UnaryStructCall<false>;
     }
-  } else if (declared >= 2 && declared <= 4 && abi_plan_.frame.invoker && !scalar_as_buffer_ &&
+  } else if (declared >= 2 && declared <= 4 && !abi_plan_.fixed && sig_.CanDirectFrame() && !scalar_as_buffer_ &&
              IsDirectPointerReturn(return_type_) &&
              std::ranges::any_of(arg_types_, [](CType t) { return t == CType::CTYPES_POINTER; }) &&
              std::ranges::all_of(arg_types_, [](CType t) {
@@ -679,15 +971,16 @@ CTYPES_NOINLINE bool FFIFunction::TryExtraFrameCall(Napi::Env env,
   const size_t num_extra = argc - expected_argc;
   ExtraCallCache* const mru = last_extra_cache_;
   if (mru == nullptr || !mru->valid || !mru->cif_prepared || mru->total_args != argc || mru->extra_count != num_extra ||
-      mru->frame.invoker == nullptr) {
+      !mru->sig.CanDirectFrame()) {
     return false;
   }
-  alignas(16) std::array<abi::frame::Word, abi::frame::kWords> frame_words;
-  mru->frame.Clear(frame_words.data());
+  abi::aot::DirectAotFrame df;
+  abi::aot::InitDirectFrame(mru->sig, df);
   const CountScope cache_scope(&mru->in_use);
   const CountScope depth_scope(&call_depth_);
+  uint32_t memory_args = 0;
   for (size_t i = 0; i < expected_argc; i++) {
-    uint8_t* const slot = mru->frame.At(frame_words.data(), i);
+    uint8_t* const slot = mru->sig.DirectAt(df, i);
     const Napi::Value val = info[i];
     const CType type = arg_types_[i];
     if (IsNumericCType(type)) {
@@ -706,14 +999,14 @@ CTYPES_NOINLINE bool FFIFunction::TryExtraFrameCall(Napi::Env env,
         continue;
       }
     } else if (type == CType::CTYPES_POINTER) {
-      const auto kind = val.Type();
-      if (kind == napi_null || kind == napi_undefined) {
-        StoreArgument(slot, static_cast<void*>(nullptr));
-        continue;
-      }
-      if (kind == napi_bigint) {
-        StoreArgument(slot, reinterpret_cast<void*>(AddressFromBigInt(val)));
-        continue;
+      if constexpr (!Entry) {
+        void* ptr = nullptr;
+        bool memory = false;
+        if (ResolveHintedPointer(val, pointer_hints_[i], ptr, memory)) [[likely]] {
+          StoreArgument(slot, ptr);
+          memory_args |= memory ? 1u << i : 0u;
+          continue;
+        }
       }
     }
     return false;
@@ -740,11 +1033,11 @@ CTYPES_NOINLINE bool FFIFunction::TryExtraFrameCall(Napi::Env env,
       if (!napi_fast::TryDouble(info[i], number) || !TryExactInt(number, value)) {
         return false;
       }
-      StoreArgument(mru->frame.At(frame_words.data(), i), value);
+      StoreArgument(mru->sig.DirectAt(df, i), value);
     }
   } else {
     for (size_t i = expected_argc; i < argc; i++) {
-      uint8_t* const slot = mru->frame.At(frame_words.data(), i);
+      uint8_t* const slot = mru->sig.DirectAt(df, i);
       const Napi::Value val = info[i];
       // Tipo dichiarato dal wrapper JS: uguale a quello della firma in cache.
       if (const CType declared = typed.At(i - expected_argc); declared != CType::CTYPES_VOID) {
@@ -770,13 +1063,17 @@ CTYPES_NOINLINE bool FFIFunction::TryExtraFrameCall(Napi::Env env,
       return false;
     }
   }
+  const uint64_t epoch = CallbackEpoch();
   const CTypesAddon::ScopelessCallbacks scopeless(addon_);
   alignas(8) std::array<std::byte, 8> out{};
   const SavedErrorState saved_errors = SwapInErrorState();
   ForeignFault fault;
-  InvokeForeign(fault, mru->frame.invoker, fn_ptr_, frame_words.data(), out.data());
+  InvokeForeign(fault, abi::aot::DirectFrameInvoker{}, &mru->sig, &df, fn_ptr_, out.data());
   CaptureErrorState(saved_errors);
   ThrowIfForeignFault(env, fault);
+  if (CallbackEpoch() != epoch && memory_args != 0) [[unlikely]] {
+    ThrowIfArgumentDetached(info, memory_args);
+  }
   result = ReturnScalar(env, return_type_, out.data());
   if constexpr (HasErrcheck) {
     if (errcheck != nullptr) [[unlikely]] {
@@ -861,12 +1158,12 @@ bool FFIFunction::SimpleCall(const Args& info,
   // dall'errcheck. La memoria resta valida fino al prossimo uso dello scratch.
   uint32_t long_strings = 0;
   size_t heap_offset = 0;
-  // Chiamata a registri: ogni argomento è convertito direttamente nella sua
-  // parola del frame (registro o slot di stack), senza slot intermedi.
-  const bool use_frame = abi_plan_.fixed == nullptr && abi_plan_.frame.invoker != nullptr && num_extra == 0;
-  alignas(16) std::array<abi::frame::Word, abi::frame::kWords> frame_words;
+  // Scrittura diretta nel frame AOT: ogni argomento è convertito direttamente
+  // nella sua posizione (registro o slot di stack), senza slot intermedi.
+  const bool use_frame = abi_plan_.fixed == nullptr && sig_.CanDirectFrame() && num_extra == 0;
+  abi::aot::DirectAotFrame df;
   if (use_frame) {
-    abi_plan_.frame.Clear(frame_words.data());
+    abi::aot::InitDirectFrame(sig_, df);
   }
   // Argomenti che sono memoria JS (bit i): dopo un callback JS durante la
   // chiamata solo questi possono essere stati staccati.
@@ -874,8 +1171,7 @@ bool FFIFunction::SimpleCall(const Args& info,
   uint32_t memory_args = 0;
 
   for (size_t i = 0; i < argc; i++) {
-    uint8_t* slot = use_frame ? abi_plan_.frame.At(frame_words.data(), i)
-                              : reinterpret_cast<uint8_t*>(slots.data()) + i * ARG_SLOT_SIZE;
+    uint8_t* slot = use_frame ? sig_.DirectAt(df, i) : reinterpret_cast<uint8_t*>(slots.data()) + i * ARG_SLOT_SIZE;
     values[i] = slot;
     Napi::Value val = info[i];
     CType type;
@@ -1032,7 +1328,7 @@ bool FFIFunction::SimpleCall(const Args& info,
       // solo stringhe, null e undefined: lì vale solo il suggerimento null.
       PointerHint& hint = pointer_hints_[i];
       if (hint != PointerHint::kNone && (!Entry || hint == PointerHint::kNullish)) {
-        if (bool memory = false; HintedPointer(val, hint, ptr, memory)) {
+        if (bool memory = false; HintedPointer(val, type, hint, ptr, memory)) {
           memory_args |= memory ? 1u << i : 0u;
           memcpy(slot, &ptr, sizeof(ptr));
           continue;
@@ -1160,19 +1456,19 @@ bool FFIFunction::SimpleCall(const Args& info,
     if (cache_entry == nullptr && abi_plan_.fixed) [[likely]] {
       abi_plan_.fixed(fn_ptr_, values.data(), return_value);
     } else if (use_frame) {
-      abi_plan_.frame.invoker(fn_ptr_, frame_words.data(), return_value);
-    } else if (cache_entry != nullptr && cache_entry->frame.invoker != nullptr) {
-      // Firma con argomenti dedotti: gli slot (parole intere, vedi
-      // StoreArgument) al loro posto nel frame.
-      cache_entry->frame.Clear(frame_words.data());
+      abi::aot::InvokeDirectFrame(sig_, df, fn_ptr_, return_value);
+    } else if (cache_entry != nullptr && cache_entry->sig.CanDirectFrame()) {
+      // Firma con argomenti dedotti: gli slot (parole intere da 8 byte, vedi
+      // StoreArgument) al loro posto nel frame AOT.
+      abi::aot::InitDirectFrame(cache_entry->sig, df);
       for (size_t i = 0; i < argc; i++) {
-        memcpy(cache_entry->frame.At(frame_words.data(), i), values[i], sizeof(abi::frame::Word));
+        memcpy(cache_entry->sig.DirectAt(df, i), values[i], sizeof(uint64_t));
       }
-      cache_entry->frame.invoker(fn_ptr_, frame_words.data(), return_value);
+      abi::aot::InvokeDirectFrame(cache_entry->sig, df, fn_ptr_, return_value);
     } else if (cache_entry != nullptr) {
-      InvokeLibffi(*cache_entry, fn_ptr_, return_value, values.data());
+      InvokeAot(*cache_entry, fn_ptr_, return_value, values.data());
     } else {
-      InvokeLibffi(*this, fn_ptr_, return_value, values.data());
+      InvokeAot(*this, fn_ptr_, return_value, values.data());
     }
   });
   CaptureErrorState(saved_errors);
@@ -1221,7 +1517,7 @@ bool FFIFunction::SimpleCall(const Args& info,
 }
 
 template <size_t Count>
-napi_value FFIFunction::MixedEntry(napi_env env, napi_callback_info info) {
+CTYPES_NOINLINE napi_value FFIFunction::MixedEntrySlow(napi_env env, napi_callback_info info) noexcept {
   return GuardNapiCall(env, [&]() -> napi_value {
     // Count == 0: ingresso condiviso per le firme con un ultimo gruppo parziale.
     constexpr size_t capacity = Count == 0 ? 16 : Count;
@@ -1237,8 +1533,8 @@ napi_value FFIFunction::MixedEntry(napi_env env, napi_callback_info info) {
     bool needs_js = false;
     if (argc == expected && !self->entry_defer_ && self->call_depth_ == 0 && self->errcheck_callback_.IsEmpty()) {
       const LibraryCallScope scope(self->library_, env);
-      alignas(16) std::array<abi::frame::Word, abi::frame::kWords> words;
-      self->abi_plan_.frame.Clear(words.data());
+      abi::aot::DirectAotFrame df;
+      abi::aot::InitDirectFrame(self->sig_, df);
       const auto convert = [&]<CType T>(size_t i) {
         Napi::Value val(env, args[i]);
         double number;
@@ -1246,15 +1542,14 @@ napi_value FFIFunction::MixedEntry(napi_env env, napi_callback_info info) {
           const auto kind = val.Type();
           if (kind == napi_bigint) {
             bool lossless;
-            MarshalIntegerBits(val.As<Napi::BigInt>().Uint64Value(&lossless), T,
-                               self->abi_plan_.frame.At(words.data(), i));
+            MarshalIntegerBits(val.As<Napi::BigInt>().Uint64Value(&lossless), T, self->sig_.DirectAt(df, i));
             return true;
           }
           needs_js = kind == napi_object || kind == napi_function;
           return false;
         }
         try {
-          MarshalNumber(val, number, T, self->abi_plan_.frame.At(words.data(), i));
+          MarshalNumber(val, number, T, self->sig_.DirectAt(df, i));
         } catch (const Napi::Error& e) {
           throw ArgumentErrorFor(env, i, e);
         }
@@ -1277,10 +1572,10 @@ napi_value FFIFunction::MixedEntry(napi_env env, napi_callback_info info) {
       if (complete) {
         const CountScope depth(&self->call_depth_);
         const CTypesAddon::ScopelessCallbacks callbacks(self->addon_);
-        alignas(16) std::array<std::byte, kMaxSimpleStructReturn> out{};
+        alignas(8) std::array<std::byte, 8> out{};
         const auto saved = self->SwapInErrorState();
         ForeignFault fault;
-        InvokeForeign(fault, self->abi_plan_.frame.invoker, self->fn_ptr_, words.data(), out.data());
+        InvokeForeign(fault, abi::aot::DirectFrameInvoker{}, &self->sig_, &df, self->fn_ptr_, out.data());
         self->CaptureErrorState(saved);
         ThrowIfForeignFault(Napi::Env(env), fault);
         if (self->return_type_ == CType::CTYPES_INT64) {
@@ -1300,8 +1595,90 @@ napi_value FFIFunction::MixedEntry(napi_env env, napi_callback_info info) {
   });
 }
 
+template <size_t Count>
+napi_value FFIFunction::MixedEntry(napi_env env, napi_callback_info info) noexcept {
+  constexpr size_t capacity = Count == 0 ? 16 : Count;
+  std::array<napi_value, capacity> args;
+  size_t argc = 0;
+  void* data = nullptr;
+  if (!napi_fast::TryGetArguments(env, info, args, argc, data)) [[unlikely]] {
+    return MixedEntrySlow<Count>(env, info);
+  }
+  auto* const self = static_cast<FFIFunction*>(data);
+  const size_t expected = Count == 0 ? self->arg_types_.size() : Count;
+  Library* const lib = self->library_;
+  if (argc != expected || self->entry_defer_ || self->call_depth_ != 0 || !self->errcheck_callback_.IsEmpty() ||
+      self->capture_last_error_ || self->capture_errno_ || (lib != nullptr && !lib->IsLoaded())) [[unlikely]] {
+    return MixedEntrySlow<Count>(env, info);
+  }
+  abi::aot::DirectAotFrame df;
+  abi::aot::InitDirectFrame(self->sig_, df);
+  const size_t full = expected - expected % 4;
+  for (size_t i = 0; i < full; i += 4) {
+    if (!TryStoreNarrowNumber<int8_t>(env, args[i], MixedDirectSlot<Count>(self->sig_, df, i)) ||
+        !TryStoreNarrowNumber<uint8_t>(env, args[i + 1], MixedDirectSlot<Count>(self->sig_, df, i + 1)) ||
+        !TryStoreNarrowNumber<int16_t>(env, args[i + 2], MixedDirectSlot<Count>(self->sig_, df, i + 2)) ||
+        !TryStoreNarrowNumber<uint16_t>(env, args[i + 3], MixedDirectSlot<Count>(self->sig_, df, i + 3))) [[unlikely]] {
+      return MixedEntrySlow<Count>(env, info);
+    }
+  }
+  if constexpr (Count == 0) {
+    if (!TryStoreNarrowNumber<int8_t>(env, args[full], self->sig_.DirectAt(df, full)) ||
+        (expected - full >= 2 &&
+         !TryStoreNarrowNumber<uint8_t>(env, args[full + 1], self->sig_.DirectAt(df, full + 1))) ||
+        (expected - full >= 3 &&
+         !TryStoreNarrowNumber<int16_t>(env, args[full + 2], self->sig_.DirectAt(df, full + 2)))) [[unlikely]] {
+      return MixedEntrySlow<Count>(env, info);
+    }
+  }
+  CTypesAddon* const addon = self->addon_;
+  uint32_t saved_budget = 0;
+  if (lib != nullptr) {
+    lib->BeginCall();
+  }
+  self->call_depth_ = 1;
+  if (addon != nullptr) [[likely]] {
+    saved_budget = addon->EnterScopelessCallbacks();
+#ifdef _WIN32
+    StoreSystemLastError(addon->system_last_error);
+#endif
+  }
+  const auto leave = [&]() CTYPES_INLINE_LAMBDA {
+    if (addon != nullptr) [[likely]] {
+#ifdef _WIN32
+      addon->system_last_error = LoadSystemLastError();
+#endif
+      addon->LeaveScopelessCallbacks(saved_budget);
+    }
+    self->call_depth_ = 0;
+    if (lib != nullptr) {
+      lib->EndCall();
+    }
+  };
+  int64_t out = 0;
+#if defined(_WIN32) && defined(_MSC_VER)
+  ForeignFault fault;
+  __try {
+    abi::aot::InvokeDirectFrame(self->sig_, df, self->fn_ptr_, &out);
+  } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+    if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+      _resetstkoflw();
+    }
+    leave();
+    return RaiseForeignFault(env, fault);
+  }
+#else
+  abi::aot::InvokeDirectFrame(self->sig_, df, self->fn_ptr_, &out);
+#endif
+  leave();
+  if (self->return_type_ == CType::CTYPES_INT64) {
+    return napi_fast::RawInt64BigInt(env, out);
+  }
+  return napi_fast::RawInt32(env, LoadReturnValue<int32_t>(&out));
+}
+
 template <typename R>
-napi_value FFIFunction::CoreDirectEntry(napi_env env, napi_callback_info info) {
+CTYPES_NOINLINE napi_value FFIFunction::CoreDirectEntrySlow(napi_env env, napi_callback_info info) noexcept {
   return GuardNapiCall(env, [&]() -> napi_value {
     std::array<napi_value, abi::kMaxDirectArgs> args;
     size_t argc = 0;
@@ -1419,6 +1796,98 @@ napi_value FFIFunction::CoreDirectEntry(napi_env env, napi_callback_info info) {
   });
 }
 
+template <typename R>
+napi_value FFIFunction::CoreDirectEntry(napi_env env, napi_callback_info info) noexcept {
+  if constexpr (std::same_as<R, StructReturn>) {
+    return CoreDirectEntrySlow<R>(env, info);
+  } else {
+    std::array<napi_value, abi::kMaxDirectArgs> args;
+    size_t argc = 0;
+    void* data = nullptr;
+    if (!napi_fast::TryGetArguments(env, info, args, argc, data)) [[unlikely]] {
+      return CoreDirectEntrySlow<R>(env, info);
+    }
+    auto* const self = static_cast<FFIFunction*>(data);
+    const size_t expected = self->arg_types_.size();
+    Library* const lib = self->library_;
+    if (argc != expected || self->entry_defer_ || self->call_depth_ != 0 || !self->errcheck_callback_.IsEmpty() ||
+        self->capture_last_error_ || self->capture_errno_ || (lib != nullptr && !lib->IsLoaded())) [[unlikely]] {
+      return CoreDirectEntrySlow<R>(env, info);
+    }
+    alignas(16) std::array<uint64_t, abi::kMaxDirectArgs> slots;
+    std::array<void*, abi::kMaxDirectArgs> ptrs;
+    for (size_t i = 0; i < expected; i++) {
+      uint8_t* const slot = reinterpret_cast<uint8_t*>(&slots[i]);
+      ptrs[i] = slot;
+      double number = 0;
+      if (!napi_fast::TryRawDouble(env, args[i], number)) [[unlikely]] {
+        return CoreDirectEntrySlow<R>(env, info);
+      }
+      const CType type = self->arg_types_[i];
+      if (type == CType::CTYPES_DOUBLE) {
+        StoreArgument(slot, number);
+      } else if (type == CType::CTYPES_FLOAT) {
+        StoreArgument(slot, static_cast<float>(number));
+      } else {
+        int32_t v = 0;
+        if (!TryExactInt(number, v)) [[unlikely]] {
+          return CoreDirectEntrySlow<R>(env, info);
+        }
+        StoreArgument(slot, v);
+      }
+    }
+    CTypesAddon* const addon = self->addon_;
+    uint32_t saved_budget = 0;
+    if (lib != nullptr) {
+      lib->BeginCall();
+    }
+    self->call_depth_ = 1;
+    if (addon != nullptr) [[likely]] {
+      saved_budget = addon->EnterScopelessCallbacks();
+#ifdef _WIN32
+      StoreSystemLastError(addon->system_last_error);
+#endif
+    }
+    const auto leave = [&]() CTYPES_INLINE_LAMBDA {
+      if (addon != nullptr) [[likely]] {
+#ifdef _WIN32
+        addon->system_last_error = LoadSystemLastError();
+#endif
+        addon->LeaveScopelessCallbacks(saved_budget);
+      }
+      self->call_depth_ = 0;
+      if (lib != nullptr) {
+        lib->EndCall();
+      }
+    };
+    uint64_t out = 0;
+#if defined(_WIN32) && defined(_MSC_VER)
+    ForeignFault fault;
+    __try {
+      self->abi_plan_.fixed(self->fn_ptr_, ptrs.data(), &out);
+    } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+      if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+        _resetstkoflw();
+      }
+      leave();
+      return RaiseForeignFault(env, fault);
+    }
+#else
+    self->abi_plan_.fixed(self->fn_ptr_, ptrs.data(), &out);
+#endif
+    leave();
+    if constexpr (std::is_void_v<R>) {
+      return napi_fast::RawUndefined(env);
+    } else if constexpr (std::floating_point<R>) {
+      return napi_fast::RawDouble(env, static_cast<double>(LoadReturnValue<R>(&out)));
+    } else if constexpr (std::same_as<R, int32_t>) {
+      return napi_fast::RawInt32(env, LoadReturnValue<int32_t>(&out));
+    } else {
+      return RawReturnScalar(env, self->return_type_, &out);
+    }
+  }
+}
+
 template <size_t Capacity>
 napi_value FFIFunction::AllInt32Entry(napi_env env, napi_callback_info info) {
   return GuardNapiCall(env, [&]() -> napi_value {
@@ -1434,19 +1903,19 @@ napi_value FFIFunction::AllInt32Entry(napi_env env, napi_callback_info info) {
     if (argc == expected && !self->entry_defer_ && self->call_depth_ == 0 && self->errcheck_callback_.IsEmpty())
       [[likely]] {
       const LibraryCallScope scope(self->library_, env);
-      alignas(16) std::array<abi::frame::Word, abi::frame::kWords> words;
-      self->abi_plan_.frame.Clear(words.data());
+      abi::aot::DirectAotFrame df;
+      abi::aot::InitDirectFrame(self->sig_, df);
       bool complete = true;
       for (size_t i = 0; i < expected; i++) {
         const Napi::Value val(env, args[i]);
         double number;
         if (napi_fast::TryDouble(val, number)) [[likely]] {
           if (int32_t v; TryExactInt(number, v)) [[likely]] {
-            StoreArgument(self->abi_plan_.frame.At(words.data(), i), v);
+            StoreArgument(self->sig_.DirectAt(df, i), v);
             continue;
           }
           try {
-            StoreArgument(self->abi_plan_.frame.At(words.data(), i), Int32FromNumber(val, number));
+            StoreArgument(self->sig_.DirectAt(df, i), Int32FromNumber(val, number));
           } catch (const Napi::Error& e) {
             throw ArgumentErrorFor(env, i, e);
           }
@@ -1454,11 +1923,10 @@ napi_value FFIFunction::AllInt32Entry(napi_env env, napi_callback_info info) {
           const auto kind = val.Type();
           if (kind == napi_bigint) {
             bool lossless;
-            StoreArgument(self->abi_plan_.frame.At(words.data(), i),
+            StoreArgument(self->sig_.DirectAt(df, i),
                           static_cast<int32_t>(val.As<Napi::BigInt>().Uint64Value(&lossless)));
           } else if (kind == napi_boolean) {
-            StoreArgument(self->abi_plan_.frame.At(words.data(), i),
-                          static_cast<int32_t>(val.As<Napi::Boolean>().Value() ? 1 : 0));
+            StoreArgument(self->sig_.DirectAt(df, i), static_cast<int32_t>(val.As<Napi::Boolean>().Value() ? 1 : 0));
           } else {
             needs_js = kind == napi_object || kind == napi_function;
             complete = false;
@@ -1472,7 +1940,7 @@ napi_value FFIFunction::AllInt32Entry(napi_env env, napi_callback_info info) {
         alignas(8) std::array<std::byte, 8> out{};
         const auto saved = self->SwapInErrorState();
         ForeignFault fault;
-        InvokeForeign(fault, self->abi_plan_.frame.invoker, self->fn_ptr_, words.data(), out.data());
+        InvokeForeign(fault, abi::aot::DirectFrameInvoker{}, &self->sig_, &df, self->fn_ptr_, out.data());
         self->CaptureErrorState(saved);
         ThrowIfForeignFault(Napi::Env(env), fault);
         return ReturnScalar(env, self->return_type_, out.data());
@@ -1502,12 +1970,12 @@ napi_value FFIFunction::ScalarFrameEntry(napi_env env, napi_callback_info info) 
     if (argc == expected && !self->entry_defer_ && self->call_depth_ == 0 && self->errcheck_callback_.IsEmpty())
       [[likely]] {
       const LibraryCallScope scope(self->library_, env);
-      alignas(16) std::array<abi::frame::Word, abi::frame::kWords> words;
-      self->abi_plan_.frame.Clear(words.data());
+      abi::aot::DirectAotFrame df;
+      abi::aot::InitDirectFrame(self->sig_, df);
       const CType* const types = self->arg_types_.data();
       bool complete = true;
       for (size_t i = 0; i < expected; i++) {
-        uint8_t* const slot = self->abi_plan_.frame.At(words.data(), i);
+        uint8_t* const slot = self->sig_.DirectAt(df, i);
         const Napi::Value val(env, args[i]);
         const CType type = types[i];
         double number;
@@ -1566,7 +2034,7 @@ napi_value FFIFunction::ScalarFrameEntry(napi_env env, napi_callback_info info) 
         alignas(8) std::array<std::byte, 8> out{};
         const auto saved = self->SwapInErrorState();
         ForeignFault fault;
-        InvokeForeign(fault, self->abi_plan_.frame.invoker, self->fn_ptr_, words.data(), out.data());
+        InvokeForeign(fault, abi::aot::DirectFrameInvoker{}, &self->sig_, &df, self->fn_ptr_, out.data());
         self->CaptureErrorState(saved);
         ThrowIfForeignFault(Napi::Env(env), fault);
         return ReturnScalar(env, self->return_type_, out.data());
@@ -1787,9 +2255,7 @@ napi_value FFIFunction::UnaryStructCall(napi_env env, napi_callback_info info) {
   });
 }
 
-// Percorso diretto per firme da 2-4 argomenti con puntatori e interi (es. memset,
-// memcpy, memcmp, qsort): scrive direttamente nel frame evitando lo stack di SimpleCall.
-napi_value FFIFunction::DirectPointerCall(napi_env env, napi_callback_info info) {
+CTYPES_NOINLINE napi_value FFIFunction::DirectPointerCallSlow(napi_env env, napi_callback_info info) noexcept {
   return GuardNapiCall(env, [&]() -> napi_value {
     std::array<napi_value, 4> args;
     size_t argc = 0;
@@ -1798,106 +2264,152 @@ napi_value FFIFunction::DirectPointerCall(napi_env env, napi_callback_info info)
       return nullptr;
     }
     auto* self = static_cast<FFIFunction*>(data);
-    // I tipi degli argomenti extra (_setTypedExtras, _setStructExtras) valgono
-    // per questa chiamata: presi sempre, anche sul percorso diretto, così non
-    // restano in attesa per la chiamata successiva.
     std::unique_ptr<StructExtras> structs;
     const TypedExtras typed = self->TakeTypedExtras(structs, argc);
-    const size_t expected = self->arg_types_.size();
-    if (argc == expected && self->simple_call_ && self->call_depth_ == 0 && self->errcheck_callback_.IsEmpty())
-      [[likely]] {
-      const LibraryCallScope scope(self->library_, env);
-      alignas(16) std::array<abi::frame::Word, abi::frame::kWords> words;
-      self->abi_plan_.frame.Clear(words.data());
-      uint32_t memory_args = 0;
-      bool complete = true;
-      for (size_t i = 0; i < expected; i++) {
-        uint8_t* slot = self->abi_plan_.frame.At(words.data(), i);
-        const Napi::Value val(env, args[i]);
-        switch (self->arg_types_[i]) {
-          case CType::CTYPES_POINTER: {
-            void* ptr = nullptr;
-            bool memory = false;
-            if (ResolveHintedPointer(val, self->pointer_hints_[i], ptr, memory)) {
-              StoreArgument(slot, ptr);
-              if (memory) {
-                memory_args |= 1u << i;
-              }
-            } else {
-              complete = false;
-            }
-            break;
-          }
-          case CType::CTYPES_INT32:
-            if (double d; napi_fast::TryDouble(val, d)) [[likely]] {
-              if (int32_t v; TryExactInt(d, v)) [[likely]] {
-                StoreArgument(slot, v);
-                break;
-              }
-            }
-            complete = false;
-            break;
-          case CType::CTYPES_UINT32:
-            if (double d; napi_fast::TryDouble(val, d)) [[likely]] {
-              if (uint32_t v; TryExactInt(d, v)) [[likely]] {
-                StoreArgument(slot, v);
-                break;
-              }
-            }
-            complete = false;
-            break;
-          case CType::CTYPES_INT64:
-          case CType::CTYPES_SSIZE_T:
-            if (double d; napi_fast::TryDouble(val, d)) [[likely]] {
-              if (int64_t v; TryExactInt(d, v)) [[likely]] {
-                StoreArgument(slot, v);
-                break;
-              }
-            } else if (uint64_t bits; napi_fast::TryBigIntWord(val, bits)) {
-              StoreArgument(slot, static_cast<int64_t>(bits));
-              break;
-            }
-            complete = false;
-            break;
-          case CType::CTYPES_UINT64:
-          case CType::CTYPES_SIZE_T:
-            if (double d; napi_fast::TryDouble(val, d)) [[likely]] {
-              if (uint64_t v; TryExactInt(d, v)) [[likely]] {
-                StoreArgument(slot, v);
-                break;
-              }
-            } else if (uint64_t bits; napi_fast::TryBigIntWord(val, bits)) {
-              StoreArgument(slot, bits);
-              break;
-            }
-            complete = false;
-            break;
-          default:
-            complete = false;
-            break;
-        }
-        if (!complete) [[unlikely]] {
-          break;
-        }
-      }
-      if (complete) [[likely]] {
-        const CountScope depth(&self->call_depth_);
-        const uint64_t epoch = self->CallbackEpoch();
-        const CTypesAddon::ScopelessCallbacks callbacks(self->addon_);
-        alignas(8) std::array<std::byte, 8> out{};
-        const auto saved = self->SwapInErrorState();
-        ForeignFault fault;
-        InvokeForeign(fault, self->abi_plan_.frame.invoker, self->fn_ptr_, words.data(), out.data());
-        self->CaptureErrorState(saved);
-        ThrowIfForeignFault(Napi::Env(env), fault);
-        if (self->CallbackEpoch() != epoch && memory_args != 0) [[unlikely]] {
-          ThrowIfArgumentDetached(RawArguments{Napi::Env(env), args.data(), argc}, memory_args);
-        }
-        return ReturnScalar(env, self->return_type_, out.data());
-      }
-    }
     return self->PointerCallFallback(env, info, args, argc, typed);
   });
+}
+
+// Percorso diretto per firme da 2-4 argomenti con puntatori e interi (es. memset,
+// memcpy, memcmp, qsort): scrive direttamente nel frame evitando lo stack di SimpleCall.
+napi_value FFIFunction::DirectPointerCall(napi_env env, napi_callback_info info) noexcept {
+  std::array<napi_value, 4> args;
+  size_t argc = 0;
+  void* data = nullptr;
+  if (!napi_fast::TryGetArguments(env, info, args, argc, data)) [[unlikely]] {
+    return DirectPointerCallSlow(env, info);
+  }
+  auto* const self = static_cast<FFIFunction*>(data);
+  if (self->pending_typed_extras_ != 0 || self->pending_struct_extras_ != nullptr ||
+      self->pending_struct_set_ != nullptr) [[unlikely]] {
+    return DirectPointerCallSlow(env, info);
+  }
+  const size_t expected = self->arg_types_.size();
+  Library* const lib = self->library_;
+  if (argc != expected || !self->simple_call_ || self->call_depth_ != 0 || !self->errcheck_callback_.IsEmpty() ||
+      self->capture_last_error_ || self->capture_errno_ || (lib != nullptr && !lib->IsLoaded())) [[unlikely]] {
+    return DirectPointerCallSlow(env, info);
+  }
+  abi::aot::DirectAotFrame df;
+  abi::aot::InitDirectFrame(self->sig_, df);
+  uint32_t memory_args = 0;
+  for (size_t i = 0; i < expected; i++) {
+    uint8_t* const slot = self->sig_.DirectAt(df, i);
+    const napi_value val = args[i];
+    switch (self->arg_types_[i]) {
+      case CType::CTYPES_POINTER: {
+        void* ptr = nullptr;
+        bool memory = false;
+        if (!ResolveRawHintedPointer(env, val, self->pointer_hints_[i], ptr, memory)) [[unlikely]] {
+          return DirectPointerCallSlow(env, info);
+        }
+        StoreArgument(slot, ptr);
+        if (memory) {
+          memory_args |= 1u << i;
+        }
+        break;
+      }
+      case CType::CTYPES_INT32: {
+        double d = 0;
+        int32_t v = 0;
+        if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
+          return DirectPointerCallSlow(env, info);
+        }
+        StoreArgument(slot, v);
+        break;
+      }
+      case CType::CTYPES_UINT32: {
+        double d = 0;
+        uint32_t v = 0;
+        if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
+          return DirectPointerCallSlow(env, info);
+        }
+        StoreArgument(slot, v);
+        break;
+      }
+      case CType::CTYPES_INT64:
+      case CType::CTYPES_SSIZE_T: {
+        double d = 0;
+        int64_t v = 0;
+        if (napi_fast::TryRawDouble(env, val, d)) [[likely]] {
+          if (!TryExactInt(d, v)) [[unlikely]] {
+            return DirectPointerCallSlow(env, info);
+          }
+          StoreArgument(slot, v);
+        } else if (uint64_t bits; napi_fast::TryRawBigIntWord(env, val, bits)) {
+          StoreArgument(slot, static_cast<int64_t>(bits));
+        } else {
+          return DirectPointerCallSlow(env, info);
+        }
+        break;
+      }
+      case CType::CTYPES_UINT64:
+      case CType::CTYPES_SIZE_T: {
+        double d = 0;
+        uint64_t v = 0;
+        if (napi_fast::TryRawDouble(env, val, d)) [[likely]] {
+          if (!TryExactInt(d, v)) [[unlikely]] {
+            return DirectPointerCallSlow(env, info);
+          }
+          StoreArgument(slot, v);
+        } else if (uint64_t bits; napi_fast::TryRawBigIntWord(env, val, bits)) {
+          StoreArgument(slot, bits);
+        } else {
+          return DirectPointerCallSlow(env, info);
+        }
+        break;
+      }
+      default:
+        return DirectPointerCallSlow(env, info);
+    }
+  }
+  CTypesAddon* const addon = self->addon_;
+  const uint64_t epoch = addon != nullptr ? addon->callback_epoch : 0;
+  uint32_t saved_budget = 0;
+  if (lib != nullptr) {
+    lib->BeginCall();
+  }
+  self->call_depth_ = 1;
+  if (addon != nullptr) [[likely]] {
+    saved_budget = addon->EnterScopelessCallbacks();
+#ifdef _WIN32
+    StoreSystemLastError(addon->system_last_error);
+#endif
+  }
+  const auto leave = [&]() CTYPES_INLINE_LAMBDA {
+    if (addon != nullptr) [[likely]] {
+#ifdef _WIN32
+      addon->system_last_error = LoadSystemLastError();
+#endif
+      addon->LeaveScopelessCallbacks(saved_budget);
+    }
+    self->call_depth_ = 0;
+    if (lib != nullptr) {
+      lib->EndCall();
+    }
+  };
+  uint64_t out = 0;
+#if defined(_WIN32) && defined(_MSC_VER)
+  ForeignFault fault;
+  __try {
+    abi::aot::InvokeDirectFrame(self->sig_, df, self->fn_ptr_, &out);
+  } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+    if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+      _resetstkoflw();
+    }
+    leave();
+    return RaiseForeignFault(env, fault);
+  }
+#else
+  abi::aot::InvokeDirectFrame(self->sig_, df, self->fn_ptr_, &out);
+#endif
+  leave();
+  if ((addon != nullptr ? addon->callback_epoch : 0) != epoch && memory_args != 0) [[unlikely]] {
+    if (CheckDetachedRawArguments(env, args.data(), argc, memory_args)) {
+      return nullptr;
+    }
+  }
+  return RawReturnScalar(env, self->return_type_, &out);
 }
 
 napi_value FFIFunction::ExtraPointerCall(napi_env env, napi_callback_info info) {

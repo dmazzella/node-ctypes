@@ -59,7 +59,8 @@ inline int FilterForeignFault(const EXCEPTION_POINTERS* pointers, ForeignFault& 
 // e il risultato torna per valore: nei registri, senza passare dalla memoria
 // del chiamante, che resta libero di tenere i suoi valori nei registri.
 template <typename F, typename... Args>
-CTYPES_NOINLINE std::invoke_result_t<F&, Args...> GuardForeignCall(ForeignFault& fault, F call, Args... args) {
+CTYPES_NOINLINE std::invoke_result_t<F&, Args...> GuardForeignCall(ForeignFault& fault, F call, Args... args) noexcept(
+  std::is_nothrow_invocable_v<F&, Args...>) {
   __try {
     return call(args...);
   } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
@@ -80,7 +81,10 @@ CTYPES_NOINLINE std::invoke_result_t<F&, Args...> GuardForeignCall(ForeignFault&
 // il risultato è un valore vuoto. `call` senza catture con gli operandi in
 // `args`, o un puntatore a funzione, evita la copia delle catture.
 template <typename F, typename... Args>
-CTYPES_ALWAYS_INLINE decltype(auto) InvokeForeign([[maybe_unused]] ForeignFault& fault, F&& call, Args... args) {
+CTYPES_ALWAYS_INLINE decltype(auto) InvokeForeign(
+  [[maybe_unused]] ForeignFault& fault,
+  F&& call,
+  Args... args) noexcept(std::is_nothrow_invocable_v<std::decay_t<F>&, Args...>) {
 #if defined(_WIN32) && defined(_MSC_VER)
   // Catture oltre due parole: per riferimento (std::ref), come prima, invece
   // di copiarle nello stack per il passaggio per valore.

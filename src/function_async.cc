@@ -121,11 +121,11 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
     }
   }
 
-  // Le firme extra hanno un CIF/array di tipi propri, preparati sul thread JS.
-  LibffiAsyncCallState libffi;
+  // Le firme extra hanno una firma AOT propria, preparata sul thread JS.
+  AotAsyncCallState aot;
 
   if (is_variadic) {
-    if (!PrepareAsyncFFI(env, argc, extra_types, extra_structs, libffi)) {
+    if (!PrepareAsyncFFI(env, argc, extra_types, extra_structs, aot)) {
       return nullptr;
     }
   } else if (!abi_plan_.fixed && !PrepareFFI(env)) {
@@ -336,7 +336,7 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
     env, this, is_variadic ? nullptr : abi_plan_.fixed, fn_ptr_, return_type_, return_struct_info_, return_array_info_,
     argc, std::span(inline_arg_storage).first(inline_copy_bytes), std::move(heap_arg_storage),
     std::move(async_string_buffer), std::move(string_fixups), std::move(wstring_fixups), std::move(buffer_refs),
-    checked_refs, std::move(libffi), std::move(large_arg_buffers), std::move(large_arg_indices), inline_large_arg_index,
+    checked_refs, std::move(aot), std::move(large_arg_buffers), std::move(large_arg_indices), inline_large_arg_index,
     errcheck, info.HasResultHandler(), use_cached_result_handler);
 }
 
@@ -417,14 +417,14 @@ FFIFunction::PreparedCall::PreparedCall(Napi::Env env,
                                         std::vector<std::pair<size_t, size_t>>&& wstring_fixups,
                                         std::vector<Napi::ObjectReference>&& buffer_refs,
                                         size_t checked_refs,
-                                        LibffiAsyncCallState&& libffi,
+                                        AotAsyncCallState&& aot,
                                         std::vector<std::vector<uint8_t>>&& large_arg_buffers,
                                         std::vector<size_t>&& large_arg_indices,
                                         uint8_t inline_large_arg_index,
                                         const Napi::Function* errcheck,
                                         bool result_handler,
                                         bool use_cached_result_handler)
-  : LibffiAsyncCallState(std::move(libffi)),
+  : AotAsyncCallState(std::move(aot)),
     ffi_function_(parent),
     invoker_(invoker),
     fn_ptr_(fn_ptr),
@@ -557,7 +557,7 @@ void FFIFunction::PreparedCall::Run(bool measure_duration) noexcept {
       if (invoker_) {
         invoker_(fn_ptr_, args, return_ptr_);
       } else {
-        InvokeLibffi(*this, fn_ptr_, return_ptr_, args);
+        InvokeAot(*this, fn_ptr_, return_ptr_, args);
       }
     });
     // Snapshot su questo thread, subito dopo la chiamata (come CaptureErrorState).

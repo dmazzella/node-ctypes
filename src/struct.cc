@@ -97,7 +97,6 @@ Napi::Value StructType::AddField(const Napi::CallbackInfo& info) {
   } else {
     struct_info_->AddField(name, spec.type, spec.struct_info, is_anonymous);
   }
-  struct_info_->CalculateLayout();
 
   return info.This();
 }

@@ -169,6 +169,32 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       assert.strictEqual(sum({ x: 3, y: 4 }), 7);
     });
 
+    it("uses own-property semantics on Proxy inputs regardless of has trap", async function () {
+      const Point = ctypes.struct({ x: c_int32, y: c_int32 });
+      const sum = lib.func("fixture_point_sum", c_int32, [Point]);
+      const hidingHas = new Proxy(
+        { x: 7, y: 8 },
+        {
+          has(target, key) {
+            return key !== "x" && Reflect.has(target, key);
+          },
+        },
+      );
+      assert.strictEqual(sum(hidingHas), 15);
+      assert.strictEqual(await sum.callAsync(hidingHas), 15);
+      const created = Point.create(hidingHas);
+      assert.deepStrictEqual([created.x, created.y], [7, 8]);
+
+      const inherited = Object.assign(Object.create({ x: 99 }), { y: 8 });
+      const claimingHas = new Proxy(inherited, {
+        has() {
+          return true;
+        },
+      });
+      assert.strictEqual(sum(claimingHas), 8);
+      assert.strictEqual(await sum.callAsync(claimingHas), 8);
+    });
+
     it("preserves field access order, custom setters and reentrant initialization", function () {
       const Point = ctypes.struct({ x: c_int32, y: c_int32 });
       const sum = lib.func("fixture_point_sum", c_int32, [Point]);
@@ -834,6 +860,24 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
   });
 
   describe("per-call native state", function () {
+    it("numeric pointer hints preserve the declared pointer type in argument errors", function () {
+      const raw = new ctypes.Library(FIXTURE);
+      try {
+        for (const [type, name] of [
+          [ctypes.CType.POINTER, "c_void_p"],
+          [ctypes.CType.STRING, "c_char_p"],
+        ]) {
+          const address = raw.func("fixture_address", ctypes.CType.SIZE_T, [type]);
+          const error = { name: "ArgumentError", message: `argument 1: TypeError: 'float' object cannot be interpreted as ctypes.${name}` };
+          assert.throws(() => address.call(0.5), error);
+          assert.strictEqual(address.call(0), 0n);
+          assert.throws(() => address.call(0.5), error);
+        }
+      } finally {
+        raw.close();
+      }
+    });
+
     it("extra argument types set for a call with another argument count do not reach the next call", function () {
       const raw = new ctypes.Library(FIXTURE);
       try {

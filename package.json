@@ -1,7 +1,7 @@
 {
   "name": "node-ctypes",
-  "version": "2.16.4",
-  "description": "Python ctypes-like FFI for Node.js using libffi",
+  "version": "2.17.0",
+  "description": "Python ctypes-like FFI for Node.js",
   "author": "Damiano Mazzella",
   "license": "MIT",
   "repository": {
@@ -16,7 +16,7 @@
     "ffi",
     "ctypes",
     "native",
-    "libffi"
+    "addon"
   ],
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -30,11 +30,11 @@
     "build:test-fixture": "cmake-js compile --target ctypes_test_fixture",
     "rebuild": "cmake-js rebuild --target ctypes",
     "clean": "cmake-js clean",
-    "generate-ffi-headers": "node third-party/libffi_cmake/generate-headers.js",
     "format": "npm run format:cpp && npm run format:js",
-    "format:cpp": "clang-format -i --style=file src/*.cc src/*.h",
+    "format:cpp": "clang-format -i --style=file src/*.cc src/*.h deps/aotffi/include/aotffi/*.h deps/aotffi/src/*.cc deps/aotffi/tests/*.h deps/aotffi/tests/*.c deps/aotffi/tests/*.cc",
     "format:js": "npx prettier --write \"lib/**/*.js\"",
-    "format:check": "clang-format --dry-run -Werror --style=file src/*.cc src/*.h && npx prettier --check \"lib/**/*.js\"",
+    "format:check": "clang-format --dry-run -Werror --style=file src/*.cc src/*.h deps/aotffi/include/aotffi/*.h deps/aotffi/src/*.cc deps/aotffi/tests/*.h deps/aotffi/tests/*.c deps/aotffi/tests/*.cc && npx prettier --check \"lib/**/*.js\"",
+    "test:aotffi": "cmake -S deps/aotffi -B build-aotffi && cmake --build build-aotffi --config Release && ctest --test-dir build-aotffi -C Release --output-on-failure",
     "test:types": "tsc -p tests/types/tsconfig.json",
     "bench:koffi": "node tests/benchmarks/benchmark_koffi.js",
     "bench:ffi": "node --experimental-ffi tests/benchmarks/benchmark_node_ffi.js",

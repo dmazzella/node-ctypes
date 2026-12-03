@@ -19,9 +19,6 @@ template <typename Layout, typename LayoutPtr>
   CallPlan plan;
   if (default_abi && sizeof(void*) == 8 && std::endian::native == std::endian::little) {
     plan.fixed = direct::Select(result, args, return_layout, arg_layouts);
-    if (!plan.fixed) {
-      plan.frame.Prepare(result, args);
-    }
   }
   return plan;
 }

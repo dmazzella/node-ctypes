@@ -43,7 +43,7 @@ arguments a `TypeError` (`function takes exactly 1 argument (N given)`). Pass
 an HRESULT-style code signed: `set_last_error(0x80070005 | 0)`.
 
 The snapshot is captured in native code immediately after the native call,
-whether direct or through libffi, before any other JS can clobber it.
+whether direct or through the AOT trampoline, before any other JS can clobber it.
 
 `GetLastError()` / `SetLastError(v)` read and write the **system** value of the
 calling thread (kernel32), as `ctypes.GetLastError` does. They exist on

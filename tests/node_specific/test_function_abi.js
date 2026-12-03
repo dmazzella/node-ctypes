@@ -359,7 +359,10 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
       ];
     }
     assert.deepEqual([c.sizeof(Bytes24), c.sizeof(Aligned16), c.alignment(Aligned16), c.sizeof(Aligned32), c.alignment(Aligned32)], [24, 16, 16, 32, 16]);
-    const fn = lib.func("fixture_many_large_aligned", c.c_int64, [...Array(9).fill(Bytes24), Aligned16, Bytes24, Aligned16, Aligned16, Bytes24, Aligned32, Aligned16, c.c_int64]);
+    class AlignedMember extends c.Structure {
+      static _fields_ = [["fields", Aligned16]];
+    }
+    const fn = lib.func("fixture_many_large_aligned", c.c_int64, [...Array(9).fill(Bytes24), AlignedMember, Bytes24, AlignedMember, AlignedMember, Bytes24, Aligned32, AlignedMember, c.c_int64]);
     const bs = Array.from({ length: 11 }, (_, k) => Bytes24.create({ values: Array.from({ length: 24 }, (_, j) => (13 * k + 7 * j + 1) & 255) }));
     const as = Array.from({ length: 4 }, (_, k) => new Aligned16(k + 3, 1000 + k * 17));
     const big = new Aligned32(11n, 22n, 33n, 44n);
@@ -372,7 +375,8 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
     }
     for (let i = 0; i < 4; i++) expected += BigInt(i + 12) * (BigInt(as[i].a) * 1000n + BigInt(as[i].b));
     expected += 16n * (big.a + 10n * big.b + 100n * big.c + 1000n * big.d) + 17n * tail;
-    const args = [...bs.slice(0, 9), as[0], bs[9], as[1], as[2], bs[10], big, as[3], tail];
+    const wrapped = as.map((value) => new AlignedMember(value));
+    const args = [...bs.slice(0, 9), wrapped[0], bs[9], wrapped[1], wrapped[2], bs[10], big, wrapped[3], tail];
     assert.equal(fn(...args), expected);
     assert.equal(await fn.callAsync(...args), expected);
   });
@@ -876,5 +880,71 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
     assert.deepEqual([...fn(...args).values], expected);
     for (const result of await Promise.all(Array.from({ length: 8 }, () => fn.callAsync(...args)))) assert.deepEqual([...result.values], expected);
     assert.deepEqual(input.values, [0.25, 1.25, 2.25, 3.25]);
+  });
+
+  it("maintains 16-byte stack alignment on zero-stack and spilled-stack calls", async () => {
+    const zeroStack = lib.func("fixture_stack_align16_zero_stack", c.c_int32, [c.c_int32]);
+    const spilled = lib.func("fixture_stack_align16_spilled", c.c_int64, [...Array(8).fill(c.c_int64), c.c_int32]);
+    assert.equal(zeroStack(20), 43);
+    assert.equal(await zeroStack.callAsync(20), 43);
+    assert.equal(spilled(1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 20), 36n + 43n);
+    assert.equal(await spilled.callAsync(1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 20), 36n + 43n);
+  });
+
+  it("preserves GP registers when 16-byte over-aligned single-field structs have NO_CLASS padding", async () => {
+    const Aligned16Double = c.struct({ d: c.c_double }, { align: 16 });
+    const Aligned16Int = c.struct({ x: c.c_int32 }, { align: 16 });
+    assert.deepEqual([c.sizeof(Aligned16Double), c.alignment(Aligned16Double)], [16, 16]);
+    assert.deepEqual([c.sizeof(Aligned16Int), c.alignment(Aligned16Int)], [16, 16]);
+
+    const afterIntD = lib.func("fixture_aligned16_double_after_int", c.c_double, [c.c_int32, Aligned16Double]);
+    const makeD = lib.func("fixture_aligned16_double_make", Aligned16Double, [c.c_double]);
+    assert.equal(afterIntD(37, { d: 2.5 }), 3702.5);
+    assert.equal(await afterIntD.callAsync(37, { d: 2.5 }), 3702.5);
+    assert.equal(makeD(-12.75).d, -12.75);
+    assert.equal((await makeD.callAsync(-12.75)).d, -12.75);
+
+    const afterIntI = lib.func("fixture_aligned16_int_after_int", c.c_int64, [c.c_int32, Aligned16Int]);
+    const makeI = lib.func("fixture_aligned16_int_make", Aligned16Int, [c.c_int32]);
+    assert.equal(afterIntI(41, { x: 19 }), 41019n);
+    assert.equal(await afterIntI.callAsync(41, { x: 19 }), 41019n);
+    assert.equal(makeI(-777).x, -777);
+    assert.equal((await makeI.callAsync(-777)).x, -777);
+  });
+
+  it("classifies 16-byte aligned single-double unions with tail padding identically to C", async () => {
+    class AlignedUnionClass extends c.Union {
+      static _align_ = 16;
+      static _fields_ = [
+        ["a", c.c_double],
+        ["b", c.c_double],
+      ];
+    }
+    const AlignedUnionDef = c.union({ a: c.c_double, b: c.c_double }, { align: 16 });
+    const refFn = lib.func("fixture_aligned16_union_double_abi_ref", c.c_int64, [c.c_double, c.c_int64, c.c_double]);
+    const expected = refFn(2.5, 7n, 0.239);
+    assert.equal(expected, 964n);
+
+    for (const Type of [AlignedUnionClass, AlignedUnionDef]) {
+      assert.deepEqual([c.sizeof(Type), c.alignment(Type)], [16, 16]);
+      const call = lib.func("fixture_aligned16_union_double_abi", c.c_int64, [Type, c.c_int64, c.c_double]);
+      const make = lib.func("fixture_aligned16_union_double_make", Type, [c.c_double]);
+      const val = typeof Type === "function" ? new Type(2.5) : Type.create({ a: 2.5 });
+      assert.equal(call(val, 7n, 0.239), expected);
+      assert.equal(await call.callAsync(val, 7n, 0.239), expected);
+      assert.equal(make(6.25).a, 6.25);
+      assert.equal((await make.callAsync(6.25)).a, 6.25);
+    }
+  });
+
+  it("aligns outgoing stack frame to 32 bytes for spilled 32-byte over-aligned HFAs", { skip: process.platform === "win32" && "MSVC cannot pass aggregates aligned beyond 16 bytes by value" }, async () => {
+    const OverAligned32Hfa = c.struct({ v: c.array(c.c_double, 4) }, { align: 32 });
+    assert.deepEqual([c.sizeof(OverAligned32Hfa), c.alignment(OverAligned32Hfa)], [32, 32]);
+    const fn = lib.func("fixture_overaligned32_hfa_spilled", c.c_double, [...Array(8).fill(c.c_double), c.c_float, OverAligned32Hfa]);
+    const fpRegs = [1, 2, 3, 4, 5, 6, 7, 8];
+    const hfa = { v: [10, 20, 30, 40] };
+    const expected = 36 + 0.5 + 20 + 60 + 150 + 280;
+    assert.equal(fn(...fpRegs, 0.5, hfa), expected);
+    assert.equal(await fn.callAsync(...fpRegs, 0.5, hfa), expected);
   });
 });

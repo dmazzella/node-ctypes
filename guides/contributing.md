@@ -30,6 +30,7 @@ NODE_CTYPES_NO_EXTERNAL_BUFFERS=1 npm --prefix tests test  # mirrored native mem
 npm --prefix tests run test:parity                    # matched CPython and JS contracts
 npm --prefix tests run test:parity:check              # paired file/case/discovery/style guard
 npm --prefix tests run test:python                    # all Python references
+npm run test:aotffi                                  # standalone C++20/C11 CTest suite for deps/aotffi
 npm run test:types                                   # TypeScript declarations
 npm run docs                                         # TypeDoc API site in docs/
 npm run docs:serve                                   # preview
@@ -38,7 +39,7 @@ npm run docs:serve                                   # preview
 See the [test suite guide](../tests/README.md) for paired-case conventions,
 runtime differences and focused commands.
 
-## Native backends and upstream libffi
+## Native AOT backend and direct C++ invokers
 
 For both structures and unions, [fields.js](../lib/structures/helpers/fields.js)
 resolves field declarations and records natural alignment before packing.
@@ -107,42 +108,51 @@ converted result, public callable and original arguments to the captured
 `errcheck` while any argument owners are still alive. Keep this distinction
 when adding a return type or changing how a call completes.
 
-The maintained outgoing paths are the bounded C++ direct invokers, register-frame
-calls and libffi. Register-frame calls cover eligible scalar and pointer
-signatures (including `c_char_p`) up to 32 arguments on AArch64, x86-64 System V and Win64: each
-argument is converted straight into its register or stack word, and one C++
-signature per ABI passes the whole frame (on Apple ARM64 fixed stack arguments
-are packed by size and natural alignment, and anonymous variadic arguments use
-8-byte aligned stack slots, as the platform ABI requires).
-libffi remains for unsupported aggregate shapes, other calling conventions
-and the remaining cases. `CDLL.func()` and prototype calls return the native
+The maintained outgoing paths have two tiers: bounded C++ direct invokers
+(`call_fixed.h`) and the standalone zero-JIT [`aotffi`](../deps/aotffi/README.md) static library
+(`deps/aotffi/`, linked as `aotffi::aotffi`). For eligible scalar and pointer
+signatures (including `c_char_p`) up to 32 arguments, `CallSignature::direct`
+precomputes each argument's byte offset in `DirectCallFrame` (register or stack
+area) so hot Node-API entries convert straight into the AOT frame and invoke
+`aotffi_call` directly (on Apple ARM64 fixed stack arguments are packed by
+size and natural alignment, and anonymous variadic arguments use 8-byte aligned
+stack slots, as the platform ABI requires).
+The general AOT execution path (`ExecuteCall`) handles arbitrary aggregate shapes,
+`long double`, large stack frames and the remaining cases over the same
+`CallSignature` and `aotffi_call` trampoline. `CDLL.func()` and prototype calls return the native
 function itself when the arguments need no JavaScript conversion (scalars,
 `c_char_p` strings), as Koffi does; objects, `errcheck` and the other
 signatures are forwarded to the JavaScript converters.
-Ordinary and thread-safe callbacks each use a libffi closure, independently of
-the outgoing call path. They share the Node-API bridge; up to 2048 callbacks
+Ordinary and thread-safe callbacks use precompiled static AOT trampolines in `.text`
+(4,096 slots process-wide by default, configurable via `-DCTYPES_MAX_CALLBACKS=<1..65535>` on the addon build or
+`-DAOTFFI_MAX_CALLBACKS=<1..65535>` when building `deps/aotffi` standalone, with Intel CET `endbr64`, ARM BTI `bti c`, Windows Control Flow Guard `/guard:cf`, and zero runtime executable
+memory allocation), independently of the outgoing call path. On Windows the Release
+addon is compiled **and linked** with CFG; packaging checks the final PE guard
+table on both architectures. Each slot tracks in-flight
+native entries lock-free (`SlotRecord`) so callback metadata and pinned state stay valid
+until the last C caller exits `aotffi_cb_dispatch`. They share the Node-API bridge; up to 2048 callbacks
 running inside one synchronous call reuse its handle scope instead of opening
 their own.
 
-The C++20 call headers live directly in `src` and do not depend on Node-API or libffi.
+The Node-API binding headers live in `src/` and link against the self-contained
+`aotffi::aotffi` static library in `deps/aotffi` (which has zero Node-API dependencies
+and its own standalone CTest suite via `npm run test:aotffi`).
 After finalizing the layouts, `FFIFunction` calls [abi::PrepareCall](../src/call_prepare.h)
-once for the declared signature. It selects a fixed invoker first, otherwise a
-register frame when supported; the plan retains no layout pointers. The addon
-still prepares libffi whenever there is no fixed invoker, **even if a frame was
-selected**: the general and asynchronous calls cannot use that frame. Argument
+once for the declared signature to select a fixed C++ invoker when supported;
+the plan retains no layout pointers. Whenever there is no fixed invoker, the addon
+prepares an `aotffi::CallSignature` (which includes `DirectFramePlan` when eligible)
+used by fast frame calls, general synchronous calls and asynchronous workers. Argument
 conversion, buffer ownership, error state and callback delivery stay in the addon.
 
-| Files                                                                                              | Responsibility                                                                              |
-| -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| [call_platform.h](../src/call_platform.h), [c_types.h](../src/c_types.h)                           | Calling conventions, C types, sizes, alignments and ABI return words                        |
-| [call_plan.h](../src/call_plan.h), [call_prepare.h](../src/call_prepare.h)                         | Declared-signature plan and backend selection from finalized layouts                        |
-| [types.h](../src/types.h), [types.cc](../src/types.cc) | JavaScript/native scalar conversion |
-| [call_fixed.h](../src/call_fixed.h)                                                                | Exact fixed-signature C++ invokers                                                          |
-| [call_frame.h](../src/call_frame.h)                                                                | Register-frame calls: argument placement per ABI and one C++ signature per return type       |
-| [libffi_types.cc](../src/libffi_types.cc), [libffi_types.h](../src/libffi_types.h)                 | Primitive mapping and aggregate descriptor factories                                        |
-| [libffi_type_cache.h](../src/libffi_type_cache.h)                                                  | Concrete owned aggregate cache used by layout metadata                                      |
-| [libffi_call.cc](../src/libffi_call.cc), [libffi_call.h](../src/libffi_call.h)                     | Calling conventions, CIFs, reusable plans and worker-owned extra-call interfaces            |
-| [libffi_callback.cc](../src/libffi_callback.cc), [libffi_callback.h](../src/libffi_callback.h)     | Closure preparation, allocation and release                                                 |
+| Files                                                                                              | Responsibility                                                                                              |
+| -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| [deps/aotffi/include/aotffi/](../deps/aotffi/include/aotffi), [deps/aotffi/src/](../deps/aotffi/src) | Standalone `aotffi` C++20 ABI classifier, `CallFrame` / `DirectCallFrame` execution, lock-free callback slot pool and `src/asm/aot_*.{S,asm}` trampolines |
+| [call_platform.h](../src/call_platform.h), [c_types.h](../src/c_types.h)                           | Calling conventions, C types, sizes, alignments and ABI return words                                        |
+| [call_plan.h](../src/call_plan.h), [call_prepare.h](../src/call_prepare.h)                         | Declared-signature `CallPlan` and fixed C++ invoker selection from finalized layouts                        |
+| [types.h](../src/types.h), [types.cc](../src/types.cc)                                             | JavaScript/native scalar conversion                                                                         |
+| [call_fixed.h](../src/call_fixed.h)                                                                | Exact fixed-signature and common-aggregate C++ direct invokers (Tier 1)                                     |
+| [abi_call.cc](../src/abi_call.cc), [abi_call.h](../src/abi_call.h)                                 | Node-API bridge to `aotffi` forward calls, variadic cache and async workers                                 |
+| [abi_callback.cc](../src/abi_callback.cc), [abi_callback.h](../src/abi_callback.h)                 | Node-API bridge to `aotffi` static callback slots (`Callback` and `ThreadSafeCallback`)                     |
 | [function.cc](../src/function.cc), [function.h](../src/function.h)                                 | `FFIFunction` lifecycle, call preparation, error state and general synchronous calls        |
 | [function_marshal.cc](../src/function_marshal.cc), [function_marshal.h](../src/function_marshal.h) | Scalar, pointer, string, aggregate and variadic marshalling helpers and return conversion   |
 | [function_fast.cc](../src/function_fast.cc)                                                        | Hot Node-API entry points (`FastCall`, `FastEntry`, `SimpleCall` and specialized entries)   |
@@ -150,9 +160,10 @@ conversion, buffer ownership, error state and callback delivery stay in the addo
 | [callback.cc](../src/callback.cc), [callback.h](../src/callback.h)                                 | Shared callback JS-thread execution, snapshot pool and main-thread `Callback`               |
 | [callback_threadsafe.cc](../src/callback_threadsafe.cc)                                            | `ThreadSafeCallback`, TSFN delivery, `nativeContext` hooks and `drain()`                    |
 
-CMake discovers native files with `file(GLOB_RECURSE ... CONFIGURE_DEPENDS ...)`.
-The public layouts retain their physical size/alignment; the libffi descriptor
-cache in `layout.h` is intentionally concrete rather than ABI-agnostic.
+CMake discovers native C++ files with `file(GLOB_RECURSE ... CONFIGURE_DEPENDS ...)`
+and selects the matching static assembly trampoline in `src/asm/`.
+The public layouts retain their physical size/alignment without any external FFI
+descriptor cache in `layout.h`.
 Callback snapshot pooling (a native C++ 8 KB `ArrayBuffer` pool for functional
 `struct()`/`union()` callbacks, with `allocSnapshot` and `Buffer::Copy`
 retained for derived scalars, mirror mode, class aggregates, over-aligned
@@ -161,57 +172,34 @@ non-recycling: retained views have independent bytes and identity, and custom
 getters, CPython write validation, mirrored synchronization and Node-API
 ownership are preserved.
 
-**libffi dependency.** The unmodified
-[libffi submodule](https://github.com/libffi/libffi/tree/v3.8.2) is at the
-[v3.8.2](https://github.com/libffi/libffi/releases/tag/v3.8.2) tag. It includes
-the Darwin GP-composite stack-slot
-[fix](https://github.com/libffi/libffi/commit/2472245a3430b9d24f085b7654e896e074bceb82)
-and its [compiler/ABI guard adjustment](https://github.com/libffi/libffi/commit/3365ad8b968a9b742922b6f1188462fe6ce142ec):
-small GP composites use aligned, whole-word stack slots in outgoing calls and
-closures, without widening ctypes buffers or changing scalar/HFA packing.
-This follows the compiler's C ABI rather than reproducing broken padding in
-older libffi builds, including those used by some Python installations.
-3.8.1 also places the pointer to an indirect aggregate (larger than 16 bytes)
-passed after the AArch64 GP registers in an 8-byte, 8-aligned stack slot,
-instead of one aligned like the aggregate
-([GHSA-h52h-3759-xqm4](https://github.com/libffi/libffi/security/advisories/GHSA-h52h-3759-xqm4),
-[libffi/libffi#1057](https://github.com/libffi/libffi/issues/1057)), and fixes
-a use-after-free of the Apple trampoline-table closure allocator past 1024 live
-closures ([GHSA-23hx-9rxv-9qfp](https://github.com/libffi/libffi/security/advisories/GHSA-23hx-9rxv-9qfp)).
-3.8.2 reserves enough AArch64 stack for large by-value structs mixed with
-16-byte-aligned arguments
-([GHSA-wc36-xxj4-cxh5](https://github.com/libffi/libffi/security/advisories/GHSA-wc36-xxj4-cxh5)),
-passes by-value aggregates aligned beyond the stack alignment correctly on
-x86-64, i386, ARM and AArch64
-([GHSA-rwpw-56v4-44r3](https://github.com/libffi/libffi/security/advisories/GHSA-rwpw-56v4-44r3)),
-makes the static-trampoline code table immutable across `fork()`
-([GHSA-7qx4-vhpx-x6qm](https://github.com/libffi/libffi/security/advisories/GHSA-7qx4-vhpx-x6qm))
-and refuses oversized signatures instead of truncating them.
+**AOT ABI invariants.** On Apple ARM64, fixed scalars and HFAs pack to their
+natural alignment on the stack while non-HFA composites up to 16 bytes use
+whole pointer-sized stack slots and anonymous variadic arguments use 8-byte
+aligned stack slots. On Linux ARM64, a small non-HFA composite uses its members'
+alignment for the argument copy: raising only the enclosing type's alignment does
+not add padding before its stack slot. The callback still receives a pointer
+aligned for the declared C type. Indirect aggregates (`> 8 B` or non-power-of-two sizes on
+Win64, `> 16 B` non-HFAs on AArch64) are copied to caller-owned aligned scratch
+memory (honoring over-alignment beyond 16 bytes) and their pointer is placed in
+an 8-byte register or 8-byte-aligned stack slot. Oversized or zero-sized
+by-value aggregate signatures are rejected during signature preparation.
 [test_function_abi.js](../tests/node_specific/test_function_abi.js) checks the
 stack slots on every target.
 
-After changing the submodule revision, run `npm run generate-ffi-headers`,
-rebuild and repeat the ABI/parity tests. Do not patch the vendored libffi
-internals.
-
 **Extra arguments on Windows.** As CPython 3.14, whose Windows build never
 defines `HAVE_FFI_PREP_CIF_VAR`, node-ctypes prepares the arguments beyond a
-non-empty `argtypes` with `ffi_prep_cif` on Windows and with `ffi_prep_cif_var`
-on POSIX (`kVariadicExtras` in [call_platform.h](../src/call_platform.h)). Windows never
-reaches libffi's variadic AArch64 path, so the upstream defect with HFA
-arguments of variadic calls on Windows ARM64
-([libffi/libffi#1059](https://github.com/libffi/libffi/issues/1059)) does not
-apply. The tests that call a variadic function with floating-point extras are
+non-empty `argtypes` as fixed arguments on Windows and as variadic arguments
+on POSIX (`kVariadicExtras` in [call_platform.h](../src/call_platform.h)).
+The tests that call a variadic function with floating-point extras are
 skipped on Windows ARM64 (`SKIP_WINDOWS_ARM64_VARIADIC_FP`) and still run on
 other targets.
 
-`CTYPES_ENABLE_DIRECT_CALLS` remains a build-time control, default ON, for both
-the direct invokers and the register-frame calls. Fixed direct calls and workers
-need no CIF; unsupported fixed signatures use libffi,
-and async inferred/variadic calls own CIFs prepared on the JavaScript thread.
-Workers retain the parent function, metadata and library through completion.
-To compare the direct-enabled and libffi-only builds, follow the
-[native validation commands](../tests/README.md#native-backends-and-abi-regressions).
+Fixed direct calls and workers need no `CallSignature`; other signatures use the
+AOT trampoline, and async inferred/variadic calls own `CallSignature` instances
+prepared on the JavaScript thread. Workers retain the parent function, metadata
+and library through completion. Follow the
+[native validation commands](../tests/README.md#native-backends-and-abi-regressions)
+when modifying ABI classification or assembly trampolines.
 
 ## Release validation
 

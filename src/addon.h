@@ -107,6 +107,11 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
     uint32_t saved_;
   };
 
+  [[nodiscard]] uint32_t EnterScopelessCallbacks() noexcept {
+    return std::exchange(scopeless_callbacks_, ScopelessCallbacks::kBudget);
+  }
+  void LeaveScopelessCallbacks(uint32_t saved) noexcept { scopeless_callbacks_ = saved; }
+
  private:
   // Callback JS che possono ancora usare lo scope degli handle della chiamata
   // nativa sincrona in corso (ScopelessCallbacks).

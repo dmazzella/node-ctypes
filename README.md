@@ -6,8 +6,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 **Python ctypes for Node.js.** A foreign function interface built with C++20,
-[node-addon-api](https://github.com/nodejs/node-addon-api) and
-[libffi](https://github.com/libffi/libffi).
+[node-addon-api](https://github.com/nodejs/node-addon-api) and [`aotffi`](deps/aotffi/README.md)
+(zero-JIT AOT C++20 + assembly backend).
 If you know Python ctypes, you already know node-ctypes.
 
 ## Support
@@ -114,6 +114,5 @@ Each example in `examples/` has its own README; see the [index](examples/README.
 
 ## License
 
-MIT. Built with [libffi](https://github.com/libffi/libffi),
-[node-addon-api](https://github.com/nodejs/node-addon-api), and
+MIT. Built with [node-addon-api](https://github.com/nodejs/node-addon-api) and
 [cmake-js](https://github.com/cmake-js/cmake-js).

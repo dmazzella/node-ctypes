@@ -27,8 +27,12 @@ fi
 
 echo "node $(node --version), $(gcc --version | head -1), $(cmake --version | head -1)"
 
+cmake -S deps/aotffi -B build-aotffi -DCMAKE_BUILD_TYPE=Release
+cmake --build build-aotffi --config Release
+ctest --test-dir build-aotffi -C Release --output-on-failure
+rm -rf build-aotffi
+
 npm install
-npm run generate-ffi-headers
 npm run build
 
 cd tests

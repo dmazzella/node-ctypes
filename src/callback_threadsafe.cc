@@ -144,74 +144,85 @@ void CallThreadSafeCallback(Napi::Env env,
   }
 }
 
+CTYPES_NOINLINE void DispatchThreadSafeSlow(ThreadSafeCallbackState* data, void* ret, void** args, bool host_thread) {
+  // Thread esterno (o host con nativeContext): ogni invocazione ha il proprio
+  // stato, così chiamate concorrenti o rientranti ricevono ciascuna il proprio risultato.
+  try {
+    const auto lifetime = data->shared_from_this();
+    auto call = std::make_shared<PendingCallbackCall>(args, ret);
+    NativeCallbackScope context(*data, *call, !host_thread);
+
+    if (host_thread) {
+      InvokeThreadSafeCallback(data->js_function_ref.Env(), data->js_function_ref.Value(), data, args, ret,
+                               "Unknown error in thread-safe callback", call.get());
+      return;
+    }
+    auto payload = std::make_unique<PendingCallback>(call);
+    bool closing = false;
+    {
+      // Sotto lo stesso lock di OnEnvClosing: una chiamata accodata prima della
+      // chiusura viene completata da lì, una successiva non attende.
+      std::scoped_lock lock(data->pending_mutex);
+      closing = data->env_closing;
+      if (!closing) {
+        data->pending.push_back(call);
+      }
+    }
+    if (closing) {
+      RecordCallbackError(data, std::string(kEnvClosingError));
+      ZeroReturnValue(data->return_type, ret);
+      return;
+    }
+    // Fino alla risposta: un'attesa in linea del thread JS si interrompe.
+    const AwaitingJsThread awaiting;
+    bool acquired = false;
+    {
+      // Sotto lo stesso mutex di ReleaseResources: la TSFN non può chiudersi tra
+      // il controllo e l'acquisizione di questo thread.
+      std::scoped_lock lock(data->tsfn_mutex);
+      acquired = data->tsfn_open && data->tsfn.Acquire() == napi_ok;
+    }
+    if (!acquired) {
+      // Rilasciato nel frattempo: nessun JS, risultato zero.
+      DispatchThreadSafeCallback(nullptr, Napi::Function(), data, call.get());
+    } else {
+      const napi_status status = QueueAcquiredCallback(data->tsfn, payload);
+      if (status != napi_ok) {
+        DispatchThreadSafeCallback(nullptr, Napi::Function(), data, call.get());
+        RecordCallbackError(data, status == napi_closing ? std::string(kEnvClosingError)
+                                                         : std::format("Failed to queue callback (napi_status: {})",
+                                                                       static_cast<int>(status)));
+      } else if (data->native_context && data->native_context->notify != nullptr) {
+        data->native_context->notify();
+      }
+    }
+
+    std::unique_lock lock(call->mutex);
+    call->cv.wait(lock, [&call] { return call->done; });
+  } catch (...) {
+    ZeroReturnValue(data->return_type, ret);
+    try {
+      RecordCallbackError(data, "out of memory");
+    } catch (...) {
+    }
+  }
+}
+
 // Handler per ThreadSafeCallback
 void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** args) {
-  if (data->released.load(std::memory_order_acquire)) {
+  if (data->released.load(std::memory_order_acquire)) [[unlikely]] {
     ZeroReturnValue(data->return_type, ret);
     return;
   }
 
   const bool host_thread = CurrentThreadId() == data->thread_id;
-  if (host_thread && !data->native_context) {
+  if (host_thread && !data->native_context) [[likely]] {
     // Percorso veloce: chiamata diretta sul thread host senza nativeContext.
     InvokeCallbackOnJsThread(data->js_function_ref.Env(), data->js_function_ref.Value(), data, args, ret,
                              "Unknown error in thread-safe callback", "ThreadSafeCallbackError");
     return;
   }
-
-  // Thread esterno (o host con nativeContext): ogni invocazione ha il proprio
-  // stato, così chiamate concorrenti o rientranti ricevono ciascuna il proprio risultato.
-  const auto lifetime = data->shared_from_this();
-  auto call = std::make_shared<PendingCallbackCall>(args, ret);
-  NativeCallbackScope context(*data, *call, !host_thread);
-
-  if (host_thread) {
-    InvokeThreadSafeCallback(data->js_function_ref.Env(), data->js_function_ref.Value(), data, args, ret,
-                             "Unknown error in thread-safe callback", call.get());
-    return;
-  }
-  auto payload = std::make_unique<PendingCallback>(call);
-  bool closing = false;
-  {
-    // Sotto lo stesso lock di OnEnvClosing: una chiamata accodata prima della
-    // chiusura viene completata da lì, una successiva non attende.
-    std::scoped_lock lock(data->pending_mutex);
-    closing = data->env_closing;
-    if (!closing) {
-      data->pending.push_back(call);
-    }
-  }
-  if (closing) {
-    RecordCallbackError(data, std::string(kEnvClosingError));
-    ZeroReturnValue(data->return_type, ret);
-    return;
-  }
-  // Fino alla risposta: un'attesa in linea del thread JS si interrompe.
-  const AwaitingJsThread awaiting;
-  bool acquired = false;
-  {
-    // Sotto lo stesso mutex di ReleaseResources: la TSFN non può chiudersi tra
-    // il controllo e l'acquisizione di questo thread.
-    std::scoped_lock lock(data->tsfn_mutex);
-    acquired = data->tsfn_open && data->tsfn.Acquire() == napi_ok;
-  }
-  if (!acquired) {
-    // Rilasciato nel frattempo: nessun JS, risultato zero.
-    DispatchThreadSafeCallback(nullptr, Napi::Function(), data, call.get());
-  } else {
-    const napi_status status = QueueAcquiredCallback(data->tsfn, payload);
-    if (status != napi_ok) {
-      DispatchThreadSafeCallback(nullptr, Napi::Function(), data, call.get());
-      RecordCallbackError(data, status == napi_closing ? std::string(kEnvClosingError)
-                                                       : std::format("Failed to queue callback (napi_status: {})",
-                                                                     static_cast<int>(status)));
-    } else if (data->native_context && data->native_context->notify != nullptr) {
-      data->native_context->notify();
-    }
-  }
-
-  std::unique_lock lock(call->mutex);
-  call->cv.wait(lock, [&call] { return call->done; });
+  DispatchThreadSafeSlow(data, ret, args, host_thread);
 }
 
 Napi::Function ThreadSafeCallback::GetClass(Napi::Env env) {
@@ -312,7 +323,9 @@ ThreadSafeCallback::ThreadSafeCallback(const Napi::CallbackInfo& info) : Napi::O
     return;
   }
 
-  if (!data_->PrepareClosure(LibffiThreadSafeCallbackHandler, data_.get(), data_->code_ptr)) {
+  if (!data_->PrepareClosure(AotThreadSafeCallbackHandler, data_.get(), data_->code_ptr, {},
+                             std::shared_ptr<void>(data_))) {
+    data_->closure.reset();
     ReleaseResources();
     Napi::Error::New(env, "Failed to prepare FFI closure").ThrowAsJavaScriptException();
     return;

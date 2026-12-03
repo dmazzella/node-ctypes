@@ -1,9 +1,9 @@
 #pragma once
 
-// Layout e conversioni JS <-> C dei tipi composti. La cache libffi e' lazy;
-// la sua costruzione e' in libffi_types.cc, separata dal layout comune.
+// Layout e conversioni JS <-> C dei tipi composti.
 
-#include "libffi_type_cache.h"
+#include <aotffi/types.h>
+
 #include "shared.h"
 #include "types.h"
 
@@ -27,10 +27,10 @@ class StructInfo {
     size_t GetSize() const { return size_; }
     size_t GetAlignment() const { return alignment_; }
     std::shared_ptr<StructInfo> GetElementStruct() const { return element_struct_; }
+    const std::shared_ptr<aotffi::ArrayLayout>& GetAotLayoutPtr() const noexcept { return aot_layout_; }
+    const aotffi::ArrayLayout& GetAotLayout() const noexcept { return *aot_layout_; }
 
-    void Finalize();
-
-    LibffiAggregateType& GetLibffiTypeCache() noexcept { return libffi_; }
+    void Finalize() noexcept;
 
     // Converte JS array → C array buffer
     [[nodiscard]] bool JSToArray(Napi::Env env,
@@ -48,11 +48,17 @@ class StructInfo {
     size_t size_;  // count * element_size
     size_t alignment_;
     std::shared_ptr<StructInfo> element_struct_;  // Se element_type == STRUCT
-    LibffiAggregateType libffi_;
+    std::shared_ptr<aotffi::ArrayLayout> aot_layout_;
   };
 
   // Field descriptor - singolo campo di struct/union
   struct FieldInfo {
+    FieldInfo(aotffi::StructLayout& layout,
+              const std::string& field_name,
+              CType field_type,
+              std::shared_ptr<StructInfo> nested,
+              std::shared_ptr<ArrayInfo> array,
+              bool anonymous);
     std::string name;
     CType type;
     size_t offset;                            // offset in bytes dall'inizio della struct
@@ -66,35 +72,30 @@ class StructInfo {
   ~StructInfo();
 
   static constexpr const char* kFinalizedError = "Type is finalized; create a new StructType to change its layout";
-  void Finalize();
+  void Finalize() noexcept;
   bool IsFinalized() const { return finalized_; }
 
-  // Aggiunge un campo e ricalcola layout
+  // Aggiunge un campo e aggiorna il layout in O(1)
   void AddField(const std::string& name,
                 CType type,
                 std::shared_ptr<StructInfo> nested = nullptr,
                 bool is_anonymous = false);
 
-  // Aggiunge un campo array
+  // Aggiunge un campo array in O(1)
   void AddArrayField(const std::string& name, std::shared_ptr<ArrayInfo> array_type);
-
-  // Calcola offsets e padding (seguendo regole platform ABI)
-  void CalculateLayout();
 
   // Allineamento minimo (Python `_align_`, o il tipo base dei bitfield
   // rappresentati come byte): la struct ha almeno questo allineamento.
   void SetMinimumAlignment(size_t alignment) {
     EnsureMutable();
-    min_alignment_ = std::max<size_t>(alignment, 1);
-    CalculateLayout();
+    aot_layout_->SetMinimumAlignment(std::max<size_t>(alignment, 1));
   }
 
   // Struct con campi non allineati (`_pack_`): l'ABI x86-64 System V la passa
   // e la restituisce in memoria (classe MEMORY), come fanno GCC e clang.
   void SetMemoryClass(bool memory_class) {
     EnsureMutable();
-    memory_class_ = memory_class;
-    libffi_.Reset();
+    aot_layout_->SetMemoryClass(memory_class);
   }
 
   // Flag esplicito da native-aggregate.js quando campi packed/disallineati o
@@ -104,15 +105,15 @@ class StructInfo {
     forced_address_fields_ = has_address;
   }
 
-  // Getter
-  size_t GetSize() const { return size_; }
-  size_t GetAlignment() const { return alignment_; }
+  // Getter (fonte unica: aot_layout_)
+  size_t GetSize() const noexcept { return aot_layout_->GetSize(); }
+  size_t GetAlignment() const noexcept { return aot_layout_->GetAlignment(); }
   const std::vector<FieldInfo>& GetFields() const { return fields_; }
-  bool IsUnion() const { return is_union_; }
-  bool HasMemoryClass() const { return memory_class_; }
+  bool IsUnion() const noexcept { return aot_layout_->IsUnion(); }
+  bool HasMemoryClass() const noexcept { return aot_layout_->HasMemoryClass(); }
   bool HasAddressFields() const noexcept { return has_address_fields_; }
-
-  LibffiAggregateType& GetLibffiTypeCache() noexcept { return libffi_; }
+  const std::shared_ptr<aotffi::StructLayout>& GetAotLayoutPtr() const noexcept { return aot_layout_; }
+  const aotffi::StructLayout& GetAotLayout() const noexcept { return *aot_layout_; }
 
   // Converte JS object -> C struct buffer
   [[nodiscard]] bool JSToStruct(Napi::Env env,
@@ -128,21 +129,13 @@ class StructInfo {
   void WriteFieldsTo(Napi::Env env, const void* buffer, Napi::Object target);
 
  private:
-  bool is_union_;
-  size_t size_;
-  size_t alignment_;
-  size_t min_alignment_ = 1;
-  bool memory_class_ = false;
   bool finalized_ = false;
   bool forced_address_fields_ = false;
   bool has_address_fields_ = true;
   std::vector<FieldInfo> fields_;
-  LibffiAggregateType libffi_;
+  std::shared_ptr<aotffi::StructLayout> aot_layout_;
 
   void EnsureMutable() const;
-
-  // Helper per calcolare alignment di un tipo
-  static size_t GetTypeAlignment(CType type, std::shared_ptr<StructInfo> nested, std::shared_ptr<ArrayInfo> array);
 };
 
 using ArrayInfo = StructInfo::ArrayInfo;

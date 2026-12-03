@@ -14,49 +14,44 @@ static constexpr size_t kMaxInlineCallbackArgs = 8;
 
 namespace {
 
-// Risultato numerico (interi, float, double) di un callback con una sola
-// lettura del number, come JSToC; false se non è un number o il tipo non è
-// numerico (allora JSToC).
+// Risultato numerico (interi, float, double, size_t, long) di un callback con
+// una sola lettura del valore JS (number o BigInt), come JSToC; false se non è
+// number/BigInt o il tipo non è numerico (allora JSToC).
 bool StoreNumberResult(const Napi::Value& result, CType type, void* destination) {
-  switch (type) {
-    case CType::CTYPES_INT8:
-    case CType::CTYPES_UINT8:
-    case CType::CTYPES_INT16:
-    case CType::CTYPES_UINT16:
-    case CType::CTYPES_INT32:
-    case CType::CTYPES_UINT32:
-    case CType::CTYPES_INT64:
-    case CType::CTYPES_UINT64:
-    case CType::CTYPES_FLOAT:
-    case CType::CTYPES_DOUBLE:
-      break;
-    default:
-      return false;
-  }
-  double d;
-  if (!napi_fast::TryDouble(result, d)) {
+  if (!IsNumericCType(type)) {
     return false;
   }
-  if (type == CType::CTYPES_DOUBLE) {
-    StoreReturnValue(destination, d);
-    return true;
-  }
-  if (type == CType::CTYPES_FLOAT) {
-    StoreReturnValue(destination, static_cast<float>(d));
-    return true;
-  }
-  if (type == CType::CTYPES_INT32) {
-    if (int32_t v; TryExactInt(d, v)) [[likely]] {
-      StoreReturnValue(destination, v);
+  uint64_t bits = 0;
+  const bool prefer_bigint = type == CType::CTYPES_INT64 || type == CType::CTYPES_UINT64 ||
+                             type == CType::CTYPES_SIZE_T || type == CType::CTYPES_SSIZE_T ||
+                             type == CType::CTYPES_LONG || type == CType::CTYPES_ULONG;
+  if (prefer_bigint && napi_fast::TryBigIntWord(result, bits)) [[likely]] {
+    // Ritorno intero a 64 bit / long / size_t: BigInt in JS con una sola chiamata N-API.
+  } else if (double d; napi_fast::TryDouble(result, d)) [[likely]] {
+    if (type == CType::CTYPES_DOUBLE) {
+      StoreReturnValue(destination, d);
       return true;
     }
-  } else if (type == CType::CTYPES_UINT32) {
-    if (uint32_t v; TryExactInt(d, v)) [[likely]] {
-      StoreReturnValue(destination, v);
+    if (type == CType::CTYPES_FLOAT) {
+      StoreReturnValue(destination, static_cast<float>(d));
       return true;
     }
+    if (type == CType::CTYPES_INT32) {
+      if (int32_t v; TryExactInt(d, v)) [[likely]] {
+        StoreReturnValue(destination, v);
+        return true;
+      }
+    } else if (type == CType::CTYPES_UINT32) {
+      if (uint32_t v; TryExactInt(d, v)) [[likely]] {
+        StoreReturnValue(destination, v);
+        return true;
+      }
+    }
+    bits = IntegerBitsFromNumber(result, d);
+  } else if (prefer_bigint || type == CType::CTYPES_FLOAT || type == CType::CTYPES_DOUBLE ||
+             !napi_fast::TryBigIntWord(result, bits)) {
+    return false;
   }
-  const uint64_t bits = IntegerBitsFromNumber(result, d);
   switch (type) {
     case CType::CTYPES_INT8:
       StoreReturnValue(destination, static_cast<int8_t>(bits));
@@ -78,6 +73,18 @@ bool StoreNumberResult(const Napi::Value& result, CType type, void* destination)
       break;
     case CType::CTYPES_INT64:
       StoreReturnValue(destination, static_cast<int64_t>(bits));
+      break;
+    case CType::CTYPES_SIZE_T:
+      StoreReturnValue(destination, static_cast<size_t>(bits));
+      break;
+    case CType::CTYPES_SSIZE_T:
+      StoreReturnValue(destination, static_cast<ssize_t>(bits));
+      break;
+    case CType::CTYPES_LONG:
+      StoreReturnValue(destination, static_cast<long>(bits));
+      break;
+    case CType::CTYPES_ULONG:
+      StoreReturnValue(destination, static_cast<unsigned long>(bits));
       break;
     default:
       StoreReturnValue(destination, bits);
@@ -155,6 +162,14 @@ bool StoreJSCallbackResult(const Napi::Value& result, CType type, void* destinat
       return napi_fast::Int64BigInt(env, LoadAs<int64_t>(arg));
     case CType::CTYPES_UINT64:
       return napi_fast::PointerBigInt(env, LoadAs<uint64_t>(arg));
+    case CType::CTYPES_SIZE_T:
+      return napi_fast::PointerBigInt(env, static_cast<uint64_t>(LoadAs<size_t>(arg)));
+    case CType::CTYPES_SSIZE_T:
+      return napi_fast::Int64BigInt(env, static_cast<int64_t>(LoadAs<ssize_t>(arg)));
+    case CType::CTYPES_LONG:
+      return napi_fast::Int64BigInt(env, static_cast<int64_t>(LoadAs<long>(arg)));
+    case CType::CTYPES_ULONG:
+      return napi_fast::PointerBigInt(env, static_cast<uint64_t>(LoadAs<unsigned long>(arg)));
     case CType::CTYPES_DOUBLE:
       return napi_fast::Double(env, LoadAs<double>(arg));
     case CType::CTYPES_FLOAT:
@@ -390,12 +405,12 @@ void InvokeCallbackOnJsThread(Napi::Env env,
   std::array<napi_value, kMaxInlineCallbackArgs> inline_args;
   std::vector<napi_value> heap_args;
   napi_value* js_args = inline_args.data();
-  if (nargs > kMaxInlineCallbackArgs) [[unlikely]] {
-    heap_args.resize(nargs);
-    js_args = heap_args.data();
-  }
 
   try {
+    if (nargs > kMaxInlineCallbackArgs) [[unlikely]] {
+      heap_args.resize(nargs);
+      js_args = heap_args.data();
+    }
     if (data->simple_args) [[likely]] {
       for (size_t i = 0; i < nargs; i++) {
         js_args[i] = SimpleCallbackArgToJS(env, args[i], data->arg_types[i].type);
@@ -423,8 +438,16 @@ void InvokeCallbackOnJsThread(Napi::Env env,
   } catch (const std::exception& e) {
     // Conversione di argomenti o risultato fallita (anche std::bad_alloc):
     // nessuna eccezione attraversa il frame C.
-    const std::string message = e.what();
-    NotifyCallbackError(env, data, message, warning_type);
+    try {
+      NotifyCallbackError(env, data, e.what(), warning_type);
+    } catch (...) {
+    }
+    ZeroReturnValue(data->return_type, ret);
+  } catch (...) {
+    try {
+      RecordCallbackError(data, "out of memory");
+    } catch (...) {
+    }
     ZeroReturnValue(data->return_type, ret);
   }
 }
@@ -444,8 +467,11 @@ void DispatchCallback(CallbackData* data, void* ret, void** args) {
   // puntatore) non può toccare V8. Per quei casi serve threadSafeCallback().
   if (CurrentThreadId() != data->thread_id) [[unlikely]] {
     data->foreign_calls.store(true, std::memory_order_release);
-    RecordCallbackError(data,
-                        "callback called from a thread other than the one that created it; use threadSafeCallback()");
+    try {
+      RecordCallbackError(data,
+                          "callback called from a thread other than the one that created it; use threadSafeCallback()");
+    } catch (...) {
+    }
     ZeroReturnValue(data->return_type, ret);
     return;
   }
@@ -500,7 +526,7 @@ Callback::Callback(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Callback>(
     return;
   }
 
-  data_ = std::make_unique<CallbackData>();
+  data_ = std::make_shared<CallbackData>();
   data_->thread_id = std::this_thread::get_id();
   data_->addon = env.GetInstanceData<CTypesAddon>();
   data_->js_function_ref = Napi::Persistent(info[0].As<Napi::Function>());
@@ -534,7 +560,7 @@ Callback::Callback(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Callback>(
   }
 
   // Prepara closure
-  if (!data_->PrepareClosure(LibffiCallbackHandler, data_.get(), data_->code_ptr)) {
+  if (!data_->PrepareClosure(AotCallbackHandler, data_.get(), data_->code_ptr, data_)) {
     data_->closure.reset();
     Napi::Error::New(env, "Failed to prepare FFI closure").ThrowAsJavaScriptException();
     return;
@@ -549,8 +575,10 @@ Callback::Callback(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Callback>(
 }
 
 Callback::~Callback() {
-  // La closure è liberata con data_.
   ReleaseResources(false);
+  if (data_) {
+    data_->closure.reset();
+  }
 }
 
 void Callback::ReleaseResources(bool from_js) {

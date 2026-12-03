@@ -1,10 +1,10 @@
 #pragma once
 
+#include "abi_call.h"
 #include "addon.h"
 #include "call_plan.h"
 #include "foreign_fault.h"
 #include "layout.h"
-#include "libffi_call.h"
 #include "library.h"
 #include "napi_fast.h"
 #include "shared.h"
@@ -46,9 +46,9 @@ inline constexpr size_t kInlineReturnAlignment = 16;
   return std::align(std::max<size_t>(alignment, 1), size, area, space);
 }
 
-// Firme concrete dedotte o variadiche, con CIF/plan libffi lazy.
-struct ExtraCallCache : LibffiExtraCallState {
-  static_assert(abi::frame::Plan::kMaxArgs == kMaxSimpleArgs);
+// Firme concrete dedotte o variadiche, con firma AOT lazy.
+struct ExtraCallCache : AotExtraCallState {
+  static_assert(abi::aot::kMaxDirectFrameArgs == kMaxSimpleArgs);
   size_t total_args = 0;  // Numero totale argomenti (fissi + variadici)
   size_t extra_count = 0;
   std::array<CType, kMaxSimpleArgs> extra_types{};  // Tipi degli argomenti extra (inline fino a kMaxSimpleArgs)
@@ -64,8 +64,6 @@ struct ExtraCallCache : LibffiExtraCallState {
   // Chiamate in corso che usano la firma: una chiamata rientrante (da un
   // callback) non può ricostruire lo slot mentre la chiamata esterna lo usa.
   uint32_t in_use = 0;
-  // Chiamata a registri della firma completa (SimpleCall), se consentita.
-  abi::frame::Plan frame;
 
   [[nodiscard]] std::span<const CType> ExtraTypes() const noexcept {
     return extra_types_overflow.empty() ? std::span<const CType>(extra_types.data(), extra_count)
@@ -209,7 +207,7 @@ concept ArgumentList =
 #endif
 
 // Wrapper per una funzione C chiamabile da JavaScript
-class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallState {
+class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private AotCallState {
  public:
   static Napi::Function GetClass(Napi::Env env);
 
@@ -248,7 +246,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
     const FunctionArguments& info;
     size_t argc = 0;
     size_t expected_argc = 0;
-    LibffiCallContext libffi{};
+    AotCallContext aot{};
     ExtraCallCache* cache_entry = nullptr;
     size_t num_extra = 0;
     // Prefisso numerico extra gia' copiato negli slot inline durante l'inferenza.
@@ -328,13 +326,12 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
 
  private:
   bool PrepareCall(Napi::Env env);
-  void PrepareFFITypes();
   [[nodiscard]] bool PrepareFFI(Napi::Env env);
   [[nodiscard]] bool PrepareAsyncFFI(Napi::Env env,
                                      size_t argc,
                                      std::span<const CType> extra_types,
                                      std::span<const std::shared_ptr<StructInfo>> extra_structs,
-                                     LibffiAsyncCallState& state);
+                                     AotAsyncCallState& state);
 
   // Ingresso della funzione `call` propria dell'istanza: l'FFIFunction* è il
   // dato N-API della funzione, quindi il percorso caldo evita il napi_unwrap di InstanceMethod.
@@ -347,9 +344,15 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   // direttamente a SimpleCall; le altre (oggetti, errcheck, firme che
   // SimpleCall non copre) al wrapper JS, il fallback, con gli stessi argomenti.
   template <size_t Capacity, int ShortArity = -1, typename T = int32_t>
-  static napi_value FastEntry(napi_env env, napi_callback_info info);
+  CTYPES_NOINLINE static napi_value FastEntry(napi_env env, napi_callback_info info) noexcept;
+  template <typename T>
+  static napi_value NullaryEntry(napi_env env, napi_callback_info info) noexcept;
+  template <typename T>
+  static napi_value UnarySameEntry(napi_env env, napi_callback_info info) noexcept;
   template <typename R>
-  static napi_value CoreDirectEntry(napi_env env, napi_callback_info info);
+  static napi_value CoreDirectEntry(napi_env env, napi_callback_info info) noexcept;
+  template <typename R>
+  CTYPES_NOINLINE static napi_value CoreDirectEntrySlow(napi_env env, napi_callback_info info) noexcept;
   template <size_t Capacity>
   static napi_value AllInt32Entry(napi_env env, napi_callback_info info);
   template <size_t Capacity>
@@ -361,7 +364,8 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   static napi_value UnaryPointerCall(napi_env env, napi_callback_info info);
   template <bool ReturnsStruct>
   static napi_value UnaryStructCall(napi_env env, napi_callback_info info);
-  static napi_value DirectPointerCall(napi_env env, napi_callback_info info);
+  static napi_value DirectPointerCall(napi_env env, napi_callback_info info) noexcept;
+  CTYPES_NOINLINE static napi_value DirectPointerCallSlow(napi_env env, napi_callback_info info) noexcept;
   static napi_value ExtraPointerCall(napi_env env, napi_callback_info info);
   // Percorso generico di UnaryPointerCall e DirectPointerCall, con gli
   // argomenti extra già presi (TakeTypedExtras): SimpleCall o CallFromInfo.
@@ -382,7 +386,9 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   CTYPES_NOINLINE napi_value
   StructExtrasCall(napi_env env, napi_callback_info info, std::span<napi_value> args, size_t argc, TypedExtras typed);
   template <size_t Count>
-  static napi_value MixedEntry(napi_env env, napi_callback_info info);
+  static napi_value MixedEntry(napi_env env, napi_callback_info info) noexcept;
+  template <size_t Count>
+  CTYPES_NOINLINE static napi_value MixedEntrySlow(napi_env env, napi_callback_info info) noexcept;
   napi_value CallEntryFallback(napi_env env, napi_callback_info info);
   Napi::Value CallFromInfo(const Napi::CallbackInfo& info, TypedExtras typed = {});
   static Napi::Value FastCheckedCall(const Napi::CallbackInfo& info);
@@ -502,8 +508,8 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   // caller, l'overhead di call erode il hot path FFI.
   [[nodiscard]] bool MarshalArguments(CallContext& ctx);
   void SelectReturnPtr(CallContext& ctx);
-  SavedErrorState SwapInErrorState();
-  void CaptureErrorState(const SavedErrorState& saved);
+  SavedErrorState SwapInErrorState() noexcept;
+  void CaptureErrorState(const SavedErrorState& saved) noexcept;
   void PublishErrorState(uint32_t last_error, int last_errno);
   Napi::Value FinalizeCall(CallContext& ctx);
 
@@ -532,7 +538,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   // Complete() converte il risultato, applica errcheck e risolve la Promise
   // sul thread JS. Creata e distrutta sul thread JS.
   // ============================================================
-  class PreparedCall : private LibffiAsyncCallState {
+  class PreparedCall : private AotAsyncCallState {
    public:
     static constexpr size_t kInlineArgs = 8;
     static constexpr size_t kInlineReturnSize = 64;
@@ -558,7 +564,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
                  std::vector<std::pair<size_t, size_t>>&& wstring_fixups,
                  std::vector<Napi::ObjectReference>&& buffer_refs,
                  size_t checked_refs,
-                 LibffiAsyncCallState&& libffi,
+                 AotAsyncCallState&& aot,
                  std::vector<std::vector<uint8_t>>&& large_arg_buffers,
                  std::vector<size_t>&& large_arg_indices,
                  uint8_t inline_large_arg_index,
@@ -680,8 +686,17 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   std::array<PointerHint, kMaxSimpleArgs> pointer_hints_{};
   // Posizioni c_char_p che hanno superato inline_strings_: copiano subito nello scratch.
   uint32_t long_string_hints_ = 0;
-  [[nodiscard]] static bool HintedPointer(const Napi::Value& val, PointerHint hint, void*& ptr, bool& memory);
+  [[nodiscard]] static bool HintedPointer(const Napi::Value& val,
+                                          CType type,
+                                          PointerHint hint,
+                                          void*& ptr,
+                                          bool& memory);
   [[nodiscard]] static bool ResolveHintedPointer(const Napi::Value& val, PointerHint& hint, void*& ptr, bool& memory);
+  [[nodiscard]] static bool ResolveRawHintedPointer(napi_env env,
+                                                    napi_value val,
+                                                    PointerHint& hint,
+                                                    void*& ptr,
+                                                    bool& memory) noexcept;
 
   // Funzione d'ingresso: il wrapper JS (riferimento debole: lo tiene vivo una
   // proprietà della funzione d'ingresso) e se ogni chiamata va a lui.
@@ -792,7 +807,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction>, private LibffiCallStat
   // CTypesAddon vive nei dati d'istanza dell'environment, più a lungo di questo oggetto.
   CTypesAddon* addon_;
   // Sul thread JS: al massimo una firma corta inattiva, mai prestata a due chiamate.
-  std::unique_ptr<LibffiAsyncSignature> idle_async_signature_;
+  std::unique_ptr<AotAsyncSignature> idle_async_signature_;
 
  public:
   Napi::Value GetLastErrorCaptured(const Napi::CallbackInfo& info);

@@ -52,7 +52,9 @@ Napi::Error ArgumentErrorFor(Napi::Env env, size_t index, const Napi::Error& cau
   const std::string message = std::format("argument {}: {}: {}", index + 1, kind, cause.Message());
   CTypesAddon* addon = env.GetInstanceData<CTypesAddon>();
   if (addon != nullptr && !addon->argument_error_ctor.IsEmpty()) {
-    return Napi::Error(env, addon->argument_error_ctor.New({Napi::String::New(env, message)}));
+    Napi::Object options = Napi::Object::New(env);
+    options.Set("cause", cause.Value());
+    return Napi::Error(env, addon->argument_error_ctor.New({Napi::String::New(env, message), options}));
   }
   return Napi::TypeError::New(env, message);
 }

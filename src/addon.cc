@@ -1,7 +1,5 @@
 #include "addon.h"
 
-#include <ffi.h>
-
 #ifdef _MSC_VER
 #include <delayimp.h>
 #endif
@@ -23,8 +21,8 @@ Napi::Object CreateVersionObject(Napi::Env env) {
   version.Set("major", Napi::Number::New(env, CTYPES_MAJOR_VERSION));
   version.Set("minor", Napi::Number::New(env, CTYPES_MINOR_VERSION));
   version.Set("patch", Napi::Number::New(env, CTYPES_PATCH_VERSION));
-  // La libffi con cui node-ctypes è compilato (ffi_get_version, libffi 3.5+).
-  version.Set("libffi", Napi::String::New(env, ffi_get_version()));
+  version.Set("libffi", Napi::String::New(env, "0.0.0-aot"));
+  version.Set("backend", Napi::String::New(env, "aot"));
   version.Set("toString", Napi::Function::New(env, [](const Napi::CallbackInfo& info) -> Napi::Value {
                 return Napi::String::New(info.Env(), std::format("{}.{}.{}", CTYPES_MAJOR_VERSION, CTYPES_MINOR_VERSION,
                                                                  CTYPES_PATCH_VERSION));
@@ -138,62 +136,65 @@ CTypesAddon::CTypesAddon(Napi::Env env, Napi::Object exports) {
   }
 
   // Definisci l'addon con tutte le esportazioni
-  DefineAddon(exports, {
-                         // Version info (semplice oggetto, non classe)
-                         InstanceValue("Version", CreateVersionObject(env), napi_enumerable),
+  DefineAddon(
+    exports,
+    {
+      // Version info (semplice oggetto, non classe)
+      InstanceValue("Version", CreateVersionObject(env), napi_enumerable),
+      InstanceValue("maxCallbacks", Napi::Number::New(env, static_cast<double>(aotffi::kMaxCallbacks)),
+                    napi_enumerable),
 
-                         // Classi wrapper
-                         InstanceValue("Library", LibraryConstructor->Value(), napi_enumerable),
-                         InstanceValue("FFIFunction", FFIFunctionConstructor->Value(), napi_enumerable),
-                         InstanceValue("Callback", CallbackConstructor->Value(), napi_enumerable),
-                         InstanceValue("ThreadSafeCallback", ThreadSafeCallbackConstructor->Value(), napi_enumerable),
-                         InstanceValue("StructType", StructTypeConstructor->Value(), napi_enumerable),
-                         InstanceValue("ArrayType", ArrayTypeConstructor->Value(), napi_enumerable),
-                         InstanceValue("Executor", ExecutorConstructor->Value(), napi_enumerable),
+      // Classi wrapper
+      InstanceValue("Library", LibraryConstructor->Value(), napi_enumerable),
+      InstanceValue("FFIFunction", FFIFunctionConstructor->Value(), napi_enumerable),
+      InstanceValue("Callback", CallbackConstructor->Value(), napi_enumerable),
+      InstanceValue("ThreadSafeCallback", ThreadSafeCallbackConstructor->Value(), napi_enumerable),
+      InstanceValue("StructType", StructTypeConstructor->Value(), napi_enumerable),
+      InstanceValue("ArrayType", ArrayTypeConstructor->Value(), napi_enumerable),
+      InstanceValue("Executor", ExecutorConstructor->Value(), napi_enumerable),
 
-                         // Funzioni helper
-                         InstanceMethod("load", &CTypesAddon::LoadLibrary),
-                         InstanceMethod("alloc", &CTypesAddon::Alloc),
-                         InstanceMethod("readValue", &CTypesAddon::ReadValue),
-                         InstanceMethod("writeValue", &CTypesAddon::WriteValue),
-                         InstanceMethod("sizeof", &CTypesAddon::SizeOf),
-                         InstanceMethod("alignof", &CTypesAddon::AlignOf),
-                         InstanceMethod("cstring", &CTypesAddon::CreateCString),
-                         InstanceMethod("readCString", &CTypesAddon::ReadCString),
-                         InstanceMethod("readWString", &CTypesAddon::ReadWString),
-                         InstanceMethod("ptrToBuffer", &CTypesAddon::PtrToBuffer),
-                         InstanceMethod("addressOf", &CTypesAddon::AddressOf),
-                         InstanceMethod("memmove", &CTypesAddon::Memmove),
-                         InstanceMethod("memset", &CTypesAddon::Memset),
-                         InstanceMethod("readMemory", &CTypesAddon::ReadMemory),
-                         InstanceMethod("writeMemory", &CTypesAddon::WriteMemory),
-                         InstanceMethod("dyldSharedCacheContains", &CTypesAddon::DyldSharedCacheContains),
-                         // Slot di modulo last-error / errno (parity Python ctypes)
-                         InstanceMethod("getCapturedLastError", &CTypesAddon::GetCapturedLastError),
-                         InstanceMethod("setCapturedLastError", &CTypesAddon::SetCapturedLastError),
-                         InstanceMethod("getCapturedErrno", &CTypesAddon::GetCapturedErrno),
-                         InstanceMethod("setCapturedErrno", &CTypesAddon::SetCapturedErrno),
-                         InstanceMethod("setArgumentError", &CTypesAddon::SetArgumentError),
-                         InstanceMethod("setEntryExtrasConverter", &CTypesAddon::SetEntryExtrasConverter),
-                         InstanceMethod("checkArgument", &CTypesAddon::CheckArgument),
+      // Funzioni helper
+      InstanceMethod("load", &CTypesAddon::LoadLibrary),
+      InstanceMethod("alloc", &CTypesAddon::Alloc),
+      InstanceMethod("readValue", &CTypesAddon::ReadValue),
+      InstanceMethod("writeValue", &CTypesAddon::WriteValue),
+      InstanceMethod("sizeof", &CTypesAddon::SizeOf),
+      InstanceMethod("alignof", &CTypesAddon::AlignOf),
+      InstanceMethod("cstring", &CTypesAddon::CreateCString),
+      InstanceMethod("readCString", &CTypesAddon::ReadCString),
+      InstanceMethod("readWString", &CTypesAddon::ReadWString),
+      InstanceMethod("ptrToBuffer", &CTypesAddon::PtrToBuffer),
+      InstanceMethod("addressOf", &CTypesAddon::AddressOf),
+      InstanceMethod("memmove", &CTypesAddon::Memmove),
+      InstanceMethod("memset", &CTypesAddon::Memset),
+      InstanceMethod("readMemory", &CTypesAddon::ReadMemory),
+      InstanceMethod("writeMemory", &CTypesAddon::WriteMemory),
+      InstanceMethod("dyldSharedCacheContains", &CTypesAddon::DyldSharedCacheContains),
+      // Slot di modulo last-error / errno (parity Python ctypes)
+      InstanceMethod("getCapturedLastError", &CTypesAddon::GetCapturedLastError),
+      InstanceMethod("setCapturedLastError", &CTypesAddon::SetCapturedLastError),
+      InstanceMethod("getCapturedErrno", &CTypesAddon::GetCapturedErrno),
+      InstanceMethod("setCapturedErrno", &CTypesAddon::SetCapturedErrno),
+      InstanceMethod("setArgumentError", &CTypesAddon::SetArgumentError),
+      InstanceMethod("setEntryExtrasConverter", &CTypesAddon::SetEntryExtrasConverter),
+      InstanceMethod("checkArgument", &CTypesAddon::CheckArgument),
 
-                         // CType enum - single source of truth per i tipi
-                         InstanceValue("CType", CreateCType(env), napi_enumerable),
+      // CType enum - single source of truth per i tipi
+      InstanceValue("CType", CreateCType(env), napi_enumerable),
 
-                         // Costanti
-                         InstanceValue("POINTER_SIZE", Napi::Number::New(env, sizeof(void*)), napi_enumerable),
-                         InstanceValue("WCHAR_SIZE", Napi::Number::New(env, sizeof(wchar_t)), napi_enumerable),
-                         InstanceValue("NULL", env.Null(), napi_enumerable),
-                         InstanceValue("externalBuffersAllowed", Napi::Boolean::New(env, ExternalBuffersAllowed(env)),
-                                       napi_enumerable),
+      // Costanti
+      InstanceValue("POINTER_SIZE", Napi::Number::New(env, sizeof(void*)), napi_enumerable),
+      InstanceValue("WCHAR_SIZE", Napi::Number::New(env, sizeof(wchar_t)), napi_enumerable),
+      InstanceValue("NULL", env.Null(), napi_enumerable),
+      InstanceValue("externalBuffersAllowed", Napi::Boolean::New(env, ExternalBuffersAllowed(env)), napi_enumerable),
 #ifdef _WIN32
-                         InstanceValue("RTLD_GLOBAL", Napi::Number::New(env, 0), napi_enumerable),
-                         InstanceValue("RTLD_LOCAL", Napi::Number::New(env, 0), napi_enumerable),
+      InstanceValue("RTLD_GLOBAL", Napi::Number::New(env, 0), napi_enumerable),
+      InstanceValue("RTLD_LOCAL", Napi::Number::New(env, 0), napi_enumerable),
 #else
-                         InstanceValue("RTLD_GLOBAL", Napi::Number::New(env, RTLD_GLOBAL), napi_enumerable),
-                         InstanceValue("RTLD_LOCAL", Napi::Number::New(env, RTLD_LOCAL), napi_enumerable),
+      InstanceValue("RTLD_GLOBAL", Napi::Number::New(env, RTLD_GLOBAL), napi_enumerable),
+      InstanceValue("RTLD_LOCAL", Napi::Number::New(env, RTLD_LOCAL), napi_enumerable),
 #endif
-                       });
+    });
 }
 
 CTypesAddon::~CTypesAddon() {}

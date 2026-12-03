@@ -43,7 +43,7 @@ namespace {
 // StructInfo - Logica principale (come CPython StgInfo)
 // ============================================================================
 
-StructInfo::StructInfo(bool is_union) : is_union_(is_union), size_(0), alignment_(1) {}
+StructInfo::StructInfo(bool is_union) : aot_layout_(std::make_shared<aotffi::StructLayout>(is_union)) {}
 
 StructInfo::~StructInfo() = default;
 
@@ -53,11 +53,11 @@ void StructInfo::EnsureMutable() const {
   }
 }
 
-void StructInfo::Finalize() {
+void StructInfo::Finalize() noexcept {
   if (finalized_) {
     return;
   }
-  CalculateLayout();
+  aot_layout_->Finalize();
   finalized_ = true;
   bool has_address = forced_address_fields_;
   for (const auto& field : fields_) {
@@ -76,120 +76,55 @@ void StructInfo::Finalize() {
   has_address_fields_ = has_address;
 }
 
-size_t StructInfo::GetTypeAlignment(CType type, std::shared_ptr<StructInfo> nested, std::shared_ptr<ArrayInfo> array) {
-  if (array) {
-    return array->GetAlignment();
+StructInfo::FieldInfo::FieldInfo(aotffi::StructLayout& layout,
+                                 const std::string& field_name,
+                                 CType field_type,
+                                 std::shared_ptr<StructInfo> nested,
+                                 std::shared_ptr<ArrayInfo> array,
+                                 bool anonymous)
+  : name(field_name),
+    type(field_type),
+    struct_type(std::move(nested)),
+    array_type(std::move(array)),
+    is_anonymous(anonymous) {
+  // emplace_back ha già allocato lo spazio e il nome: dopo l'inserimento ABI nulla può lanciare.
+  static_assert(std::is_nothrow_move_constructible_v<FieldInfo>);
+  if (array_type) {
+    layout.AddArrayField(array_type->GetAotLayoutPtr());
+    array_type->Finalize();
+  } else {
+    layout.AddField(static_cast<aotffi::TypeKind>(type), struct_type ? struct_type->GetAotLayoutPtr() : nullptr);
+    if (struct_type) {
+      struct_type->Finalize();
+    }
   }
-
-  if (nested) {
-    return nested->GetAlignment();
-  }
-
-  return CTypeAlignment(type);
+  const auto& added = layout.GetFields().back();
+  offset = added.offset;
+  size = added.size;
 }
 
 void StructInfo::AddField(const std::string& name, CType type, std::shared_ptr<StructInfo> nested, bool is_anonymous) {
   EnsureMutable();
-  if (nested.get() == this) {
-    throw std::invalid_argument("A structure cannot contain itself by value");
-  }
-  if (nested) {
-    nested->Finalize();
-  }
-  FieldInfo field;
-  field.name = name;
-  field.type = type;
-  field.struct_type = nested;
-  field.array_type = nullptr;
-  field.is_anonymous = is_anonymous;
-
-  if (nested) {
-    field.size = nested->GetSize();
-  } else {
-    field.size = CTypeSize(type);
-  }
-
-  fields_.push_back(field);
+  fields_.emplace_back(*aot_layout_, name, type, std::move(nested), nullptr, is_anonymous);
 }
 
 void StructInfo::AddArrayField(const std::string& name, std::shared_ptr<ArrayInfo> array_type) {
   EnsureMutable();
-  array_type->Finalize();
-  FieldInfo field;
-  field.name = name;
-  field.type = CType::CTYPES_ARRAY;
-  field.struct_type = nullptr;
-  field.array_type = array_type;
-  field.size = array_type->GetSize();
-  field.is_anonymous = false;
-
-  fields_.push_back(field);
-}
-
-void StructInfo::CalculateLayout() {
-  EnsureMutable();
-  if (fields_.empty()) {
-    size_ = 0;
-    alignment_ = min_alignment_;
-    return;
-  }
-
-  size_t current_offset = 0;
-  size_t max_alignment = min_alignment_;
-
-  constexpr size_t kMaxLayoutSize = SIZE_MAX / 2;
-  auto checked_add = [](size_t a, size_t b) -> size_t {
-    if (b > kMaxLayoutSize - a) {
-      throw std::overflow_error("Struct layout size overflow");
-    }
-    return a + b;
-  };
-
-  for (auto& field : fields_) {
-    size_t field_alignment = GetTypeAlignment(field.type, field.struct_type, field.array_type);
-    max_alignment = std::max(max_alignment, field_alignment);
-
-    if (is_union_) {
-      // Union: tutti i campi allo stesso offset 0
-      field.offset = 0;
-    } else {
-      // Struct: allinea offset al boundary del tipo
-      size_t padding = (field_alignment - (current_offset % field_alignment)) % field_alignment;
-      current_offset = checked_add(current_offset, padding);
-      field.offset = current_offset;
-      current_offset = checked_add(current_offset, field.size);
-    }
-  }
-
-  alignment_ = max_alignment;
-
-  if (is_union_) {
-    // Unione: dimensione = massimo delle dimensioni dei campi
-    size_ = 0;
-    for (const auto& field : fields_) {
-      size_ = std::max(size_, field.size);
-    }
-  } else {
-    // Struct: size = offset finale + padding finale
-    size_ = current_offset;
-  }
-
-  // Padding finale per allineare la struct stessa
-  size_t final_padding = (alignment_ - (size_ % alignment_)) % alignment_;
-  size_ = checked_add(size_, final_padding);
+  fields_.emplace_back(*aot_layout_, name, CType::CTYPES_ARRAY, nullptr, std::move(array_type), false);
 }
 
 bool StructInfo::JSToStruct(Napi::Env env,
                             Napi::Object obj,
                             std::span<uint8_t> buffer,
                             std::vector<Napi::ObjectReference>* owners) {
-  if (buffer.size() < size_) {
+  const size_t total_size = GetSize();
+  if (buffer.size() < total_size) {
     Napi::TypeError::New(env, "Buffer too small for struct").ThrowAsJavaScriptException();
     return false;
   }
 
   // Inizializza buffer a zero
-  std::ranges::fill(buffer.first(size_), uint8_t{0});
+  std::ranges::fill(buffer.first(total_size), uint8_t{0});
 
   // Copia ogni campo
   for (const auto& field : fields_) {
@@ -308,11 +243,13 @@ ArrayInfo::ArrayInfo(CType element_type, size_t count, std::shared_ptr<StructInf
     throw std::overflow_error("Array layout size overflow");
   }
   size_ = element_size_ * count_;
+  aot_layout_ = std::make_shared<aotffi::ArrayLayout>(static_cast<aotffi::TypeKind>(element_type), count,
+                                                      element_struct ? element_struct->GetAotLayoutPtr() : nullptr);
 }
 
 ArrayInfo::~ArrayInfo() = default;
 
-void ArrayInfo::Finalize() {
+void ArrayInfo::Finalize() noexcept {
   if (element_struct_) {
     element_struct_->Finalize();
   }

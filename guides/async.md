@@ -43,7 +43,7 @@ await executor.close(); // waits for the accepted calls, then stops the thread
 - Calls run one at a time, in arrival order; each promise settles once.
 - The executor thread has an 8 MiB stack on every platform (as the libuv
   workers used by `callAsync`), so large structures passed by value, which
-  libffi copies onto the stack, work as on the JavaScript thread.
+  the AOT call trampoline copies onto the stack, work as on the JavaScript thread.
 - The thread starts with the first call. Pending calls keep the process
   alive; an idle executor does not, and is collected with its thread when no
   longer referenced. `close()` rejects new calls, waits for the accepted ones

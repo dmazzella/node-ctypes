@@ -18,6 +18,10 @@
 #include <string.h>
 #include <wchar.h>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -146,8 +150,10 @@ __attribute__((destructor)) static void fixture_on_unload(void) {
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #define FIXTURE_ALIGN16 __declspec(align(16))
+#define FIXTURE_TYPE_ALIGN16 __declspec(align(16))
 #else
 #define FIXTURE_ALIGN16 _Alignas(16)
+#define FIXTURE_TYPE_ALIGN16 __attribute__((aligned(16)))
 #endif
 
 /* Array parameters: arrays are passed by address. */
@@ -722,8 +728,8 @@ FIXTURE_API struct FixtureDerived fixture_derived_make(int32_t x, int8_t y, int8
 }
 
 /* _align_ = 16 */
-struct FixtureAligned {
-  FIXTURE_ALIGN16 uint8_t a;
+struct FIXTURE_TYPE_ALIGN16 FixtureAligned {
+  uint8_t a;
   uint32_t b;
 };
 
@@ -1635,8 +1641,8 @@ FIXTURE_API struct FixtureTagged fixture_tagged_make(int32_t tag, int32_t i) {
 /* An indirect aggregate (larger than 16 bytes) after the integer registers and
    one 8-byte stack slot: its pointer takes an 8-byte, 8-aligned slot, not one
    aligned like the aggregate (libffi before 3.8.1 used 16 here on aarch64). */
-struct FixtureAligned32 {
-  FIXTURE_ALIGN16 int64_t a;
+struct FIXTURE_TYPE_ALIGN16 FixtureAligned32 {
+  int64_t a;
   int64_t b, c, d;
 };
 
@@ -1662,6 +1668,12 @@ static int64_t fixture_sum_bytes24(const struct FixtureBytes24* value) {
   return sum;
 }
 
+/* Unlike _align_ on the outer type, a 16-aligned member gives the argument
+   copy a natural alignment of 16 on AAPCS64. */
+struct FixtureAlignedMember {
+  struct FixtureAligned fields;
+};
+
 /* Several indirect aggregates (> 16 bytes) after the integer registers,
    interleaved with 16-aligned stack aggregates: libffi before 3.8.2 could
    reserve too little AArch64 stack for them (GHSA-wc36-xxj4-cxh5). */
@@ -1674,16 +1686,16 @@ FIXTURE_API int64_t fixture_many_large_aligned(struct FixtureBytes24 b0,
                                                struct FixtureBytes24 b6,
                                                struct FixtureBytes24 b7,
                                                struct FixtureBytes24 b8,
-                                               struct FixtureAligned a0,
+                                               struct FixtureAlignedMember a0,
                                                struct FixtureBytes24 b9,
-                                               struct FixtureAligned a1,
-                                               struct FixtureAligned a2,
+                                               struct FixtureAlignedMember a1,
+                                               struct FixtureAlignedMember a2,
                                                struct FixtureBytes24 b10,
                                                struct FixtureAligned32 big,
-                                               struct FixtureAligned a3,
+                                               struct FixtureAlignedMember a3,
                                                int64_t tail) {
   const struct FixtureBytes24* bs[11] = {&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10};
-  const struct FixtureAligned* as[4] = {&a0, &a1, &a2, &a3};
+  const struct FixtureAligned* as[4] = {&a0.fields, &a1.fields, &a2.fields, &a3.fields};
   int64_t sum = 0;
   for (int i = 0; i < 11; i++) {
     sum += (int64_t)(i + 1) * fixture_sum_bytes24(bs[i]);
@@ -2491,5 +2503,206 @@ FIXTURE_TEST_SIZE(8, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h')
 FIXTURE_TEST_SIZE(9, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i')
 FIXTURE_TEST_SIZE(10, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j')
 #undef FIXTURE_TEST_SIZE
+
+/* ============================================================================
+ * AOT FFI ABI regression fixtures:
+ * 1. Outgoing stack 16-byte alignment (zero-stack and spilled-stack calls,
+ *    with aligned 128-bit SSE2 store on x86-64).
+ * 2. 16-byte over-aligned single-field structs (SysV (SSE, NO_CLASS) and
+ *    (INTEGER, NO_CLASS) — trailing padding eightbyte must not consume or
+ *    clobber gp[0]).
+ * 3. 16-byte over-aligned single-double union (ARM64 non-HFA composite due to
+ *    8 bytes of tail padding: GP X0/X1, not FP D0/D1).
+ * 4. 32-byte over-aligned spilled HFA on POSIX x64 / ARM64.
+ * 5. > 16-argument callback dispatch (heap scratch path) and f64 callback loop
+ *    for concurrent worker teardown testing.
+ * ============================================================================ */
+
+struct FixtureLocalAlign16 {
+  FIXTURE_ALIGN16 int32_t lanes[4];
+};
+
+FIXTURE_API int32_t fixture_stack_align16_zero_stack(int32_t seed) {
+  volatile struct FixtureLocalAlign16 box;
+  if (((uintptr_t)&box & 15u) != 0) {
+    return -1;
+  }
+#if defined(__x86_64__) || defined(_M_X64)
+  __m128i vec = _mm_set_epi32(seed + 3, seed + 2, seed + 1, seed);
+  _mm_store_si128((__m128i*)&box, vec);
+#else
+  box.lanes[0] = seed;
+  box.lanes[1] = seed + 1;
+  box.lanes[2] = seed + 2;
+  box.lanes[3] = seed + 3;
+#endif
+  return box.lanes[0] + box.lanes[3];
+}
+
+FIXTURE_API int64_t fixture_stack_align16_spilled(int64_t a0,
+                                                  int64_t a1,
+                                                  int64_t a2,
+                                                  int64_t a3,
+                                                  int64_t a4,
+                                                  int64_t a5,
+                                                  int64_t a6,
+                                                  int64_t a7,
+                                                  int32_t seed) {
+  const int32_t pair = fixture_stack_align16_zero_stack(seed);
+  if (pair < 0) {
+    return -1;
+  }
+  return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + pair;
+}
+
+#if defined(_MSC_VER) && !defined(__clang__)
+typedef __declspec(align(16)) struct {
+  double d;
+} FixtureAligned16Double;
+typedef __declspec(align(16)) struct {
+  int32_t x;
+} FixtureAligned16Int;
+typedef __declspec(align(16)) union {
+  double a;
+  double b;
+} FixtureAligned16DoubleUnion;
+#else
+typedef struct __attribute__((aligned(16))) {
+  double d;
+} FixtureAligned16Double;
+typedef struct __attribute__((aligned(16))) {
+  int32_t x;
+} FixtureAligned16Int;
+typedef union __attribute__((aligned(16))) {
+  double a;
+  double b;
+} FixtureAligned16DoubleUnion;
+#endif
+
+FIXTURE_API double fixture_aligned16_double_after_int(int32_t tag, FixtureAligned16Double v) {
+  return (double)tag * 100.0 + v.d;
+}
+
+FIXTURE_API FixtureAligned16Double fixture_aligned16_double_make(double d) {
+  FixtureAligned16Double v;
+  memset(&v, 0, sizeof(v));
+  v.d = d;
+  return v;
+}
+
+FIXTURE_API double fixture_aligned16_double_callback(double (*cb)(int32_t, FixtureAligned16Double),
+                                                     int32_t tag,
+                                                     double d) {
+  FixtureAligned16Double v;
+  memset(&v, 0, sizeof(v));
+  v.d = d;
+  return cb(tag, v);
+}
+
+FIXTURE_API int64_t fixture_aligned16_int_after_int(int32_t tag, FixtureAligned16Int v) {
+  return (int64_t)tag * 1000 + v.x;
+}
+
+FIXTURE_API FixtureAligned16Int fixture_aligned16_int_make(int32_t x) {
+  FixtureAligned16Int v;
+  memset(&v, 0, sizeof(v));
+  v.x = x;
+  return v;
+}
+
+FIXTURE_API int64_t fixture_aligned16_int_callback(int64_t (*cb)(int32_t, FixtureAligned16Int),
+                                                   int32_t tag,
+                                                   int32_t x) {
+  FixtureAligned16Int v;
+  memset(&v, 0, sizeof(v));
+  v.x = x;
+  return cb(tag, v);
+}
+
+FIXTURE_API int64_t fixture_aligned16_union_double_abi(FixtureAligned16DoubleUnion u,
+                                                       int64_t gp_after,
+                                                       double fp_after) {
+  return (int64_t)(u.a * 10.0) + gp_after * 100 + (int64_t)(fp_after * 1000.0);
+}
+
+FIXTURE_API int64_t fixture_aligned16_union_double_abi_ref(double a, int64_t gp_after, double fp_after) {
+  FixtureAligned16DoubleUnion u;
+  memset(&u, 0, sizeof(u));
+  u.a = a;
+  int64_t (*volatile call)(FixtureAligned16DoubleUnion, int64_t, double) = fixture_aligned16_union_double_abi;
+  return call(u, gp_after, fp_after);
+}
+
+FIXTURE_API FixtureAligned16DoubleUnion fixture_aligned16_union_double_make(double a) {
+  FixtureAligned16DoubleUnion u;
+  memset(&u, 0, sizeof(u));
+  u.a = a;
+  return u;
+}
+
+FIXTURE_API int64_t fixture_aligned16_union_double_callback(int64_t (*cb)(FixtureAligned16DoubleUnion, int64_t, double),
+                                                            double a,
+                                                            int64_t gp_after,
+                                                            double fp_after) {
+  FixtureAligned16DoubleUnion u;
+  memset(&u, 0, sizeof(u));
+  u.a = a;
+  return cb(u, gp_after, fp_after);
+}
+
+#ifndef _MSC_VER
+struct FixtureOverAligned32Hfa {
+  _Alignas(32) double v[4];
+};
+
+FIXTURE_API double fixture_overaligned32_hfa_spilled(double d0,
+                                                     double d1,
+                                                     double d2,
+                                                     double d3,
+                                                     double d4,
+                                                     double d5,
+                                                     double d6,
+                                                     double d7,
+                                                     float odd,
+                                                     struct FixtureOverAligned32Hfa h) {
+  if (((uintptr_t)&h & 31u) != 0) {
+    return -1.0;
+  }
+  return d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7 + odd + h.v[0] * 2.0 + h.v[1] * 3.0 + h.v[2] * 5.0 + h.v[3] * 7.0;
+}
+#endif
+
+FIXTURE_API int64_t fixture_callback_20_args(int64_t (*cb)(int32_t,
+                                                           int32_t,
+                                                           int32_t,
+                                                           int32_t,
+                                                           int32_t,
+                                                           int32_t,
+                                                           int32_t,
+                                                           int32_t,
+                                                           int32_t,
+                                                           int32_t,
+                                                           double,
+                                                           double,
+                                                           double,
+                                                           double,
+                                                           double,
+                                                           double,
+                                                           double,
+                                                           double,
+                                                           double,
+                                                           double),
+                                             int32_t base) {
+  return cb(base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7, base + 8, base + 9, base + 10, 0.5,
+            1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5);
+}
+
+FIXTURE_API double fixture_callback_f64_loop(double (*cb)(int32_t), int32_t count) {
+  double sum = 0.0;
+  for (int32_t i = 0; i < count; ++i) {
+    sum += cb(i);
+  }
+  return sum;
+}
 
 #include "ctypes_test_generated.h"
