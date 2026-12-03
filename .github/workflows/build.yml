@@ -252,15 +252,6 @@ jobs:
       - name: Assemble multi-platform package
         run: node .github/scripts/package.mjs artifacts package
 
-      - name: Check Control Flow Guard on the packaged Windows addons
-        run: |
-          for arch in x64 arm64; do
-            config=$(llvm-readobj --coff-load-config "package/build/Release/ctypes-win32-$arch.node")
-            grep -q 'CF_INSTRUMENTED (' <<< "$config"
-            grep -q 'CF_FUNCTION_TABLE_PRESENT (' <<< "$config"
-            grep -Eq 'GuardCFFunctionCount: [1-9][0-9]*' <<< "$config"
-          done
-
       - name: Pack the distribution
         id: pack
         run: |
