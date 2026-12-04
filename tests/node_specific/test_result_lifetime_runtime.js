@@ -454,34 +454,35 @@ describe("returned structure and union ownership", { skip: !existsSync(fixture) 
     const script = `
       import * as c from ${JSON.stringify(import.meta.resolve("node-ctypes"))};
       const lib = new c.CDLL(${JSON.stringify(fixture)});
-      const waitUs = lib.func("fixture_busy_wait_us", c.c_uint32, [c.c_uint32]);
+      const invoke = lib.func("fixture_callback_zero", c.c_int32, [c.c_void_p]);
       const exec = new c.Executor({ spin: 0 });
       class PackedPtr extends c.Structure {
         static _pack_ = 4;
         static _fields_ = [["tag", c.c_int32], ["ptr", c.c_char_p]];
       }
       const fn = lib.func("fixture_bytes_12_echo", PackedPtr, [PackedPtr]);
-      let completed = false;
-      const blocker = waitUs.callOn(exec, 500_000);
-      const { weakBuf, p } = (() => {
-        const s = new PackedPtr(1, "hello_packed_structure_uaf_test");
-        return {
-          weakBuf: new WeakRef(s._buffer),
-          p: fn._ffi.callOn({ executor: exec, signal: undefined, job: 0 }, s._buffer).finally(() => {
-            completed = true;
-          }),
-        };
-      })();
-      for (let i = 0; i < 5; i++) {
+      let weakBuf;
+      // The executor cannot start its next job until this JS callback returns.
+      const check = c.threadSafeCallback(() => {
         gc();
-        await new Promise((r) => setTimeout(r, 5));
+        return weakBuf.deref() !== undefined ? 1 : 0;
+      }, c.c_int32, []);
+      try {
+        const blocker = invoke.callOn(exec, check.pointer);
+        const pending = (() => {
+          const s = new PackedPtr(1, "queued value");
+          weakBuf = new WeakRef(s._buffer);
+          return fn._ffi.callOn({ executor: exec, signal: undefined, job: 0 }, s._buffer);
+        })();
+        const [alive] = await Promise.all([blocker, pending]);
+        console.log(JSON.stringify(alive === 1));
+      } finally {
+        await exec.close();
+        check.release();
+        lib.close();
       }
-      const aliveWhileQueued = !completed && weakBuf.deref() !== undefined;
-      await Promise.all([blocker, p]);
-      await exec.close();
-      console.log(JSON.stringify(aliveWhileQueued));
     `;
-    const child = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], { encoding: "utf8" });
+    const child = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
     assert.equal(child.status, 0, child.stderr);
     assert.equal(JSON.parse(child.stdout), true);
   });

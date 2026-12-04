@@ -353,6 +353,64 @@ inline void StoreNarrowIntegerValue(TypeKind type,
   }
 }
 
+// Informazioni componibili sui campi: compatibilità del modello dati e forma
+// HFA. I figli sono congelati all'inserimento, anche quando il layout padre
+// è ancora mutabile. La classificazione non deve ripercorrere il grafo.
+struct AggregateTraits {
+  static constexpr uint8_t AbiBit(AbiKind abi) noexcept {
+    return static_cast<uint8_t>(1u << static_cast<unsigned>(abi));
+  }
+  static constexpr uint8_t kAllAbis = 0x1f;
+  uint8_t abi_mask = kAllAbis;
+  uint8_t fp_size = 0;
+  uint8_t fp_count = 0;
+
+  static constexpr AggregateTraits Scalar(TypeKind type, AbiKind abi) noexcept {
+    AggregateTraits t;
+    const auto size = TypeSize(type, abi);
+    if (type == TypeKind::kLong || type == TypeKind::kULong || type == TypeKind::kWChar ||
+        type == TypeKind::kLongDouble) {
+      t.abi_mask = 0;
+      for (AbiKind other :
+           {AbiKind::kWin64, AbiKind::kSysV, AbiKind::kLinuxArm64, AbiKind::kAppleArm64, AbiKind::kWinArm64}) {
+        if (TypeSize(type, other) == size && TypeAlignment(type, other) == TypeAlignment(type, abi)) {
+          t.abi_mask |= AbiBit(other);
+        }
+      }
+    }
+    if (type == TypeKind::kFloat || type == TypeKind::kDouble || type == TypeKind::kLongDouble) {
+      t.fp_size = static_cast<uint8_t>(size);
+      t.fp_count = 1;
+    }
+    return t;
+  }
+
+  [[nodiscard]] constexpr AggregateTraits ForStorage(size_t size, bool memory_class = false) const noexcept {
+    auto t = *this;
+    if (size == 0 || size > 0x7fff'ffffu) {
+      t.abi_mask = 0;
+    }
+    if (memory_class || fp_count * static_cast<size_t>(fp_size) != size) {
+      t.fp_count = 0;
+    }
+    return t;
+  }
+
+  constexpr void Append(AggregateTraits child, bool first, bool is_union) noexcept {
+    if (first) {
+      *this = child;
+      return;
+    }
+    abi_mask &= child.abi_mask;
+    if (fp_count == 0 || child.fp_count == 0 || child.fp_size != fp_size) {
+      fp_count = 0;
+    } else {
+      const auto count = is_union ? std::max<unsigned>(fp_count, child.fp_count) : fp_count + child.fp_count;
+      fp_count = count <= 4 ? static_cast<uint8_t>(count) : 0;
+    }
+  }
+};
+
 // Pure C++20 aggregate layout descriptor (structs, unions and fixed-length arrays).
 // Immutable once Finalize() is called; non-assignable so shared references cannot be overwritten.
 class StructLayout {
@@ -390,6 +448,10 @@ class StructLayout {
         throw std::overflow_error("Array layout size overflow");
       }
       size_ = count_ * element_size_;
+      traits_ = element_struct_ ? element_struct_->GetTraits() : AggregateTraits::Scalar(element_type_, abi_);
+      traits_.fp_count =
+        count_ <= 4 && count_ * traits_.fp_count <= 4 ? static_cast<uint8_t>(count_ * traits_.fp_count) : 0;
+      traits_ = traits_.ForStorage(size_);
     }
 
     Array(const Array&) = default;
@@ -402,6 +464,7 @@ class StructLayout {
     [[nodiscard]] size_t GetSize() const noexcept { return size_; }
     [[nodiscard]] size_t GetAlignment() const noexcept { return alignment_; }
     [[nodiscard]] AbiKind GetAbi() const noexcept { return abi_; }
+    [[nodiscard]] AggregateTraits GetTraits() const noexcept { return traits_; }
     [[nodiscard]] const std::shared_ptr<StructLayout>& GetElementStruct() const noexcept { return element_struct_; }
 
    private:
@@ -411,6 +474,7 @@ class StructLayout {
     size_t element_size_ = 0;
     size_t size_ = 0;
     size_t alignment_ = 1;
+    AggregateTraits traits_;
     std::shared_ptr<StructLayout> element_struct_;
   };
 
@@ -454,15 +518,18 @@ class StructLayout {
     EnsureMutable();
     size_t field_size = 0;
     size_t field_align = 1;
+    bool child_memory_class = false;
     if (nested) {
       if (type != TypeKind::kStruct && type != TypeKind::kUnion) {
         throw std::invalid_argument("Nested StructLayout requires kStruct or kUnion field type");
       }
-      if (ContainsLayout(nested.get(), this)) {
+      // Ogni discendente proprio è già congelato; solo la radice può essere this.
+      if (nested.get() == this) {
         throw std::invalid_argument("A structure cannot contain itself by value");
       }
       field_size = nested->GetSize();
       field_align = nested->GetAlignment();
+      child_memory_class = nested->HasEffectiveMemoryClass();
     } else {
       if (!IsValidScalarType(type)) {
         throw std::invalid_argument("Invalid scalar field type for StructLayout");
@@ -498,10 +565,13 @@ class StructLayout {
       child->Finalize();
     }
 
+    const auto& child = fields_.back().struct_type;
+    traits_.Append(child ? child->GetTraits() : AggregateTraits::Scalar(type, abi_), fields_.size() == 1, is_union_);
     raw_size_ = next_raw_size;
     max_field_align_ = next_max_field_align;
     alignment_ = next_align;
     size_ = next_size;
+    nested_memory_class_ = nested_memory_class_ || child_memory_class;
   }
 
   void AddArrayField(std::shared_ptr<Array> array_type) {
@@ -509,9 +579,8 @@ class StructLayout {
     if (!array_type) {
       throw std::invalid_argument("Array field requires a non-null ArrayLayout");
     }
-    if (const auto& elem = array_type->GetElementStruct(); elem && ContainsLayout(elem.get(), this)) {
-      throw std::invalid_argument("A structure cannot contain itself by value");
-    }
+    const auto& elem = array_type->GetElementStruct();
+    const bool child_memory_class = elem && elem->HasEffectiveMemoryClass();
 
     const size_t field_size = array_type->GetSize();
     const size_t field_align = array_type->GetAlignment();
@@ -539,10 +608,12 @@ class StructLayout {
     field.array_type = std::move(array_type);
     fields_.push_back(std::move(field));
 
+    traits_.Append(fields_.back().array_type->GetTraits(), fields_.size() == 1, is_union_);
     raw_size_ = next_raw_size;
     max_field_align_ = next_max_field_align;
     alignment_ = next_align;
     size_ = next_size;
+    nested_memory_class_ = nested_memory_class_ || child_memory_class;
   }
 
   void Finalize() noexcept { finalized_ = true; }
@@ -554,6 +625,10 @@ class StructLayout {
   [[nodiscard]] const std::vector<Field>& GetFields() const noexcept { return fields_; }
   [[nodiscard]] bool IsUnion() const noexcept { return is_union_; }
   [[nodiscard]] bool HasMemoryClass() const noexcept { return memory_class_; }
+  [[nodiscard]] bool HasEffectiveMemoryClass() const noexcept { return memory_class_ || nested_memory_class_; }
+  [[nodiscard]] AggregateTraits GetTraits() const noexcept {
+    return traits_.ForStorage(size_, HasEffectiveMemoryClass());
+  }
   [[nodiscard]] bool IsFinalized() const noexcept { return finalized_; }
 
  private:
@@ -571,24 +646,6 @@ class StructLayout {
     return CheckedAdd(value, pad);
   }
 
-  static bool ContainsLayout(const StructLayout* candidate, const StructLayout* target) noexcept {
-    if (candidate == nullptr) {
-      return false;
-    }
-    if (candidate == target) {
-      return true;
-    }
-    for (const auto& field : candidate->fields_) {
-      if (field.struct_type && ContainsLayout(field.struct_type.get(), target)) {
-        return true;
-      }
-      if (field.array_type && ContainsLayout(field.array_type->GetElementStruct().get(), target)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   void EnsureMutable() const {
     if (finalized_) {
       throw std::logic_error(kFinalizedError);
@@ -603,7 +660,9 @@ class StructLayout {
   size_t alignment_ = 1;
   size_t min_alignment_ = 1;
   bool memory_class_ = false;
+  bool nested_memory_class_ = false;
   bool finalized_ = false;
+  AggregateTraits traits_;
   std::vector<Field> fields_;
 };
 

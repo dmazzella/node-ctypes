@@ -29,6 +29,7 @@
     .p2align 4
 SYM(aotffi_call):
     .cfi_startproc
+    .byte   0xf3, 0x0f, 0x1e, 0xfa  // endbr64
     pushq   %rbp
     .cfi_def_cfa_offset 16
     .cfi_offset %rbp, -16
@@ -135,6 +136,7 @@ SYM(aotffi_call):
     .p2align 4
 aotffi_cb_entry:
     .cfi_startproc
+    .byte   0xf3, 0x0f, 0x1e, 0xfa  // endbr64
     pushq   %rbp
     .cfi_def_cfa_offset 16
     .cfi_offset %rbp, -16
@@ -223,4 +225,14 @@ SYM(aotffi_cb_table):
 
 #if defined(__ELF__)
     .section .note.GNU-stack,"",@progbits
+    .section .note.gnu.property,"a",@note
+    .p2align 3
+    .long   4
+    .long   16
+    .long   5
+    .asciz  "GNU"
+    .long   0xc0000002              // GNU_PROPERTY_X86_FEATURE_1_AND
+    .long   4
+    .long   3                       // IBT | SHSTK
+    .p2align 3
 #endif

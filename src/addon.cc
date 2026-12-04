@@ -908,6 +908,9 @@ Napi::Value CTypesAddon::SetArgumentError(const Napi::CallbackInfo& info) {
 // scratch è un ArrayBuffer interno di lib/index.js, mai esposto né staccato:
 // il suo indirizzo resta valido finché il riferimento lo tiene vivo.
 Napi::Value CTypesAddon::SetEntryExtrasConverter(const Napi::CallbackInfo& info) {
+  if (entry_conversion_depth != 0) {
+    throw Napi::Error::New(info.Env(), "Cannot replace an active extra argument converter");
+  }
   Napi::Env env = info.Env();
   if (info.Length() < 2 || !info[0].IsFunction() || !info[1].IsArrayBuffer() ||
       info[1].As<Napi::ArrayBuffer>().ByteLength() < kEntryExtrasScratchSize) {

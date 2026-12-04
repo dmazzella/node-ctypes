@@ -48,16 +48,62 @@ Napi::Value FFIFunction::CallAsync(const Napi::CallbackInfo& info) {
   return CallAsyncArguments(FunctionArguments{info}, errcheck.IsEmpty() ? nullptr : &errcheck, nullptr, typed);
 }
 
+napi_value FFIFunction::FastCallAsync(napi_env env, napi_callback_info info) {
+  return GuardNapiCall(env, [&]() -> napi_value {
+    Napi::CallbackInfo cb(env, info);
+    return static_cast<FFIFunction*>(cb.Data())->CallAsync(cb);
+  });
+}
+
+napi_value FFIFunction::FastCallAsyncResult(napi_env env, napi_callback_info info) {
+  return GuardNapiCall(env, [&]() -> napi_value {
+    Napi::CallbackInfo cb(env, info);
+    return static_cast<FFIFunction*>(cb.Data())->CallAsyncResult(cb);
+  });
+}
+
+Napi::Value FFIFunction::InstallFastAsync(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  Napi::Object self = Value();
+  const napi_property_descriptor owner_prop = {"_ffiFunction", nullptr, nullptr,      nullptr,
+                                               nullptr,        self,    napi_default, nullptr};
+  const Napi::Function fast_async = napi_fast::NewFunction(env, "callAsync", &FFIFunction::FastCallAsync, this);
+  const Napi::Function fast_async_res =
+    napi_fast::NewFunction(env, "_callAsyncResult", &FFIFunction::FastCallAsyncResult, this);
+  napi_fast::DefineProperties(env, fast_async, std::span(&owner_prop, 1));
+  napi_fast::DefineProperties(env, fast_async_res, std::span(&owner_prop, 1));
+  const auto writable_cfg = static_cast<napi_property_attributes>(napi_writable | napi_configurable);
+  const std::array<napi_property_descriptor, 2> async_props = {{
+    {"callAsync", nullptr, nullptr, nullptr, nullptr, fast_async, writable_cfg, nullptr},
+    {"_callAsyncResult", nullptr, nullptr, nullptr, nullptr, fast_async_res, writable_cfg, nullptr},
+  }};
+  napi_fast::DefineProperties(env, self, async_props);
+  return env.Undefined();
+}
+
 Napi::Value FFIFunction::SetAsyncResultHandler(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 1 || !info[0].IsFunction()) {
-    throw Napi::TypeError::New(env, "_setAsyncResultHandler(handler[, 'word'])");
+    throw Napi::TypeError::New(env, "_setAsyncResultHandler(handler[, 'word' | 'borrowed'])");
   }
   size_t word_size = 0;
   if (info.Length() > 1 && !info[1].IsUndefined()) {
-    word_size = return_struct_info_ && struct_as_buffer_ ? return_struct_info_->GetSize() : 0;
-    if (!info[1].IsString() || info[1].As<Napi::String>().Utf8Value() != "word" || (word_size != 4 && word_size != 8)) {
-      throw Napi::TypeError::New(env, "word result handler requires a 4- or 8-byte structure");
+    if (!info[1].IsString()) {
+      throw Napi::TypeError::New(env, "async result mode must be a string");
+    }
+    const std::string mode = info[1].As<Napi::String>().Utf8Value();
+    if (mode == "word") {
+      word_size = return_struct_info_ && struct_as_buffer_ ? return_struct_info_->GetSize() : 0;
+      if (word_size != 4 && word_size != 8) {
+        throw Napi::TypeError::New(env, "word result handler requires a 4- or 8-byte structure");
+      }
+    } else if (mode == "borrowed") {
+      if (!return_struct_info_ || !struct_as_buffer_ || struct_result_data_ == nullptr) {
+        throw Napi::TypeError::New(env, "borrowed result handler requires a struct_buffer return");
+      }
+      word_size = kAsyncResultBorrowed;
+    } else {
+      throw Napi::TypeError::New(env, "unsupported async result handler mode");
     }
   }
   async_result_handler_ = Napi::Weak(info[0].As<Napi::Function>());
@@ -113,9 +159,9 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
         continue;
       }
       // Tipo dichiarato dal wrapper JS (istanza SimpleCData): nessuna deduzione.
-      const CType declared = typed.At(position);
+      const CType declared = typed.At(position, expected_argc);
       const VariadicValue extra =
-        declared != CType::CTYPES_VOID ? VariadicValue{declared, info[i]} : InferVariadic(info[i], i);
+        declared != CType::CTYPES_VOID ? VariadicValue{declared, info[i]} : InferVariadic(info[i], i, expected_argc);
       extra_types.push_back(extra.type);
       extra_values.push_back(extra.value);
     }
@@ -155,8 +201,8 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
   std::vector<std::vector<uint8_t>> large_arg_buffers;
   std::vector<size_t> large_arg_indices;  // slot degli argomenti che usano large_arg_buffers (in ordine)
 
-  // Stima spazio stringhe
-  {
+  // Stima spazio stringhe (saltata quando la firma fissa non ha parametri stringa)
+  if (is_variadic || has_string_args_) {
     size_t str_count = 0;
     for (size_t i = 0; i < argc; i++) {
       CType t = (i < expected_argc) ? arg_types_[i] : extra_types[i - expected_argc];
@@ -626,6 +672,8 @@ void FFIFunction::PreparedCall::Complete(Napi::Env env, bool open_scope) {
       result = Napi::BigInt::New(env, LoadAs<uint64_t>(return_ptr_));
     } else if (word_size == 4) {
       result = Napi::Number::New(env, LoadAs<uint32_t>(return_ptr_));
+    } else if (word_size == kAsyncResultBorrowed && ffi_function_->struct_result_data_ != nullptr) {
+      result = ffi_function_->StructResult(return_ptr_);
     } else {
       result = FFIFunction::ConvertReturn(env, return_ptr_, return_type_, return_struct_info_, return_array_info_,
                                           struct_as_buffer_, scalar_as_buffer_);
@@ -667,20 +715,32 @@ void FFIFunction::PreparedCall::Complete(Napi::Env env, bool open_scope) {
 void FFIFunction::CallWorker::Execute() {
   // *** THREAD DEL WORKER - Nessun accesso a V8! ***
   call_.Run(false);
-  if (call_.Failed()) {
-    SetError(call_.FailureMessage());
+}
+
+void FFIFunction::CallWorker::OnWorkComplete(Napi::Env env, napi_status status) {
+  if (status != napi_ok) [[unlikely]] {
+    if (env == nullptr || status == napi_closing || napi_fast::CannotRunJs(env)) {
+      Destroy();
+      return;
+    }
+    SetError(status == napi_cancelled ? "Asynchronous call cancelled" : "Asynchronous work did not complete");
   }
+  // AsyncWorker salta il callback per napi_cancelled. Qui anche l'annullamento
+  // passa da OnError, sotto l'HandleScope gestito da AsyncWorker.
+  Napi::AsyncWorker::OnWorkComplete(env, napi_ok);
 }
 
 void FFIFunction::CallWorker::OnOK() {
-  call_.Complete(Env(), false);
+  try {
+    call_.Complete(Env(), false);
+  } catch (const Napi::Error& error) {
+    OnError(error);
+  } catch (const std::exception& error) {
+    OnError(Napi::Error::New(Env(), error.what()));
+  }
 }
 
 void FFIFunction::CallWorker::OnError(const Napi::Error& error) {
-  if (call_.Fault().code != 0) {
-    call_.Reject(ForeignFaultError(Env(), call_.Fault()).Value());
-    return;
-  }
   call_.Reject(error.Value());
 }
 

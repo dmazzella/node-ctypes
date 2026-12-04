@@ -253,6 +253,26 @@ AotTestAligned16Union aot_c_aligned16_union_make(double a) {
   return u;
 }
 
+double aot_c_spilled_aligned16_hfa(double d0,
+                                   double d1,
+                                   double d2,
+                                   double d3,
+                                   double d4,
+                                   double d5,
+                                   double d6,
+                                   double d7,
+                                   float odd,
+                                   AotTestAligned16HfaF32x4 h,
+                                   double tail) {
+  return d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7 + (double)odd + (double)h.v[0] * 2.0 + (double)h.v[1] * 3.0 +
+         (double)h.v[2] * 5.0 + (double)h.v[3] * 7.0 + tail * 10.0;
+}
+
+double aot_c_invoke_spilled_aligned16_hfa(AotSpilledAligned16HfaFn* fn) {
+  AotTestAligned16HfaF32x4 h = {{1.5f, 2.5f, 3.5f, 4.5f}};
+  return fn(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.5f, h, 9.0);
+}
+
 #ifndef _MSC_VER
 int64_t aot_c_overaligned32_call(int64_t a0,
                                  int64_t a1,

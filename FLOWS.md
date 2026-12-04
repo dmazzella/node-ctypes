@@ -1,9 +1,16 @@
 # Flussi di node-ctypes
 
 Diagrammi Mermaid dei percorsi nel livello JavaScript e nell'addon C++.
-Riferimento: versione 2.17.0 (`2026-12-03`, sezione
-[2.17.0](./CHANGELOG.md#2170---2026-12-03) del CHANGELOG: backend FFI AOT C++20
-e assembly standalone in [deps/aotffi](./deps/aotffi/README.md) al posto di
+Riferimento: versione 2.17.1 (`2026-12-04`, sezione
+[2.17.1](./CHANGELOG.md#2171---2026-12-04) del CHANGELOG: hardening ELF Linux
+(`-Wl,-z,relro,-z,now`, `-fcf-protection=branch`, `-mbranch-protection=bti`,
+verifica [check-linux-elf.sh](./.github/scripts/check-linux-elf.sh)),
+conservazione della larghezza degli scalari tipizzati senza `argtypes` (anche
+async/`callOn`), isolamento per-chiamata di `ConvertEntryExtras`,
+lifetime `c_wchar_p` nei callback con `RuntimeWarning`, fix allineamento HFA
+Linux ARM64 e scalari byte-swapped a 8 byte, e ingressi `noexcept` estesi
+incluso `InferredEntry`; oltre a [2.17.0](./CHANGELOG.md#2170---2026-12-03):
+backend FFI AOT C++20 e assembly standalone in [deps/aotffi](./deps/aotffi/README.md) al posto di
 `libffi`, `DirectCallFrame` e trampolini callback statici in `.text` con
 supporto Windows Control Flow Guard (`/guard:cf`), costruzione incrementale
 $O(1)$ di `StructLayout` e ingressi sincroni `noexcept` senza frame C++ EH;
@@ -665,16 +672,21 @@ ingresso specializzato al posto del generico `FastEntry`:
   converte direttamente il ritorno. Un oggetto o funzione rinvia a
   `CallEntryFallback`; arità o valori non gestiti ricadono su `FastEntry<4>`.
 - **Firme omogenee di soli `int32` da 1 a 32 argomenti (`AllInt32Entry<Capacity>`)**:
-  con `sig_.CanDirectFrame()` disponibile e ritorno diretto scalare/puntatore.
+  ingresso `noexcept` con `sig_.CanDirectFrame()` disponibile e ritorno diretto scalare/puntatore.
   Converte ogni argomento come `int32` direttamente nel `DirectCallFrame` (con `Capacity`
   in 2, 4, 8, 16 o 32) senza switch sul tipo per argomento e restituisce tramite
   `ReturnScalar`; oggetti/funzioni vanno a `CallEntryFallback`, il resto a
   `FastEntry<Capacity>`.
 - **Firme numeriche miste da 0 a 32 argomenti (`ScalarFrameEntry<Capacity>`)**:
-  con `sig_.CanDirectFrame()` disponibile e ritorno diretto scalare/puntatore
+  ingresso `noexcept` con `sig_.CanDirectFrame()` disponibile e ritorno diretto scalare/puntatore
   (incluse firme nullarie/unarie miste o con ritorno `void`), scrive direttamente
   negli offset di `DirectCallFrame` (con `Capacity` in 2, 4, 8, 16 o 32) evitando lo stato di
   stringhe/puntatori/variadici di `SimpleCall`.
+- **Chiamate senza `argtypes` / inferred (`InferredEntry`)**:
+  ingresso `noexcept` che, tramite `MatchInferredExtras`, verifica lo slot MRU e
+  scrive direttamente gli argomenti dedotti nel `DirectCallFrame` (rispettando
+  la larghezza degli scalari esplicitamente tipizzati come `c_float`, senza
+  promozione implicita a `double` quando il prefisso dichiarato è vuoto).
 - **Sequenze cicliche `(int8, uint8, int16, uint16)` (`MixedEntry`)**: per 4 o
   8–16 argomenti in quell'ordine con ritorno `int32` o `int64` e `sig_.CanDirectFrame()`
   disponibile (`MixedEntry<4|8|12|16>`, o `MixedEntry<0>` per ultimo gruppo
@@ -1008,11 +1020,12 @@ rientrante. Nessun worker consulta lo slot.
 - **Percorso rapido per istanze `SimpleCData` extra**: `scalarInstanceInfo()`
   conserva in cache `primaryScalarAccessor` al primo `registerScalarAccessor`
   evitando di scorrere `scalarAccessors` nel caso comune; il wrapper JS e
-  `FastEntry` (`convertEntryExtras()` + `ConvertEntryExtras` e buffer condiviso
-  da 80 byte `entry_extras_scratch`, oppure `_setTypedExtras`) memorizzano
-  `info.entryRead` per tipo in `scalarTypeInfo` e passano direttamente il tipo e i
-  byte C delle istanze `SimpleCData` built-in senza rileggere proprietà né
-  eseguire deduzione in C++.
+  `FastEntry` (`convertEntryExtras()` + `ConvertEntryExtras` con snapshot sullo
+  stack per singola chiamata dal buffer condiviso `entry_extras_scratch`, oppure
+  `_setTypedExtras`) memorizzano `info.entryRead` per tipo in `scalarTypeInfo`,
+  preservano la larghezza degli scalari tipizzati senza `argtypes` (inclusi
+  `c_float`, `callAsync()` e `callOn()`) e impediscono a getter rientranti di
+  sovrascrivere argomenti già convertiti.
 
 Questo meccanismo non sostituisce una firma esplicita corretta, soprattutto per
 chiamate variadiche e aggregati.

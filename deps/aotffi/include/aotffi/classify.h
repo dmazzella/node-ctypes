@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "aotffi/frame.h"
@@ -75,6 +76,7 @@ struct ReturnPlacement {
 struct DirectFramePlan {
   bool enabled = false;
   bool narrow_int_ret = false;
+  bool needs_gp_zero = false;
   uint8_t win64_fp_mask = 0;
   std::array<uint16_t, kMaxDirectFrameArgs> offsets{};
 };
@@ -92,6 +94,38 @@ struct CallSignature {
   DirectFramePlan direct;
   bool prepared = false;
 
+  CallSignature() = default;
+  CallSignature(const CallSignature&) = default;
+  CallSignature& operator=(const CallSignature&) = default;
+  CallSignature(CallSignature&& other) noexcept
+    : abi(other.abi),
+      ret(other.ret),
+      args(std::move(other.args)),
+      stack_size(std::exchange(other.stack_size, 0)),
+      stack_align(std::exchange(other.stack_align, 16)),
+      indirect_copy_bytes(std::exchange(other.indirect_copy_bytes, 0)),
+      max_indirect_align(std::exchange(other.max_indirect_align, 16)),
+      frame_flags(std::exchange(other.frame_flags, 0)),
+      sse_count(std::exchange(other.sse_count, 0)),
+      direct(std::exchange(other.direct, {})),
+      prepared(std::exchange(other.prepared, false)) {}
+  CallSignature& operator=(CallSignature&& other) noexcept {
+    if (this != &other) {
+      abi = other.abi;
+      ret = other.ret;
+      args = std::move(other.args);
+      stack_size = std::exchange(other.stack_size, 0);
+      stack_align = std::exchange(other.stack_align, 16);
+      indirect_copy_bytes = std::exchange(other.indirect_copy_bytes, 0);
+      max_indirect_align = std::exchange(other.max_indirect_align, 16);
+      frame_flags = std::exchange(other.frame_flags, 0);
+      sse_count = std::exchange(other.sse_count, 0);
+      direct = std::exchange(other.direct, {});
+      prepared = std::exchange(other.prepared, false);
+    }
+    return *this;
+  }
+
   [[nodiscard]] constexpr bool IsHostExecutable() const noexcept { return prepared && abi == kHostAbi; }
   [[nodiscard]] constexpr bool CanDirectFrame() const noexcept { return direct.enabled; }
   [[nodiscard]] AOTFFI_ALWAYS_INLINE uint8_t* DirectAt(DirectCallFrame& df, size_t index) const noexcept {
@@ -108,6 +142,32 @@ struct CallbackSignature {
   size_t max_scratch_align = 16;
   bool sequential_gp_args = false;
   bool prepared = false;
+
+  CallbackSignature() = default;
+  CallbackSignature(const CallbackSignature&) = default;
+  CallbackSignature& operator=(const CallbackSignature&) = default;
+  CallbackSignature(CallbackSignature&& other) noexcept
+    : abi(other.abi),
+      return_kind(other.return_kind),
+      return_type(other.return_type),
+      args(std::move(other.args)),
+      scratch_bytes(std::exchange(other.scratch_bytes, 0)),
+      max_scratch_align(std::exchange(other.max_scratch_align, 16)),
+      sequential_gp_args(std::exchange(other.sequential_gp_args, false)),
+      prepared(std::exchange(other.prepared, false)) {}
+  CallbackSignature& operator=(CallbackSignature&& other) noexcept {
+    if (this != &other) {
+      abi = other.abi;
+      return_kind = other.return_kind;
+      return_type = other.return_type;
+      args = std::move(other.args);
+      scratch_bytes = std::exchange(other.scratch_bytes, 0);
+      max_scratch_align = std::exchange(other.max_scratch_align, 16);
+      sequential_gp_args = std::exchange(other.sequential_gp_args, false);
+      prepared = std::exchange(other.prepared, false);
+    }
+    return *this;
+  }
 
   [[nodiscard]] constexpr bool IsHostExecutable() const noexcept { return prepared && abi == kHostAbi; }
 };

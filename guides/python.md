@@ -140,9 +140,6 @@ differently.
   for `b"?"` and raises `TypeError` for a `str`. Assign byte values
   (`buf[0] = 0x3f`), use `buf.value` / `buf.raw`, or use an
   `array(c_char, n)` instance, whose items follow `c_char`.
-- **An untyped `c_float` instance is promoted to `double`** when passed
-  without `argtypes` to a non-variadic `float` parameter, where CPython passes
-  a `float`. Declare `argtypes` for functions with `float` parameters.
 - **`WinDLL` / `OleDLL` functions check arity as `CDLL`**: with `argtypes`,
   extra arguments are passed and too few raise
   `this function takes at least N arguments (M given)`, where CPython

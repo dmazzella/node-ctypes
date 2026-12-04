@@ -1189,6 +1189,28 @@ describe("Callback pointer results", function () {
     }
   });
 
+  it("retains a wide callback result independently of the trampoline and warns like CPython", async function () {
+    const f = lib.func("fixture_callback_wstring", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_wchar_p]);
+    const warnings = [];
+    const onWarning = (w) => warnings.push(w);
+    process.on("warning", onWarning);
+    try {
+      const saved = (() => {
+        const cb = ctypes.CFUNCTYPE(ctypes.c_wchar_p, ctypes.c_wchar_p)(() => "wide result");
+        try {
+          return f(cb, null);
+        } finally {
+          cb.release();
+        }
+      })();
+      await collect();
+      assert.ok(warnings.some((w) => w.name === "RuntimeWarning" && w.message === "memory leak in callback function."));
+      assert.equal(ctypes.wstring_at(saved), "wide result");
+    } finally {
+      process.off("warning", onWarning);
+    }
+  });
+
   it("keeps a Buffer returned for a CType.STRING result readable by C after a garbage collection, with a RuntimeWarning", async function () {
     const f = lib.func("fixture_callback_string", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p]);
     const warnings = [];

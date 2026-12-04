@@ -66,6 +66,12 @@ class TestNativeFixture(unittest.TestCase):
     def setUp(self):
         self.lib = c.CDLL(str(FIXTURE))
 
+    def test_float_instance_without_argtypes(self):
+        identity = self.lib.fixture_scalar_float
+        identity.restype = c.c_float
+        for n in (1.5, -2.25):
+            self.assertEqual(identity(c.c_float(n)), n)
+
     def test_array_parameters(self):
         Int4 = c.c_int32 * 4
         values = Int4(1, 2, 3, 4)

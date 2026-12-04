@@ -295,20 +295,18 @@ inline void ExecuteCall(const CallSignature& sig, void* fn, void* ret, void** ar
 }
 
 AOTFFI_ALWAYS_INLINE void InitDirectFrame(const CallSignature& sig, DirectCallFrame& df) noexcept {
+  if (sig.direct.needs_gp_zero) [[unlikely]] {
+    if constexpr (kHostAbi == AbiKind::kWin64) {
+      std::memset(df.frame.gp, 0, 4 * sizeof(uint64_t));
+    } else if constexpr (kHostAbi == AbiKind::kSysV) {
+      std::memset(df.frame.gp, 0, 6 * sizeof(uint64_t));
+    } else {
+      std::memset(df.frame.gp, 0, 8 * sizeof(uint64_t));
+    }
+  }
   if constexpr (kHostAbi == AbiKind::kWin64) {
-    std::memset(df.frame.gp, 0, 4 * sizeof(uint64_t));
-    if ((sig.frame_flags & kFlagUseFp) != 0) {
+    if (sig.direct.win64_fp_mask != 0) {
       std::memset(df.frame.fp, 0, 4 * 16);
-    }
-  } else if constexpr (kHostAbi == AbiKind::kSysV) {
-    std::memset(df.frame.gp, 0, 6 * sizeof(uint64_t));
-    if ((sig.frame_flags & kFlagUseFp) != 0) {
-      std::memset(df.frame.fp, 0, 8 * 16);
-    }
-  } else {
-    std::memset(df.frame.gp, 0, 8 * sizeof(uint64_t));
-    if ((sig.frame_flags & kFlagUseFp) != 0) {
-      std::memset(df.frame.fp, 0, 8 * 16);
     }
   }
   df.frame.stack_size = sig.stack_size;
@@ -318,9 +316,10 @@ AOTFFI_ALWAYS_INLINE void InitDirectFrame(const CallSignature& sig, DirectCallFr
   df.frame.sse_count = sig.sse_count;
   if (sig.stack_size != 0) {
     df.frame.stack_data = df.stack;
-    if (sig.stack_size <= 64) {
-      static_assert(kDirectFrameStackBytes >= 64);
-      std::memset(df.stack, 0, 64);
+    if (sig.stack_size == 16) {
+      std::memset(df.stack, 0, 16);
+    } else if (sig.stack_size == 32) {
+      std::memset(df.stack, 0, 32);
     } else {
       std::memset(df.stack, 0, sig.stack_size);
     }

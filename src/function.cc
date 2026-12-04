@@ -115,6 +115,8 @@ Napi::Function FFIFunction::GetClass(Napi::Env env) {
                        InstanceMethod("_makeCheckedCall", &FFIFunction::MakeCheckedCall),
                        InstanceMethod("_makeEntry", &FFIFunction::MakeEntry),
                        InstanceMethod("_setEntryDefer", &FFIFunction::SetEntryDefer),
+                       InstanceMethod("_cloneAtAddress", &FFIFunction::CloneAtAddress),
+                       InstanceMethod("_installFastAsync", &FFIFunction::InstallFastAsync),
                        InstanceMethod("_setStructExtras", &FFIFunction::SetStructExtras),
                        InstanceMethod("_registerStructExtras", &FFIFunction::RegisterStructExtras),
                        InstanceMethod("setErrcheck", &FFIFunction::SetErrcheck),
@@ -133,6 +135,33 @@ Napi::Value FFIFunction::GetErrnoCaptured(const Napi::CallbackInfo& info) {
   return Napi::Number::New(info.Env(), last_errno_);
 }
 
+Napi::Value FFIFunction::CloneAtAddress(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (addon_ == nullptr || !addon_->FFIFunctionConstructor || info.Length() < 1 || !info[0].IsBigInt()) {
+    throw Napi::TypeError::New(env, "_cloneAtAddress requires a BigInt address");
+  }
+  std::string explicit_name;
+  const bool has_name = info.Length() > 1 && info[1].IsString();
+  if (has_name) {
+    explicit_name = info[1].As<Napi::String>().Utf8Value();
+  }
+  addon_->cloning_ffi_source = this;
+  addon_->cloning_ffi_name = has_name ? &explicit_name : nullptr;
+  addon_->cloning_ffi_has_name = has_name;
+  try {
+    Napi::Object cloned = addon_->FFIFunctionConstructor->New({info[0]});
+    addon_->cloning_ffi_source = nullptr;
+    addon_->cloning_ffi_name = nullptr;
+    addon_->cloning_ffi_has_name = false;
+    return cloned;
+  } catch (...) {
+    addon_->cloning_ffi_source = nullptr;
+    addon_->cloning_ffi_name = nullptr;
+    addon_->cloning_ffi_has_name = false;
+    throw;
+  }
+}
+
 FFIFunction::FFIFunction(const Napi::CallbackInfo& info)
   : Napi::ObjectWrap<FFIFunction>(info),
     fn_ptr_(nullptr),
@@ -145,6 +174,42 @@ FFIFunction::FFIFunction(const Napi::CallbackInfo& info)
     addon_(nullptr) {
   Napi::Env env = info.Env();
   addon_ = env.GetInstanceData<CTypesAddon>();
+
+  if (addon_ != nullptr && addon_->cloning_ffi_source != nullptr && info.Length() == 1 && info[0].IsBigInt()) {
+    const auto& src = *static_cast<const FFIFunction*>(std::exchange(addon_->cloning_ffi_source, nullptr));
+    const std::string* const cname = std::exchange(addon_->cloning_ffi_name, nullptr);
+    has_explicit_name_ = std::exchange(addon_->cloning_ffi_has_name, false);
+    if (has_explicit_name_ && cname != nullptr) {
+      name_ = *cname;
+    }
+    bool lossless = false;
+    fn_ptr_ = reinterpret_cast<void*>(info[0].As<Napi::BigInt>().Uint64Value(&lossless));
+    static_cast<AotCallState&>(*this) = static_cast<const AotCallState&>(src);
+    abi_plan_ = src.abi_plan_;
+    return_type_ = src.return_type_;
+    arg_types_ = src.arg_types_;
+    return_struct_info_ = src.return_struct_info_;
+    return_array_info_ = src.return_array_info_;
+    arg_struct_infos_ = src.arg_struct_infos_;
+    arg_array_infos_ = src.arg_array_infos_;
+    capture_last_error_ = src.capture_last_error_;
+    capture_errno_ = src.capture_errno_;
+    struct_as_buffer_ = src.struct_as_buffer_;
+    scalar_as_buffer_ = src.scalar_as_buffer_;
+    has_string_args_ = src.has_string_args_;
+    if (arg_types_.size() > MAX_INLINE_ARGS) {
+      scratch_.arg_storage.resize(arg_types_.size() * ARG_SLOT_SIZE);
+      scratch_.arg_values.resize(arg_types_.size());
+    }
+    if (struct_as_buffer_ && return_type_ == CType::CTYPES_STRUCT && return_struct_info_) {
+      const Napi::Buffer<uint8_t> result = NewResultBuffer(env, return_struct_info_->GetSize());
+      struct_result_data_ = result.Data();
+      struct_result_ = Napi::Persistent(result);
+    }
+    simple_call_ = fn_ptr_ != nullptr && src.simple_call_;
+    InstallFastCall(env);
+    return;
+  }
 
   if (info.Length() < 3) {
     Napi::TypeError::New(env, "FFIFunction requires fnPtr, name, returnType, argTypes").ThrowAsJavaScriptException();
@@ -168,13 +233,11 @@ FFIFunction::FFIFunction(const Napi::CallbackInfo& info)
   // cast(None, P)): l'istanza esiste, è la chiamata a fallire (vedi
   // ValidateAndResolveArgc).
 
-  // 2. Nome (stringa, o null per un puntatore a funzione grezzo)
+  // 2. Nome (stringa, o null per un puntatore a funzione grezzo: formattato pigramente in EnsureName)
   if (info[1].IsString()) {
     name_ = info[1].As<Napi::String>().Utf8Value();
-  } else if (info[1].IsNull() || info[1].IsUndefined()) {
-    // Puntatore a funzione grezzo: l'indirizzo esadecimale come nome nei messaggi di errore
-    name_ = std::format("{}", fn_ptr_);
-  } else {
+    has_explicit_name_ = true;
+  } else if (!info[1].IsNull() && !info[1].IsUndefined()) {
     Napi::TypeError::New(env, "Second argument must be function name (string) or null").ThrowAsJavaScriptException();
     return;
   }
@@ -301,10 +364,16 @@ bool FFIFunction::PrepareCall(Napi::Env env) {
                                    return_struct_info_->GetAlignment() <= kInlineReturnAlignment
                                : return_type_ != CType::CTYPES_ARRAY && return_type_ != CType::CTYPES_UNION;
   simple_call_ = arg_types_.size() <= kMaxSimpleArgs && simple_return;
+  has_string_args_ = false;
   // c_wchar_p dichiarato: SimpleCall converte le stringhe corte (il resto passa a Call()).
-  for (size_t i = 0; simple_call_ && i < arg_types_.size(); i++) {
-    simple_call_ = IsSimpleArgumentType(arg_types_[i]) || arg_types_[i] == CType::CTYPES_WSTRING ||
-                   (arg_types_[i] == CType::CTYPES_STRUCT && i < arg_struct_infos_.size() && arg_struct_infos_[i]);
+  for (size_t i = 0; i < arg_types_.size(); i++) {
+    if (arg_types_[i] == CType::CTYPES_STRING || arg_types_[i] == CType::CTYPES_WSTRING) {
+      has_string_args_ = true;
+    }
+    if (simple_call_) {
+      simple_call_ = IsSimpleArgumentType(arg_types_[i]) || arg_types_[i] == CType::CTYPES_WSTRING ||
+                     (arg_types_[i] == CType::CTYPES_STRUCT && i < arg_struct_infos_.size() && arg_struct_infos_[i]);
+    }
   }
   return true;
 }
@@ -819,7 +888,7 @@ Napi::Value FFIFunction::CallArguments(const FunctionArguments& info,
         continue;
       }
       // Tipo dichiarato dal wrapper JS (istanza SimpleCData): nessuna deduzione.
-      if (const CType declared = typed.At(i); declared != CType::CTYPES_VOID) {
+      if (const CType declared = typed.At(i, expected_argc); declared != CType::CTYPES_VOID) {
         extra_types[i] = declared;
         extra_values[i] = value;
         continue;
@@ -835,7 +904,7 @@ Napi::Value FFIFunction::CallArguments(const FunctionArguments& info,
           continue;
         }
       }
-      const VariadicValue extra = InferVariadic(value, expected_argc + i);
+      const VariadicValue extra = InferVariadic(value, expected_argc + i, expected_argc);
       extra_types[i] = extra.type;
       extra_values[i] = extra.value;
     }
@@ -965,8 +1034,15 @@ Napi::Value FFIFunction::ApplyErrcheck(Napi::Env env,
   return errcheck.Call(env.Undefined(), {result, Value(), args_array});
 }
 
+const std::string& FFIFunction::EnsureName() {
+  if (!has_explicit_name_ && name_.empty()) {
+    name_ = std::format("{}", fn_ptr_);
+  }
+  return name_;
+}
+
 Napi::Value FFIFunction::GetName(const Napi::CallbackInfo& info) {
-  return Napi::String::New(info.Env(), name_);
+  return Napi::String::New(info.Env(), EnsureName());
 }
 
 Napi::Value FFIFunction::GetAddress(const Napi::CallbackInfo& info) {

@@ -390,6 +390,57 @@ inline std::atomic<bool> buffer_info_checks_type{true};
   return data;
 }
 
+[[nodiscard]] inline void* TryRawVerifiedViewData(napi_env env, napi_value value) noexcept {
+  if (!buffer_info_checks_type.load(std::memory_order_relaxed)) [[unlikely]] {
+    bool is_buf = false;
+    if (napi_is_buffer(env, value, &is_buf) != napi_ok || !is_buf) {
+      return nullptr;
+    }
+  }
+  void* data = nullptr;
+  if (napi_get_buffer_info(env, value, &data, nullptr) != napi_ok) {
+    return nullptr;
+  }
+  return data;
+}
+
+[[nodiscard]] inline bool TryRawCopyUtf8IfString(napi_env env,
+                                                 napi_value value,
+                                                 std::span<char> dst,
+                                                 size_t& copied,
+                                                 bool& is_string) noexcept {
+  is_string = true;
+  const size_t cap = dst.size();
+  if (cap < kMaxUtf8CharBytes + 2) [[unlikely]] {
+    return false;
+  }
+  copied = 0;
+  const napi_status status = napi_get_value_string_utf8(env, value, dst.data(), cap, &copied);
+  if (status == napi_string_expected) {
+    is_string = false;
+    return false;
+  }
+  if (status != napi_ok) [[unlikely]] {
+    is_string = false;
+    return false;
+  }
+  return cap - 1 - copied >= kMaxUtf8CharBytes;
+}
+
+inline void DefineProperties(Napi::Env env, napi_value obj, std::span<const napi_property_descriptor> props) {
+  const napi_status status = napi_define_properties(env, obj, props.size(), props.data());
+  NAPI_THROW_IF_FAILED_VOID(env, status);
+}
+
+template <typename T>
+[[nodiscard]] inline napi_value RawRefValue(napi_env env, const Napi::Reference<T>& ref) noexcept {
+  if (ref.IsEmpty()) [[unlikely]] {
+    return nullptr;
+  }
+  napi_value val = nullptr;
+  return napi_get_reference_value(env, ref, &val) == napi_ok ? val : nullptr;
+}
+
 [[nodiscard]] inline napi_value RawUndefined(napi_env env) noexcept {
   napi_value result = nullptr;
   const napi_status status = napi_get_undefined(env, &result);

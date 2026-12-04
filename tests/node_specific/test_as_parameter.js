@@ -18,6 +18,26 @@ describe("Node-specific parameter adapters", function () {
     if (lib) lib.close();
   });
 
+  it("translates a throwing pointer metadata getter once, with its argument position and cause", async () => {
+    const fn = lib.func("fixture_address", c.c_size_t, [c.POINTER(c.c_int32)]);
+    const cause = new RangeError("metadata unavailable");
+    let reads = 0;
+    const arg = {
+      get _pointerType() {
+        reads++;
+        throw cause;
+      },
+    };
+    for (const run of [() => fn(arg), () => fn.callAsync(arg)]) {
+      reads = 0;
+      await assert.rejects(
+        async () => run(),
+        (error) => error instanceof c.ArgumentError && error.cause === cause && error.message === "argument 1: RangeError: metadata unavailable",
+      );
+      assert.equal(reads, 1);
+    }
+  });
+
   it("recursive adapters resolve ctypes and reject unbounded recursion for async calls", async function () {
     const fn = lib.func("fixture_scalar_i32", c.c_int32, [c.c_int32]);
     const pointer = lib.func("fixture_address", c.c_size_t, [c.POINTER(c.c_int32)]);

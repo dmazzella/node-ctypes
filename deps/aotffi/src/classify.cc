@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <bit>
 #include <limits>
+#include <optional>
 #include <ranges>
+#include <unordered_map>
 
 namespace aotffi {
 
@@ -50,62 +52,7 @@ size_t DescAlignment(const TypeDesc& desc, AbiKind abi) noexcept {
 constexpr size_t kMaxFfiArgCount = 0xFFFFu;
 constexpr size_t kMaxFfiByteTotal = 0x7FFF'FFFFu;
 
-bool ValidateStructForFfi(const StructLayout& info, AbiKind abi);
-
-bool ValidateArrayForFfi(const ArrayLayout& array, AbiKind abi) noexcept {
-  const size_t align = array.GetAlignment();
-  if (array.GetCount() == 0 || array.GetSize() == 0 || array.GetSize() > kMaxFfiByteTotal ||
-      !std::has_single_bit(align) || align > kMaxTypeAlignment) {
-    return false;
-  }
-  if (const auto& elem = array.GetElementStruct()) {
-    return (array.GetElementType() == TypeKind::kStruct || array.GetElementType() == TypeKind::kUnion) &&
-           ValidateStructForFfi(*elem, abi);
-  }
-  const TypeKind elem_type = array.GetElementType();
-  if (!IsValidScalarType(elem_type)) {
-    return false;
-  }
-  return TypeSize(elem_type, array.GetAbi()) == TypeSize(elem_type, abi) &&
-         TypeAlignment(elem_type, array.GetAbi()) == TypeAlignment(elem_type, abi);
-}
-
-bool ValidateStructForFfi(const StructLayout& info, AbiKind abi) {
-  const size_t align = info.GetAlignment();
-  if (info.GetSize() == 0 || info.GetSize() > kMaxFfiByteTotal || info.GetFields().empty() ||
-      !std::has_single_bit(align) || align > kMaxTypeAlignment) {
-    return false;
-  }
-  const AbiKind layout_abi = info.GetAbi();
-  for (const auto& field : info.GetFields()) {
-    if (field.size == 0) {
-      return false;
-    }
-    if (field.array_type) {
-      if (field.struct_type || field.type != TypeKind::kArray || !ValidateArrayForFfi(*field.array_type, abi)) {
-        return false;
-      }
-      continue;
-    }
-    if (field.struct_type) {
-      if ((field.type != TypeKind::kStruct && field.type != TypeKind::kUnion) ||
-          !ValidateStructForFfi(*field.struct_type, abi)) {
-        return false;
-      }
-      continue;
-    }
-    if (!IsValidScalarType(field.type)) {
-      return false;
-    }
-    if (TypeSize(field.type, layout_abi) != TypeSize(field.type, abi) ||
-        TypeAlignment(field.type, layout_abi) != TypeAlignment(field.type, abi)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool ValidateDescForFfi(const TypeDesc& desc, bool allow_void, AbiKind abi) {
+bool ValidateDescForFfi(const TypeDesc& desc, bool allow_void, AbiKind abi) noexcept {
   if (desc.struct_info != nullptr && desc.array_info != nullptr) {
     return false;
   }
@@ -117,10 +64,10 @@ bool ValidateDescForFfi(const TypeDesc& desc, bool allow_void, AbiKind abi) {
   }
   if (desc.struct_info != nullptr) {
     return (desc.type == TypeKind::kStruct || desc.type == TypeKind::kUnion) &&
-           ValidateStructForFfi(*desc.struct_info, abi);
+           (desc.struct_info->GetTraits().abi_mask & AggregateTraits::AbiBit(abi)) != 0;
   }
   if (desc.array_info != nullptr) {
-    return desc.type == TypeKind::kArray && ValidateArrayForFfi(*desc.array_info, abi);
+    return desc.type == TypeKind::kArray && (desc.array_info->GetTraits().abi_mask & AggregateTraits::AbiBit(abi)) != 0;
   }
   return false;
 }
@@ -160,28 +107,15 @@ constexpr SysvClass MergeSysvClasses(SysvClass a, SysvClass b) noexcept {
   return SysvClass::kSse;
 }
 
-bool HasNestedMemoryClass(const StructLayout& info);
-
-bool HasNestedMemoryClass(const ArrayLayout& array) {
+bool HasNestedMemoryClass(const ArrayLayout& array) noexcept {
   if (const auto& elem = array.GetElementStruct()) {
-    return HasNestedMemoryClass(*elem);
+    return elem->HasEffectiveMemoryClass();
   }
   return false;
 }
 
-bool HasNestedMemoryClass(const StructLayout& info) {
-  if (info.HasMemoryClass()) {
-    return true;
-  }
-  for (const auto& field : info.GetFields()) {
-    if (field.struct_type && HasNestedMemoryClass(*field.struct_type)) {
-      return true;
-    }
-    if (field.array_type && HasNestedMemoryClass(*field.array_type)) {
-      return true;
-    }
-  }
-  return false;
+bool HasNestedMemoryClass(const StructLayout& info) noexcept {
+  return info.HasEffectiveMemoryClass();
 }
 
 void ClassifySysvLeaf(TypeKind type, size_t offset, size_t size, std::span<SysvClass, 2> classes) noexcept {
@@ -206,37 +140,51 @@ void ClassifySysvLeaf(TypeKind type, size_t offset, size_t size, std::span<SysvC
   }
 }
 
-void ClassifySysvStructWalk(const StructLayout& info, size_t base, std::span<SysvClass, 2> classes);
+struct SysvWalk {
+  std::span<SysvClass, 2> classes;
+  unsigned budget = 8;
+  std::optional<std::unordered_map<const StructLayout*, uint16_t>> offsets;
 
-void ClassifySysvArrayWalk(const ArrayLayout& array, size_t base, std::span<SysvClass, 2> classes) {
-  const size_t count = array.GetCount();
-  if (count == 0 || array.GetSize() == 0) {
-    return;
-  }
-  const size_t elem_size = array.GetSize() / count;
-  const auto& elem_struct = array.GetElementStruct();
-  for (size_t i = 0; i < count; ++i) {
-    const size_t offset = base + i * elem_size;
-    if (elem_struct) {
-      ClassifySysvStructWalk(*elem_struct, offset, classes);
+  void Visit(const StructLayout& info, size_t base) {
+    // Per <=16 byte, ogni coppia (layout, offset) ha un solo contributo.
+    // Nessuna tabella per i primi otto nodi; oltre, il costo resta lineare.
+    if (budget != 0) {
+      --budget;
     } else {
-      ClassifySysvLeaf(array.GetElementType(), offset, elem_size, classes);
+      if (!offsets) {
+        offsets.emplace();
+      }
+      auto& mask = (*offsets)[&info];
+      const auto bit = static_cast<uint16_t>(1u << base);
+      if ((mask & bit) != 0) {
+        return;
+      }
+      mask |= bit;
+    }
+    for (const auto& field : info.GetFields()) {
+      const size_t pos = base + field.offset;
+      if (field.array_type) {
+        Visit(*field.array_type, pos);
+      } else if (field.struct_type) {
+        Visit(*field.struct_type, pos);
+      } else {
+        ClassifySysvLeaf(field.type, pos, field.size, classes);
+      }
     }
   }
-}
 
-void ClassifySysvStructWalk(const StructLayout& info, size_t base, std::span<SysvClass, 2> classes) {
-  for (const auto& field : info.GetFields()) {
-    const size_t offset = base + field.offset;
-    if (field.array_type) {
-      ClassifySysvArrayWalk(*field.array_type, offset, classes);
-    } else if (field.struct_type) {
-      ClassifySysvStructWalk(*field.struct_type, offset, classes);
-    } else {
-      ClassifySysvLeaf(field.type, offset, field.size, classes);
+  void Visit(const ArrayLayout& array, size_t base) {
+    const size_t size = array.GetSize() / array.GetCount();
+    for (size_t i = 0; i < array.GetCount(); ++i) {
+      const size_t pos = base + i * size;
+      if (const auto& child = array.GetElementStruct()) {
+        Visit(*child, pos);
+      } else {
+        ClassifySysvLeaf(array.GetElementType(), pos, size, classes);
+      }
     }
   }
-}
+};
 
 struct SysvAggregateResult {
   bool in_memory = false;
@@ -263,10 +211,11 @@ SysvAggregateResult ClassifySysvAggregate(const TypeDesc& desc) {
     return res;
   }
 
+  SysvWalk walk{.classes = res.classes, .offsets = std::nullopt};
   if (desc.struct_info != nullptr) {
-    ClassifySysvStructWalk(*desc.struct_info, 0, res.classes);
+    walk.Visit(*desc.struct_info, 0);
   } else if (desc.array_info != nullptr) {
-    ClassifySysvArrayWalk(*desc.array_info, 0, res.classes);
+    walk.Visit(*desc.array_info, 0);
   } else {
     res.in_memory = true;
     return res;
@@ -305,122 +254,9 @@ struct HfaInfo {
   uint8_t elem_size = 0;  // 4 (float), 8 (double), 16 (fp128 on Linux ARM64)
 };
 
-bool CheckHfaLeaf(TypeKind type, AbiKind abi, uint8_t& elem_size) noexcept {
-  uint8_t candidate = 0;
-  if (type == TypeKind::kFloat) {
-    candidate = 4;
-  } else if (type == TypeKind::kDouble) {
-    candidate = 8;
-  } else if (type == TypeKind::kLongDouble) {
-    candidate = (abi == AbiKind::kLinuxArm64 && TypeSize(TypeKind::kLongDouble, abi) == 16) ? 16 : 8;
-  } else {
-    return false;
-  }
-  if (elem_size == 0) {
-    elem_size = candidate;
-    return true;
-  }
-  return elem_size == candidate;
-}
-
-bool CheckHfaStruct(const StructLayout& info, AbiKind abi, uint8_t& elem_size, size_t& leaf_count);
-
-bool CheckHfaArray(const ArrayLayout& array, AbiKind abi, uint8_t& elem_size, size_t& leaf_count) {
-  const size_t count = array.GetCount();
-  if (count == 0 || count > 4) {
-    return false;
-  }
-  if (const auto& elem = array.GetElementStruct()) {
-    size_t sub_count = 0;
-    if (!CheckHfaStruct(*elem, abi, elem_size, sub_count)) {
-      return false;
-    }
-    leaf_count += sub_count * count;
-  } else {
-    if (!CheckHfaLeaf(array.GetElementType(), abi, elem_size)) {
-      return false;
-    }
-    leaf_count += count;
-  }
-  return leaf_count <= 4 && array.GetSize() == (leaf_count == 0 ? 0 : count * (array.GetSize() / count));
-}
-
-bool CheckHfaStruct(const StructLayout& info, AbiKind abi, uint8_t& elem_size, size_t& leaf_count) {
-  if (info.HasMemoryClass() || info.GetSize() == 0 || info.GetSize() > 64 || info.GetFields().empty()) {
-    return false;
-  }
-  if (info.IsUnion()) {
-    size_t max_branch_count = 0;
-    for (const auto& field : info.GetFields()) {
-      size_t branch_count = 0;
-      if (field.array_type) {
-        if (!CheckHfaArray(*field.array_type, abi, elem_size, branch_count)) {
-          return false;
-        }
-      } else if (field.struct_type) {
-        if (!CheckHfaStruct(*field.struct_type, abi, elem_size, branch_count)) {
-          return false;
-        }
-      } else {
-        if (!CheckHfaLeaf(field.type, abi, elem_size)) {
-          return false;
-        }
-        branch_count = 1;
-      }
-      if (branch_count == 0 || field.size != branch_count * elem_size) {
-        return false;
-      }
-      max_branch_count = std::max(max_branch_count, branch_count);
-    }
-    // AAPCS64: a union is an HFA only when its size equals its largest HFA member without tail padding.
-    if (elem_size == 0 || max_branch_count < 1 || max_branch_count > 4 ||
-        info.GetSize() != max_branch_count * elem_size) {
-      return false;
-    }
-    leaf_count += max_branch_count;
-    return leaf_count <= 4;
-  }
-
-  const size_t start_leaves = leaf_count;
-  for (const auto& field : info.GetFields()) {
-    if (field.array_type) {
-      if (!CheckHfaArray(*field.array_type, abi, elem_size, leaf_count)) {
-        return false;
-      }
-    } else if (field.struct_type) {
-      if (!CheckHfaStruct(*field.struct_type, abi, elem_size, leaf_count)) {
-        return false;
-      }
-    } else {
-      if (!CheckHfaLeaf(field.type, abi, elem_size)) {
-        return false;
-      }
-      leaf_count += 1;
-    }
-    if (leaf_count > 4) {
-      return false;
-    }
-  }
-  const size_t struct_leaves = leaf_count - start_leaves;
-  return struct_leaves >= 1 && struct_leaves <= 4 && elem_size != 0 && info.GetSize() == struct_leaves * elem_size;
-}
-
-HfaInfo ClassifyAArch64Hfa(const TypeDesc& desc, AbiKind abi) {
-  uint8_t elem_size = 0;
-  size_t count = 0;
-  bool ok = false;
-  if (desc.struct_info != nullptr) {
-    ok = CheckHfaStruct(*desc.struct_info, abi, elem_size, count);
-  } else if (desc.array_info != nullptr) {
-    ok = CheckHfaArray(*desc.array_info, abi, elem_size, count);
-    if (ok && (count < 1 || count > 4 || desc.array_info->GetSize() != count * elem_size)) {
-      ok = false;
-    }
-  }
-  if (!ok || count < 1 || count > 4 || elem_size == 0) {
-    return {};
-  }
-  return HfaInfo{.valid = true, .count = static_cast<uint8_t>(count), .elem_size = elem_size};
+HfaInfo ClassifyAArch64Hfa(const TypeDesc& desc) noexcept {
+  const auto traits = desc.struct_info ? desc.struct_info->GetTraits() : desc.array_info->GetTraits();
+  return {.valid = traits.fp_count != 0, .count = traits.fp_count, .elem_size = traits.fp_size};
 }
 
 constexpr bool IsFloatingScalar(TypeKind type) noexcept {
@@ -442,7 +278,7 @@ bool ReserveIndirectCopy(size_t size, size_t alignment, size_t& total_indirect) 
 // Return Classification
 // ============================================================================
 
-bool ClassifyReturn(const TypeDesc& result, AbiKind abi, ReturnPlacement& out, size_t& ngrn, uint32_t& flags) noexcept {
+bool ClassifyReturn(const TypeDesc& result, AbiKind abi, ReturnPlacement& out, size_t& ngrn, uint32_t& flags) {
   out = {};
   if (result.type == TypeKind::kVoid && !IsAggregateDesc(result)) {
     out.kind = ReturnKind::kVoid;
@@ -542,7 +378,7 @@ bool ClassifyReturn(const TypeDesc& result, AbiKind abi, ReturnPlacement& out, s
     out.kind = ReturnKind::kVoid;
     return true;
   }
-  const HfaInfo hfa = ClassifyAArch64Hfa(result, abi);
+  const HfaInfo hfa = ClassifyAArch64Hfa(result);
   if (hfa.valid) {
     out.kind = ReturnKind::kAArch64Hfa;
     out.hfa_count = hfa.count;
@@ -841,7 +677,7 @@ bool ClassifyArguments(std::span<const TypeDesc> args,
 
     // Windows ARM64 variadic calls disable HFA treatment completely: aggregates
     // <= 16B pack into 1-2 GP registers by byte size, and aggregates > 16B pass by reference.
-    const HfaInfo hfa = win_arm64_var ? HfaInfo{} : ClassifyAArch64Hfa(desc, abi);
+    const HfaInfo hfa = win_arm64_var ? HfaInfo{} : ClassifyAArch64Hfa(desc);
     if (hfa.valid) {
       if (nsrn + hfa.count <= 8) {
         op.kind = ArgKind::kHfaReg;
@@ -859,8 +695,9 @@ bool ClassifyArguments(std::span<const TypeDesc> args,
         } else if (abi == AbiKind::kWinArm64) {
           slot_align = std::max<size_t>(hfa.elem_size, 8);
         } else {
-          // AAPCS64 Stage C.5: NSAA for HFA/HVA is rounded up to 8, or 16 if align >= 16 (never > 16).
-          slot_align = std::clamp<size_t>(align, 8, 16);
+          // AAPCS64 B.6 + C.5: la copia usa l'allineamento naturale dei membri, mai oltre 16.
+          const size_t copy_align = desc.struct_info ? desc.struct_info->GetNaturalAlignment() : align;
+          slot_align = std::clamp<size_t>(copy_align, 8, 16);
         }
         const size_t slot_size = (abi == AbiKind::kAppleArm64 && !in_variadic_tail) ? size : AlignUp(size, 8);
         if (!alloc_stack(slot_align, slot_size, op.stack_offset)) {
@@ -959,6 +796,7 @@ bool ClassifyCall(TypeDesc result,
        out.ret.kind == ReturnKind::kScalarFp32 || out.ret.kind == ReturnKind::kScalarFp64) &&
       out.stack_size <= kDirectFrameStackBytes - 16 && out.stack_align <= 16 && out.indirect_copy_bytes == 0) {
     bool ok = true;
+    bool gp_zero = false;
     uint8_t fp_mask = 0;
     for (size_t i = 0; i < args.size(); ++i) {
       if (args[i].struct_info != nullptr || args[i].array_info != nullptr || !IsSimpleArgumentType(args[i].type)) {
@@ -988,6 +826,9 @@ bool ClassifyCall(TypeDesc result,
         case ArgKind::kHfaReg:
           if (op.hfa_in_gp && op.hfa_count == 1) {
             offset = offsetof(CallFrame, gp) + static_cast<size_t>(op.reg0) * sizeof(uint64_t);
+            if (op.hfa_elem_size < sizeof(uint64_t)) {
+              gp_zero = true;
+            }
           } else {
             ok = false;
           }
@@ -1003,6 +844,7 @@ bool ClassifyCall(TypeDesc result,
     }
     if (ok) {
       out.direct.win64_fp_mask = fp_mask;
+      out.direct.needs_gp_zero = gp_zero;
       out.direct.narrow_int_ret =
         (out.ret.kind == ReturnKind::kScalarInt && ReturnStorageSize(out.ret.scalar_type, abi) > out.ret.size);
       out.direct.enabled = true;

@@ -119,6 +119,7 @@ SYM(aotffi_call):
     .p2align 4
 aotffi_cb_entry:
     .cfi_startproc
+    hint    #34                     // bti c
     stp     x29, x30, [sp, #-240]!
     .cfi_def_cfa_offset 240
     .cfi_offset x29, -240
@@ -196,4 +197,14 @@ SYM(aotffi_cb_table):
 
 #if defined(__ELF__)
     .section .note.GNU-stack,"",%progbits
+    .section .note.gnu.property,"a",%note
+    .p2align 3
+    .word   4
+    .word   16
+    .word   5
+    .asciz  "GNU"
+    .word   0xc0000000              // GNU_PROPERTY_AARCH64_FEATURE_1_AND
+    .word   4
+    .word   1                       // BTI
+    .p2align 3
 #endif

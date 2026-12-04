@@ -64,6 +64,12 @@ bool FFIFunction::PrepareExtraFFI(Napi::Env env, ExtraCallCache& entry) {
   }
 
   entry.needs_typed_extras = std::ranges::any_of(extras, [](CType t) { return t != CType::CTYPES_INT32; });
+  entry.inferred_type_code = 0;
+  if (fixed_args == 0 && entry.needs_typed_extras && extras.size() <= TypedExtras::kMaxPositions) {
+    for (size_t i = 0; i < extras.size(); ++i) {
+      entry.inferred_type_code |= static_cast<uint64_t>(extras[i]) << (TypedExtras::kBits * i);
+    }
+  }
   entry.cif_prepared = true;
   return true;
 }

@@ -213,6 +213,30 @@ void TestArm64Variants() {
   AOTFFI_CHECK(sig_apple_var.args[9].stack_offset == 8);
   AOTFFI_CHECK(sig_apple_var.args[10].stack_offset == 24);
 
+  // Linux ARM64 (AAPCS64 Stage B.6 + C.5): spilled HFA uses natural alignment of members, not outer _align_.
+  apple_args[10] = {.type = TypeKind::kDouble};
+  CallSignature sig_linux_outer_hfa;
+  AOTFFI_CHECK(
+    ClassifyCall({.type = TypeKind::kVoid}, apple_args, 11, false, sig_linux_outer_hfa, AbiKind::kLinuxArm64));
+  AOTFFI_CHECK(sig_linux_outer_hfa.args[8].stack_offset == 0);
+  AOTFFI_CHECK(sig_linux_outer_hfa.args[9].stack_offset == 8);
+  AOTFFI_CHECK(sig_linux_outer_hfa.args[10].stack_offset == 24);
+
+  StructLayout s_hfa_member;
+  s_hfa_member.AddField(TypeKind::kStruct, s_hfa);
+  s_hfa_member.Finalize();
+  apple_args[9] = {.type = TypeKind::kStruct, .struct_info = &s_hfa_member};
+  CallSignature sig_linux_member_hfa;
+  AOTFFI_CHECK(
+    ClassifyCall({.type = TypeKind::kVoid}, apple_args, 11, false, sig_linux_member_hfa, AbiKind::kLinuxArm64));
+  AOTFFI_CHECK(sig_linux_member_hfa.args[9].stack_offset == 16);
+  AOTFFI_CHECK(sig_linux_member_hfa.args[10].stack_offset == 32);
+
+  // Windows ARM64 keeps max(elem_size, 8) == 8 for float4 HFA regardless of outer/member 16B alignment.
+  CallSignature sig_win_member_hfa;
+  AOTFFI_CHECK(ClassifyCall({.type = TypeKind::kVoid}, apple_args, 11, false, sig_win_member_hfa, AbiKind::kWinArm64));
+  AOTFFI_CHECK(sig_win_member_hfa.args[9].stack_offset == 8);
+
   // 3. Windows ARM64 variadic disables SIMD and HFA treatment:
   //    - scalar double -> 1 GP register
   //    - 2x float HFA (8B) -> 1 GP register (kSmallStructGp), next int in x2
@@ -343,6 +367,52 @@ void TestCrossAbiDataModelAndLayoutFreeze() {
   }
   big.Finalize();
   AOTFFI_CHECK(big.GetSize() == 2048u * 4u && big.GetAlignment() == 4u);
+
+  // 5. Shared diamond DAG (30 levels -> 2^30 logical paths) completes in O(D) for struct & union
+  auto dag_struct = std::make_shared<StructLayout>();
+  dag_struct->AddField(TypeKind::kUint8);
+  dag_struct->Finalize();
+  auto dag_union = std::make_shared<StructLayout>(true);
+  dag_union->AddField(TypeKind::kDouble);
+  dag_union->Finalize();
+  for (int d = 0; d < 30; ++d) {
+    auto next_s = std::make_shared<StructLayout>();
+    next_s->AddField(TypeKind::kStruct, dag_struct);
+    next_s->AddField(TypeKind::kStruct, dag_struct);
+    next_s->Finalize();
+    dag_struct = std::move(next_s);
+
+    auto next_u = std::make_shared<StructLayout>(true);
+    next_u->AddField(TypeKind::kUnion, dag_union);
+    next_u->AddField(TypeKind::kUnion, dag_union);
+    next_u->Finalize();
+    dag_union = std::move(next_u);
+  }
+  AOTFFI_CHECK(dag_struct->GetSize() == (size_t{1} << 30));
+  AOTFFI_CHECK(dag_union->GetSize() == sizeof(double));
+  for (AbiKind abi : {AbiKind::kSysV, AbiKind::kLinuxArm64, AbiKind::kWin64, AbiKind::kWinArm64}) {
+    CallSignature dag_sig;
+    const TypeDesc s_arg{.type = TypeKind::kStruct, .struct_info = dag_struct.get()};
+    const TypeDesc u_arg{.type = TypeKind::kUnion, .struct_info = dag_union.get()};
+    AOTFFI_CHECK(ClassifyCall({.type = TypeKind::kVoid}, std::span(&s_arg, 1), 1, false, dag_sig, abi));
+    AOTFFI_CHECK(ClassifyCall(u_arg, std::span(&u_arg, 1), 1, false, dag_sig, abi));
+  }
+
+  // 6. Moved-from CallSignature and CallbackSignature reset prepared and direct execution flags
+  TypeDesc scalar_arg{.type = TypeKind::kInt32};
+  CallSignature live_call;
+  AOTFFI_CHECK(ClassifyCall(scalar_arg, std::span(&scalar_arg, 1), 1, false, live_call));
+  AOTFFI_CHECK(live_call.IsHostExecutable() && live_call.CanDirectFrame());
+  CallSignature moved_call(std::move(live_call));
+  AOTFFI_CHECK(moved_call.IsHostExecutable() && moved_call.CanDirectFrame());
+  AOTFFI_CHECK(!live_call.IsHostExecutable() && !live_call.CanDirectFrame() && live_call.args.empty());
+
+  CallbackSignature live_cb;
+  AOTFFI_CHECK(ClassifyCallback(TypeKind::kInt32, std::span(&scalar_arg, 1), live_cb));
+  AOTFFI_CHECK(live_cb.IsHostExecutable());
+  CallbackSignature moved_cb(std::move(live_cb));
+  AOTFFI_CHECK(moved_cb.IsHostExecutable());
+  AOTFFI_CHECK(!live_cb.IsHostExecutable() && !live_cb.sequential_gp_args && live_cb.args.empty());
 }
 
 void TestValidationGuards() {
@@ -350,6 +420,32 @@ void TestValidationGuards() {
   CallSignature sig;
   TypeDesc bad_struct{.type = TypeKind::kStruct, .struct_info = &empty_struct};
   AOTFFI_CHECK(!ClassifyCall({.type = TypeKind::kVoid}, std::span(&bad_struct, 1), 1, false, sig));
+
+  StructLayout with_empty_field;
+  with_empty_field.AddField(TypeKind::kDouble);
+  with_empty_field.AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kFloat, 0));
+  AOTFFI_CHECK(!ClassifyCall({.type = TypeKind::kStruct, .struct_info = &with_empty_field}, {}, 0, false, sig));
+
+  auto wide = std::make_shared<StructLayout>(false, AbiKind::kLinuxArm64);
+  wide->AddField(TypeKind::kLongDouble);
+  ArrayLayout nested(TypeKind::kStruct, 2, wide);
+  const TypeDesc wide_pair{.type = TypeKind::kArray, .array_info = &nested};
+  AOTFFI_CHECK(!ClassifyCall(wide_pair, {}, 0, false, sig, AbiKind::kAppleArm64));
+  AOTFFI_CHECK(ClassifyCall(wide_pair, {}, 0, false, sig, AbiKind::kLinuxArm64));
+  AOTFFI_CHECK(sig.ret.kind == ReturnKind::kAArch64Hfa && sig.ret.hfa_elem_size == 16 && sig.ret.hfa_count == 2);
+
+  StructLayout mutable_hfa;
+  mutable_hfa.AddField(TypeKind::kDouble);
+  const TypeDesc changing{.type = TypeKind::kStruct, .struct_info = &mutable_hfa};
+  mutable_hfa.SetMinimumAlignment(16);
+  AOTFFI_CHECK(ClassifyCall(changing, {}, 0, false, sig, AbiKind::kLinuxArm64) &&
+               sig.ret.kind != ReturnKind::kAArch64Hfa);
+  mutable_hfa.AddField(TypeKind::kDouble);
+  AOTFFI_CHECK(ClassifyCall(changing, {}, 0, false, sig, AbiKind::kLinuxArm64) &&
+               sig.ret.kind == ReturnKind::kAArch64Hfa);
+  mutable_hfa.SetMemoryClass(true);
+  AOTFFI_CHECK(ClassifyCall(changing, {}, 0, false, sig, AbiKind::kLinuxArm64) &&
+               sig.ret.kind != ReturnKind::kAArch64Hfa);
 
   TypeDesc void_arg{.type = TypeKind::kVoid};
   AOTFFI_CHECK(!ClassifyCall({.type = TypeKind::kVoid}, std::span(&void_arg, 1), 1, false, sig));

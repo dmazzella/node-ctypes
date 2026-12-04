@@ -69,6 +69,15 @@ also a string (a `c_char_p` result also a Buffer); typed arrays, ctypes
 instances and `byref()` raise `TypeError` (for `c_char_p`:
 `bytes or integer address expected instead of _ctypes.CArgObject instance`).
 
+A `c_wchar_p` callback returning a JS string allocates a terminated wide
+string and emits `RuntimeWarning: memory leak in callback function.`, like
+CPython. C may keep the result even after `release()` of the trampoline:
+the storage is retained until the Node environment exits. A Buffer returned
+for `c_char_p` has the same lifetime and warning. Narrow JS strings are a
+Node extension: their UTF-8 bytes are cached by value per callback, without
+that warning. For frequently changing results, use a caller-owned output
+buffer if the C API supports one.
+
 Signatures with a class aggregate keep incoming bytes in dedicated buffers,
 so a reentrant constructor cannot alter them through a previously exposed
 snapshot pool. Otherwise, small functional `struct()`/`union()` arguments slice

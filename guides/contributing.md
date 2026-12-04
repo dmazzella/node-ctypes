@@ -127,8 +127,11 @@ Ordinary and thread-safe callbacks use precompiled static AOT trampolines in `.t
 (4,096 slots process-wide by default, configurable via `-DCTYPES_MAX_CALLBACKS=<1..65535>` on the addon build or
 `-DAOTFFI_MAX_CALLBACKS=<1..65535>` when building `deps/aotffi` standalone, with Intel CET `endbr64`, ARM BTI `bti c`, Windows Control Flow Guard `/guard:cf`, and zero runtime executable
 memory allocation), independently of the outgoing call path. On Windows the Release
-addon is compiled **and linked** with CFG; packaging checks the final PE guard
-table on both architectures. Each slot tracks in-flight
+addon is compiled **and linked** with CFG; use `dumpbin /loadconfig` to
+inspect the guard flags and function table in the final PE. The Linux package check inspects the addon in
+the npm archive for a non-executable stack, `GNU_RELRO` and immediate binding.
+It reports the final GNU property notes separately: landing instructions in
+an object do not establish that the linked addon enables BTI or IBT. Each slot tracks in-flight
 native entries lock-free (`SlotRecord`) so callback metadata and pinned state stay valid
 until the last C caller exits `aotffi_cb_dispatch`. They share the Node-API bridge; up to 2048 callbacks
 running inside one synchronous call reuse its handle scope instead of opening
@@ -175,7 +178,7 @@ ownership are preserved.
 **AOT ABI invariants.** On Apple ARM64, fixed scalars and HFAs pack to their
 natural alignment on the stack while non-HFA composites up to 16 bytes use
 whole pointer-sized stack slots and anonymous variadic arguments use 8-byte
-aligned stack slots. On Linux ARM64, a small non-HFA composite uses its members'
+aligned stack slots. On Linux ARM64, a spilled HFA or a small non-HFA composite uses its members'
 alignment for the argument copy: raising only the enclosing type's alignment does
 not add padding before its stack slot. The callback still receives a pointer
 aligned for the declared C type. Indirect aggregates (`> 8 B` or non-power-of-two sizes on

@@ -29,6 +29,9 @@ typedef __declspec(align(16)) union {
   double a;
   double b;
 } AotTestAligned16Union;
+typedef __declspec(align(16)) struct {
+  float v[4];
+} AotTestAligned16HfaF32x4;
 #else
 #ifdef __cplusplus
 #define AOTFFI_TEST_ALIGN16 alignas(16)
@@ -50,6 +53,9 @@ typedef union __attribute__((aligned(16))) {
   double a;
   double b;
 } AotTestAligned16Union;
+typedef struct __attribute__((aligned(16))) {
+  float v[4];
+} AotTestAligned16HfaF32x4;
 #endif
 
 #if defined(_MSC_VER)
@@ -190,6 +196,19 @@ int64_t aot_c_invoke_spilled_pair(AotSpilledPairFn* fn);
 int64_t aot_c_aligned16_union_abi(AotTestAligned16Union u, int64_t gp_after, double fp_after);
 int64_t aot_c_aligned16_union_abi_ref(double a, int64_t gp_after, double fp_after);
 AotTestAligned16Union aot_c_aligned16_union_make(double a);
+typedef double AotSpilledAligned16HfaFn(double,
+                                        double,
+                                        double,
+                                        double,
+                                        double,
+                                        double,
+                                        double,
+                                        double,
+                                        float,
+                                        AotTestAligned16HfaF32x4,
+                                        double);
+AotSpilledAligned16HfaFn aot_c_spilled_aligned16_hfa;
+double aot_c_invoke_spilled_aligned16_hfa(AotSpilledAligned16HfaFn* fn);
 
 #ifndef _MSC_VER
 struct AotTestOverAligned32 {

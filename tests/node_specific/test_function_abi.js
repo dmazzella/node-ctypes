@@ -134,6 +134,10 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
       const expected = result === c.c_int64 ? values.reduce((sum, value, i) => sum + BigInt(value) * BigInt(i + 1), 0n) : values.reduce((sum, value, i) => sum + value * (i + 1), 0);
       assert.equal(fn(...values), expected);
       assert.equal(await fn.callAsync(...values), expected);
+      const inferred = lib.func(symbol, result, []);
+      const boxed = values.map((value, i) => new types[i](value));
+      assert.equal(inferred(...boxed), expected);
+      assert.equal(await inferred.callAsync(...boxed), expected);
       for (let i = 0; i < types.length; i++) {
         const basis = Array(types.length).fill(0);
         basis[i] = 1;
@@ -506,6 +510,45 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
     }
   });
 
+  it("preserves inferred float width through adapters and both async schedulers", async (t) => {
+    const fn = lib.func("fixture_scalar_float", c.c_float, []);
+    const executor = new c.Executor();
+    t.after(() => executor.close());
+    const boxed = new c.c_float(1.5);
+    for (const value of [boxed, { _as_parameter_: boxed }]) {
+      assert.equal(fn(value), 1.5);
+      assert.equal(await fn.callAsync(value), 1.5);
+      assert.equal(await fn.callOn(executor, value), 1.5);
+    }
+  });
+
+  it("snapshots each inferred value once across reentrant calls and signature changes", () => {
+    const mixed = lib.func("fixture_inferred_mixed", c.c_double, []);
+    const identity = lib.func("fixture_scalar_i32", c.c_int32, []);
+    const first = new c.c_int32(7);
+    const second = new c.c_double(1.5);
+    const nested = new c.c_int32(11);
+    const bytes = second._buffer;
+    const innerFirst = new c.c_uint32(4),
+      innerSecond = new c.c_double(2);
+    assert.equal(mixed(first, second, 3), 322);
+    assert.equal(identity(nested), 11);
+    let reads = 0;
+    Object.defineProperty(second, "_buffer", {
+      get() {
+        reads++;
+        assert.equal(identity(nested), 11);
+        assert.equal(mixed(innerFirst, innerSecond, 1), 124);
+        return bytes;
+      },
+    });
+    for (const last of [3, new c.c_uint32(3), { _as_parameter_: 3 }]) {
+      reads = 0;
+      assert.equal(mixed(first, second, last), 322);
+      assert.equal(reads, 1);
+    }
+  });
+
   it("marshals variadic integer suffixes across inline argument and type-storage boundaries", async () => {
     const fn = lib.func("fixture_variadic_sum", c.c_int32, [c.c_void_p, c.c_int32]);
     for (const count of [6, 7, 8, 14, 15, 16, 17]) {
@@ -670,6 +713,9 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
     const many = Array.from({ length: 13 }, (_, i) => new c.c_double(i + 0.5));
     check(84.5, ...many);
     assert.equal(await sum.callAsync(many.length, ...many), 84.5);
+    // Direct 8-byte __ctype_be__ extras without subclasses stay on the entry converter path.
+    assert.equal(sum(2, new c.c_double.__ctype_be__(1.5), new c.c_double.__ctype_be__(2.25)), 3.75);
+    assert.equal(await sum.callAsync(2, new c.c_double.__ctype_be__(1.5), new c.c_double.__ctype_be__(2.25)), 3.75);
     // A call made while converting a later argument has its own extra types.
     let inner;
     const adapter = {
@@ -937,12 +983,50 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
     }
   });
 
-  it("aligns outgoing stack frame to 32 bytes for spilled 32-byte over-aligned HFAs", { skip: process.platform === "win32" && "MSVC cannot pass aggregates aligned beyond 16 bytes by value" }, async () => {
-    const OverAligned32Hfa = c.struct({ v: c.array(c.c_double, 4) }, { align: 32 });
+  it("passes 8-byte byte-swapped integer extras by value on inferred and variadic paths", async () => {
+    const echo64 = lib.func("fixture_scalar_i64", c.c_int64);
+    const echoU64 = lib.func("fixture_scalar_u64", c.c_uint64);
+    for (const [fn, BeType, input] of [
+      [echo64, c.c_int64.__ctype_be__, 1n],
+      [echo64, c.c_ssize_t.__ctype_be__, -7n],
+      [echoU64, c.c_uint64.__ctype_be__, 0x0102030405060708n],
+      [echoU64, c.c_size_t.__ctype_be__, 42n],
+    ]) {
+      const direct = new BeType(input);
+      const buf = Buffer.alloc(8);
+      direct._buffer.copy(buf);
+      const view = BeType.from_buffer(buf);
+      for (const arg of [direct, view]) {
+        assert.equal(fn(arg), input);
+        assert.equal(await fn.callAsync(arg), input);
+      }
+    }
+  });
+
+  it("matches C compiler stack layout for spilled outer-overaligned 16B HFAs", async () => {
+    class OuterAlignedHfa extends c.Structure {
+      static _align_ = 16;
+      static _fields_ = [["v", c.ARRAY(c.c_float, 4)]];
+    }
+    const OuterAlignedHfaDef = c.struct({ v: c.array(c.c_float, 4) }, { align: 16 });
+    const refFn = lib.func("fixture_aligned16_hfa_spilled_ref", c.c_double, []);
+    const expected = refFn();
+    for (const Type of [OuterAlignedHfa, OuterAlignedHfaDef]) {
+      assert.deepEqual([c.sizeof(Type), c.alignment(Type)], [16, 16]);
+      const fn = lib.func("fixture_aligned16_hfa_spilled", c.c_double, [...Array(8).fill(c.c_double), c.c_float, Type, c.c_double]);
+      const val = typeof Type === "function" ? new Type([1.5, 2.5, 3.5, 4.5]) : Type.create({ v: [1.5, 2.5, 3.5, 4.5] });
+      assert.equal(fn(1, 2, 3, 4, 5, 6, 7, 8, 0.5, val, 9), expected);
+      assert.equal(await fn.callAsync(1, 2, 3, 4, 5, 6, 7, 8, 0.5, val, 9), expected);
+    }
+  });
+
+  it("aligns outgoing stack frame to 32 bytes for spilled 32-byte member-aligned HFAs", { skip: process.platform === "win32" && "MSVC cannot pass aggregates aligned beyond 16 bytes by value" }, async () => {
+    const AlignedMember32 = c.struct({ v: c.array(c.c_double, 4) }, { align: 32 });
+    const OverAligned32Hfa = c.struct({ inner: AlignedMember32 });
     assert.deepEqual([c.sizeof(OverAligned32Hfa), c.alignment(OverAligned32Hfa)], [32, 32]);
     const fn = lib.func("fixture_overaligned32_hfa_spilled", c.c_double, [...Array(8).fill(c.c_double), c.c_float, OverAligned32Hfa]);
     const fpRegs = [1, 2, 3, 4, 5, 6, 7, 8];
-    const hfa = { v: [10, 20, 30, 40] };
+    const hfa = { inner: { v: [10, 20, 30, 40] } };
     const expected = 36 + 0.5 + 20 + 60 + 150 + 280;
     assert.equal(fn(...fpRegs, 0.5, hfa), expected);
     assert.equal(await fn.callAsync(...fpRegs, 0.5, hfa), expected);

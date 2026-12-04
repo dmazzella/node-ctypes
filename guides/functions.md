@@ -95,9 +95,10 @@ argument); an array is passed as a pointer, and a function pointer (a
 callback, a library function, also as the `_as_parameter_` of an object) as
 a `void *`. Pass `byref(s)` (or `pointer(s)`)
 for the address of a structure: `GetCursorPos(byref(pt))`. A `c_float`
-instance given to a non-variadic `float` parameter without `argtypes` is
-promoted to `double` (CPython passes a `float`): declare `argtypes` for
-functions with `float` parameters.
+instance passed without `argtypes` retains its `float` width, including with
+`callAsync()` and `callOn()`. Beyond a **non-empty** declared prefix,
+node-ctypes instead applies C's default promotions (`float` to `double`,
+small integers to `int`). Always declare the fixed prefix of a variadic function.
 
 As in CPython, the arguments beyond a non-empty `argtypes` are variadic
 arguments on Linux and macOS (`ffi_prep_cif_var`), and ordinary fixed

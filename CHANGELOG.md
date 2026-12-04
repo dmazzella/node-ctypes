@@ -5,6 +5,71 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.17.1] - 2026-12-04
+
+Linux ELF hardening & CI verification, CPython 3.14 untyped/callback parity
+fixes, `aotffi` ARM64/x64 ABI & layout fixes, and expanded `noexcept` fast-path
+entries.
+
+### Added
+
+- **Linux ELF hardening & CI check**
+  ([`CMakeLists.txt`](./CMakeLists.txt),
+  [`deps/aotffi/CMakeLists.txt`](./deps/aotffi/CMakeLists.txt),
+  [`.github/scripts/check-linux-elf.sh`](./.github/scripts/check-linux-elf.sh),
+  [`.github/workflows/build.yml`](./.github/workflows/build.yml),
+  [`deps/aotffi/src/asm/aot_aarch64_posix.S`](./deps/aotffi/src/asm/aot_aarch64_posix.S),
+  [`deps/aotffi/src/asm/aot_sysv_x64.S`](./deps/aotffi/src/asm/aot_sysv_x64.S)):
+  Linux Release builds enable full RELRO (`-Wl,-z,relro,-z,now`), Intel CET
+  branch protection (`-fcf-protection=branch` on x86-64), and ARM64 BTI
+  (`-mbranch-protection=bti`), and the npm packaging workflow inspects every
+  final Linux `.node` binary in the tarball with `check-linux-elf.sh`.
+
+### Fixed
+
+- **Untyped scalar width & reentrant conversion isolation**
+  ([`lib/core/conversions.js`](./lib/core/conversions.js),
+  [`lib/core/invocation.js`](./lib/core/invocation.js),
+  [`lib/types/scalar-protocol.js`](./lib/types/scalar-protocol.js),
+  [`src/function.cc`](./src/function.cc),
+  [`src/function_async.cc`](./src/function_async.cc),
+  [`src/function_fast.cc`](./src/function_fast.cc),
+  [`src/addon.cc`](./src/addon.cc)): preserve the width of explicitly typed
+  scalars (including `c_float`) in calls without `argtypes` across sync,
+  `callAsync()`, and `callOn()`, snapshot `ConvertEntryExtras` per call so a
+  getter calling another binding cannot overwrite previously converted
+  arguments, and prevent replacing the active extra-argument converter mid-call.
+- **Callback `c_wchar_p` lifetime, `callOn`, and pointer adapter errors**
+  ([`lib/core/callback-conversions.js`](./lib/core/callback-conversions.js),
+  [`lib/core/funcptr.js`](./lib/core/funcptr.js),
+  [`lib/memory/pointer.js`](./lib/memory/pointer.js),
+  [`lib/memory/pointer-ops.js`](./lib/memory/pointer-ops.js),
+  [`guides/callbacks.md`](./guides/callbacks.md)): preserve `c_wchar_p` callback
+  results after the trampoline is released and emit the CPython-compatible
+  `RuntimeWarning: memory leak in callback function.`, restore bound `callOn`,
+  and preserve indexed `ArgumentError` for pointer adapters.
+- **Byte-swapped scalars, Linux ARM64 HFA alignment, and `aotffi` move/validation safety**
+  ([`deps/aotffi/src/classify.cc`](./deps/aotffi/src/classify.cc),
+  [`deps/aotffi/include/aotffi/classify.h`](./deps/aotffi/include/aotffi/classify.h),
+  [`deps/aotffi/include/aotffi/types.h`](./deps/aotffi/include/aotffi/types.h),
+  [`deps/aotffi/include/aotffi/call.h`](./deps/aotffi/include/aotffi/call.h)):
+  fix 8-byte byte-swapped scalar arguments and Linux ARM64 stack alignment for
+  over-aligned homogeneous floating-point aggregates, avoid repeated recursive
+  validation of shared aggregate layouts, and clear moved-from state in
+  `CallSignature` and `CallbackSignature` move operations.
+
+### Performance
+
+- **Expanded `noexcept` native entries & inferred-call fast path**
+  ([`src/function_fast.cc`](./src/function_fast.cc),
+  [`src/function_marshal.h`](./src/function_marshal.h),
+  [`src/napi_fast.h`](./src/napi_fast.h),
+  [`src/abi_call.cc`](./src/abi_call.cc)): converted `AllInt32Entry`,
+  `ScalarFrameEntry`, `UnaryStringEntry`, `UnaryPointerCall`, and
+  `ExtraPointerCall` to `noexcept` C-API entries, added `InferredEntry` /
+  `MatchInferredExtras` for fast untyped/variadic calls, and added
+  `DirectFramePlan::needs_gp_zero` to skip redundant register zeroing.
+
 ## [2.17.0] - 2026-12-03
 
 Standalone zero-dependency C++20/assembly AOT FFI backend (`deps/aotffi`)
@@ -3404,7 +3469,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.17.0...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.17.1...HEAD
+[2.17.1]: https://github.com/dmazzella/node-ctypes/compare/v2.17.0...v2.17.1
 [2.17.0]: https://github.com/dmazzella/node-ctypes/compare/v2.16.4...v2.17.0
 [2.16.4]: https://github.com/dmazzella/node-ctypes/compare/v2.16.3...v2.16.4
 [2.16.3]: https://github.com/dmazzella/node-ctypes/compare/v2.16.2...v2.16.3

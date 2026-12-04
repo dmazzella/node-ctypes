@@ -67,6 +67,12 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   Napi::FunctionReference entry_extras_converter;
   Napi::Reference<Napi::ArrayBuffer> entry_extras_scratch;
   const std::byte* entry_extras_bits = nullptr;
+  uint32_t entry_conversion_depth = 0;
+  // Sorgente temporanea durante _cloneAtAddress (solo thread JS sincrono):
+  // evita l'allocazione di un Napi::External per ogni istanziazione di CFUNCTYPE(addr).
+  const void* cloning_ffi_source = nullptr;
+  const std::string* cloning_ffi_name = nullptr;
+  bool cloning_ffi_has_name = false;
 
   CTypesAddon(Napi::Env env, Napi::Object exports);
   ~CTypesAddon();

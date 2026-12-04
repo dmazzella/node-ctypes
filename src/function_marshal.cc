@@ -107,10 +107,8 @@ namespace {
 
 // Istanza SimpleCData passata oltre gli argtypes (variadici, o senza
 // argtypes): come in Python conta il suo tipo, non quello dedotto dal valore
-// (printf("%f", c_double(2.0))). Tipo e valore seguono le promozioni degli
-// argomenti variadici del C, che libffi richiede: float → double, interi più
-// stretti di int → int, char e wchar_t → il loro codice.
-std::optional<VariadicValue> SimpleCDataArgument(const Napi::Value& val) {
+// (printf("%f", c_double(2.0))). Solo una coda variadica richiede le promozioni.
+std::optional<VariadicValue> SimpleCDataArgument(const Napi::Value& val, size_t named) {
   const Napi::Object object = val.As<Napi::Object>();
   const Napi::Value ctor = object.Get("constructor");
   if (!ctor.IsFunction()) {
@@ -126,19 +124,12 @@ std::optional<VariadicValue> SimpleCDataArgument(const Napi::Value& val) {
   }
   const Napi::Env env = val.Env();
   const Napi::Value value = object.Get("value");
+  const CType effective = ExtraArgumentType(*type, named);
   switch (*type) {
-    case CType::CTYPES_FLOAT:
-      return VariadicValue{CType::CTYPES_DOUBLE, value};
-    case CType::CTYPES_INT8:
-    case CType::CTYPES_UINT8:
-    case CType::CTYPES_INT16:
-    case CType::CTYPES_UINT16:
-    case CType::CTYPES_BOOL:
-      return VariadicValue{CType::CTYPES_INT32, value};
     case CType::CTYPES_CHAR:
-      return VariadicValue{CType::CTYPES_INT32, Napi::Number::New(env, CharFromJS(value))};
+      return VariadicValue{effective, Napi::Number::New(env, CharFromJS(value))};
     case CType::CTYPES_WCHAR:
-      return VariadicValue{CType::CTYPES_INT32,
+      return VariadicValue{effective,
                            Napi::Number::New(env, static_cast<int32_t>(static_cast<uint32_t>(WcharFromJS(value))))};
     case CType::CTYPES_VOID:
     case CType::CTYPES_STRUCT:
@@ -146,7 +137,7 @@ std::optional<VariadicValue> SimpleCDataArgument(const Napi::Value& val) {
     case CType::CTYPES_ARRAY:
       return std::nullopt;
     default:
-      return VariadicValue{*type, value};
+      return VariadicValue{effective, value};
   }
 }
 
@@ -169,7 +160,7 @@ namespace {
 
 }  // namespace
 
-VariadicValue FFIFunction::InferVariadic(const Napi::Value& val, size_t arg_index) {
+VariadicValue FFIFunction::InferVariadic(const Napi::Value& val, size_t arg_index, size_t named) {
   // Un number (il caso comune) con una sola chiamata a V8, senza napi_typeof.
   if (double number; napi_fast::TryDouble(val, number)) {
     const CType type = VariadicNumberType(number);
@@ -184,7 +175,7 @@ VariadicValue FFIFunction::InferVariadic(const Napi::Value& val, size_t arg_inde
     return {type, val};
   }
   if (val.IsObject() && !val.IsBuffer()) {
-    if (std::optional<VariadicValue> instance = SimpleCDataArgument(val)) {
+    if (std::optional<VariadicValue> instance = SimpleCDataArgument(val, named)) {
       return *instance;
     }
   }
@@ -218,7 +209,7 @@ CType FFIFunction::InferTypeFromJS(const Napi::Value& val, size_t arg_index) {
       // (UTF-16 su Windows, UTF-32 altrove); un char* richiede bytes (Buffer).
       return CType::CTYPES_WSTRING;
     case napi_number:
-      return InferVariadic(val, arg_index).type;
+      return InferVariadic(val, arg_index, 0).type;
     case napi_bigint: {
       // Come un int di Python: un C int se sta in long o in unsigned long.
       const Napi::BigInt big = val.As<Napi::BigInt>();

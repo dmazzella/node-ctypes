@@ -148,6 +148,21 @@ describe("interned prototype bindings", { skip: !existsSync(fixture) && `${fixtu
     assert.equal(fn(7), 7);
   });
 
+  it("binds an extracted callOn to its address callable", async (t) => {
+    const executor = new c.Executor();
+    t.after(() => executor.close());
+    const fn = c.CFUNCTYPE(c.c_int32, c.c_int32)(lib.symbol("fixture_scalar_i32"));
+    const run = fn.callOn;
+    assert.equal(await run(executor, 17), 17);
+    for (const [key, value] of [
+      ["callOn", run],
+      ["address", fn.address],
+      ["_as_parameter_", fn.address],
+    ]) {
+      assert.deepEqual(Object.getOwnPropertyDescriptor(fn, key), { value, writable: false, enumerable: false, configurable: false });
+    }
+  });
+
   it("a prototype cast retains its source native function and library through async uses", async function () {
     function escape() {
       const library = new c.CDLL(fixture);

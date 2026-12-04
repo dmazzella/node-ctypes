@@ -264,6 +264,16 @@ jobs:
           appendFileSync(process.env.GITHUB_OUTPUT, `filename=${packed.filename}\nnpm_tag=${prerelease ? 'next' : 'latest'}\n`);
           NODE
 
+      - name: Check final Linux ELF hardening in the npm archive
+        env:
+          TARBALL: ${{ steps.pack.outputs.filename }}
+        run: |
+          mkdir elf-check
+          for target in linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl; do
+            tar -xOf "$TARBALL" "package/build/Release/ctypes-$target.node" > "elf-check/$target.node"
+          done
+          sh .github/scripts/check-linux-elf.sh elf-check/*.node
+
       - name: Upload packaged artifact
         uses: actions/upload-artifact@v6
         with:

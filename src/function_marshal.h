@@ -323,6 +323,12 @@ CTYPES_ALWAYS_INLINE void StoreVariadicNumber(double number, uint8_t* slot) {
 // (MarshalPrimitive) o lo rifiuta.
 [[nodiscard]] CTYPES_ALWAYS_INLINE bool StoreTypedExtra(const Napi::Value& val, CType type, uint8_t* slot) {
   switch (type) {
+    case CType::CTYPES_FLOAT:
+      if (double number; napi_fast::TryDouble(val, number)) {
+        StoreArgument(slot, static_cast<float>(number));
+        return true;
+      }
+      return false;
     case CType::CTYPES_DOUBLE:
       if (double number; napi_fast::TryDouble(val, number)) [[likely]] {
         StoreArgument(slot, number);
@@ -368,18 +374,41 @@ CTYPES_ALWAYS_INLINE void StoreVariadicNumber(double number, uint8_t* slot) {
 }
 
 // Argomento extra dalla memoria condivisa del convertitore JS (TypedExtras::bits):
-// 8 byte per posizione, un double per i tipi a 32 bit e per DOUBLE, i bit
-// dell'intero per quelli a 64 bit. I valori sono già nel range del tipo.
+// 8 byte per posizione: un double per i tipi floating point, i bit per gli interi.
 CTYPES_ALWAYS_INLINE void StoreTypedExtraBits(const std::byte* bits, CType type, uint8_t* slot) {
   switch (type) {
+    case CType::CTYPES_INT8:
+      StoreArgument(slot, static_cast<int8_t>(LoadAs<uint32_t>(bits)));
+      break;
+    case CType::CTYPES_UINT8:
+      StoreArgument(slot, static_cast<uint8_t>(LoadAs<uint32_t>(bits)));
+      break;
+    case CType::CTYPES_CHAR:
+      StoreArgument(slot, static_cast<char>(LoadAs<uint32_t>(bits)));
+      break;
+    case CType::CTYPES_BOOL:
+      StoreArgument(slot, static_cast<uint8_t>(LoadAs<uint32_t>(bits) != 0));
+      break;
+    case CType::CTYPES_INT16:
+      StoreArgument(slot, static_cast<int16_t>(LoadAs<uint32_t>(bits)));
+      break;
+    case CType::CTYPES_UINT16:
+      StoreArgument(slot, static_cast<uint16_t>(LoadAs<uint32_t>(bits)));
+      break;
+    case CType::CTYPES_WCHAR:
+      StoreArgument(slot, static_cast<wchar_t>(LoadAs<uint32_t>(bits)));
+      break;
+    case CType::CTYPES_FLOAT:
+      StoreArgument(slot, static_cast<float>(LoadAs<double>(bits)));
+      break;
     case CType::CTYPES_DOUBLE:
       StoreArgument(slot, LoadAs<double>(bits));
       break;
     case CType::CTYPES_INT32:
-      StoreArgument(slot, static_cast<int32_t>(LoadAs<double>(bits)));
+      StoreArgument(slot, LoadAs<int32_t>(bits));
       break;
     case CType::CTYPES_UINT32:
-      StoreArgument(slot, static_cast<uint32_t>(LoadAs<double>(bits)));
+      StoreArgument(slot, LoadAs<uint32_t>(bits));
       break;
     case CType::CTYPES_INT64:
       StoreArgument(slot, LoadAs<int64_t>(bits));
@@ -651,45 +680,6 @@ CTYPES_ALWAYS_INLINE void InvokeUnaryPointer(void* fn, CType return_type, const 
   }
 }
 
-// Scambio errno / GetLastError() condiviso tra percorso sincrono e PreparedCall::Run().
-CTYPES_ALWAYS_INLINE SavedErrorState SwapErrorStateIn([[maybe_unused]] bool use_last_error,
-                                                      bool use_errno,
-                                                      [[maybe_unused]] uint32_t last_error,
-                                                      int errno_value) noexcept {
-  SavedErrorState saved;
-#ifdef _WIN32
-  if (use_last_error) {
-    saved.last_error = static_cast<uint32_t>(::GetLastError());
-    ::SetLastError(static_cast<DWORD>(last_error));
-  }
-#endif
-  if (use_errno) {
-    saved.errno_value = errno;
-    errno = errno_value;
-  }
-  return saved;
-}
-
-CTYPES_ALWAYS_INLINE void SwapErrorStateOut(bool use_last_error,
-                                            bool use_errno,
-                                            const SavedErrorState& saved,
-                                            uint32_t& last_error,
-                                            int& errno_value) noexcept {
-  if (use_last_error) {
-#ifdef _WIN32
-    last_error = static_cast<uint32_t>(::GetLastError());
-    ::SetLastError(static_cast<DWORD>(saved.last_error));
-#else
-    // Fuori da Windows get_last_error() è l'errno della chiamata.
-    last_error = static_cast<uint32_t>(errno);
-#endif
-  }
-  if (use_errno) {
-    errno_value = errno;
-    errno = saved.errno_value;
-  }
-}
-
 #ifdef _WIN32
 // GetLastError() / SetLastError() senza chiamate, per lo stato di sistema
 // salvato a ogni chiamata (vedi CTypesAddon::system_last_error): il campo
@@ -715,6 +705,45 @@ CTYPES_ALWAYS_INLINE void StoreSystemLastError(uint32_t value) noexcept {
 #endif
 }
 #endif
+
+// Scambio errno / GetLastError() condiviso tra percorso sincrono e PreparedCall::Run().
+CTYPES_ALWAYS_INLINE SavedErrorState SwapErrorStateIn([[maybe_unused]] bool use_last_error,
+                                                      bool use_errno,
+                                                      [[maybe_unused]] uint32_t last_error,
+                                                      int errno_value) noexcept {
+  SavedErrorState saved;
+#ifdef _WIN32
+  if (use_last_error) {
+    saved.last_error = LoadSystemLastError();
+    StoreSystemLastError(last_error);
+  }
+#endif
+  if (use_errno) {
+    saved.errno_value = errno;
+    errno = errno_value;
+  }
+  return saved;
+}
+
+CTYPES_ALWAYS_INLINE void SwapErrorStateOut(bool use_last_error,
+                                            bool use_errno,
+                                            const SavedErrorState& saved,
+                                            uint32_t& last_error,
+                                            int& errno_value) noexcept {
+  if (use_last_error) {
+#ifdef _WIN32
+    last_error = LoadSystemLastError();
+    StoreSystemLastError(saved.last_error);
+#else
+    // Fuori da Windows get_last_error() è l'errno della chiamata.
+    last_error = static_cast<uint32_t>(errno);
+#endif
+  }
+  if (use_errno) {
+    errno_value = errno;
+    errno = saved.errno_value;
+  }
+}
 
 CTYPES_ALWAYS_INLINE SavedErrorState FFIFunction::SwapInErrorState() noexcept {
 #ifdef _WIN32

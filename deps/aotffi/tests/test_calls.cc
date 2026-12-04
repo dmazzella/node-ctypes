@@ -362,9 +362,12 @@ void TestAggregatesAndRegressionFixtures() {
     ExecuteCall(sig_ov, reinterpret_cast<void*>(&aot_c_overaligned32_call), &ret_ov, a_ov);
     AOTFFI_CHECK(ret_ov == 36 - 5 + 20 + 60 + 150 + 280 + 99);
 
+    auto st_ov_hfa_inner = std::make_shared<StructLayout>();
+    st_ov_hfa_inner->SetMinimumAlignment(32);
+    st_ov_hfa_inner->AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kDouble, 4));
+    st_ov_hfa_inner->Finalize();
     auto st_ov_hfa = std::make_shared<StructLayout>();
-    st_ov_hfa->SetMinimumAlignment(32);
-    st_ov_hfa->AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kDouble, 4));
+    st_ov_hfa->AddField(TypeKind::kStruct, st_ov_hfa_inner);
     st_ov_hfa->Finalize();
     std::vector<TypeDesc> hfa_args(8, TypeDesc{.type = TypeKind::kDouble});
     hfa_args.push_back({.type = TypeKind::kFloat});
@@ -464,6 +467,49 @@ void TestSpilledAlignedPair() {
                StoreReturnWord(ret, sum);
              }}));
   AOTFFI_CHECK(aot_c_invoke_spilled_pair(reinterpret_cast<AotSpilledPairFn*>(code)) == expected);
+  handle.reset();
+
+  StructLayout outer_hfa;
+  outer_hfa.SetMinimumAlignment(16);
+  outer_hfa.AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kFloat, 4));
+  outer_hfa.Finalize();
+  std::array<TypeDesc, 11> hfa_types;
+  hfa_types.fill({.type = TypeKind::kDouble});
+  hfa_types[8] = {.type = TypeKind::kFloat};
+  hfa_types[9] = {.type = TypeKind::kStruct, .struct_info = &outer_hfa};
+  hfa_types[10] = {.type = TypeKind::kDouble};
+  CallSignature hfa_call;
+  AOTFFI_CHECK(ClassifyCall({.type = TypeKind::kDouble}, hfa_types, hfa_types.size(), false, hfa_call));
+  double dregs[] = {1, 2, 3, 4, 5, 6, 7, 8};
+  float fodd = 0.5f;
+  AotTestAligned16HfaF32x4 hval{{1.5f, 2.5f, 3.5f, 4.5f}};
+  double dtail = 9.0;
+  void* hfa_args[] = {dregs,     dregs + 1, dregs + 2, dregs + 3, dregs + 4, dregs + 5,
+                      dregs + 6, dregs + 7, &fodd,     &hval,     &dtail};
+  double hfa_result = 0.0;
+  ExecuteCall(hfa_call, reinterpret_cast<void*>(&aot_c_spilled_aligned16_hfa), &hfa_result, hfa_args);
+  const double hfa_expected = aot_c_invoke_spilled_aligned16_hfa(&aot_c_spilled_aligned16_hfa);
+  AOTFFI_CHECK(hfa_result == hfa_expected);
+
+  CallbackSignature hfa_cb;
+  AOTFFI_CHECK(ClassifyCallback(TypeKind::kDouble, hfa_types, hfa_cb));
+  SlotHandle hfa_handle;
+  void* hfa_code = nullptr;
+  AOTFFI_CHECK(AllocateCallbackSlot(hfa_handle, hfa_code));
+  AOTFFI_CHECK(ActivateCallbackSlot(
+    hfa_handle, {.sig = std::move(hfa_cb), .handler = [](void* ret, void** argv, void*) {
+                   AOTFFI_CHECK(reinterpret_cast<uintptr_t>(argv[9]) % alignof(AotTestAligned16HfaF32x4) == 0);
+                   const auto& hv = *static_cast<const AotTestAligned16HfaF32x4*>(argv[9]);
+                   double sum = static_cast<double>(LoadAs<float>(argv[8])) + static_cast<double>(hv.v[0]) * 2.0 +
+                                static_cast<double>(hv.v[1]) * 3.0 + static_cast<double>(hv.v[2]) * 5.0 +
+                                static_cast<double>(hv.v[3]) * 7.0 + LoadAs<double>(argv[10]) * 10.0;
+                   for (size_t i = 0; i < 8; ++i) {
+                     sum += LoadAs<double>(argv[i]);
+                   }
+                   std::memcpy(ret, &sum, sizeof(sum));
+                 }}));
+  AOTFFI_CHECK(aot_c_invoke_spilled_aligned16_hfa(reinterpret_cast<AotSpilledAligned16HfaFn*>(hfa_code)) ==
+               hfa_expected);
 }
 
 }  // namespace

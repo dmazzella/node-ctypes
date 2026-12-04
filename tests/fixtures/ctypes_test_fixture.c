@@ -2566,6 +2566,9 @@ typedef __declspec(align(16)) union {
   double a;
   double b;
 } FixtureAligned16DoubleUnion;
+typedef __declspec(align(16)) struct {
+  float v[4];
+} FixtureAligned16HfaF32x4;
 #else
 typedef struct __attribute__((aligned(16))) {
   double d;
@@ -2577,6 +2580,9 @@ typedef union __attribute__((aligned(16))) {
   double a;
   double b;
 } FixtureAligned16DoubleUnion;
+typedef struct __attribute__((aligned(16))) {
+  float v[4];
+} FixtureAligned16HfaF32x4;
 #endif
 
 FIXTURE_API double fixture_aligned16_double_after_int(int32_t tag, FixtureAligned16Double v) {
@@ -2648,6 +2654,28 @@ FIXTURE_API int64_t fixture_aligned16_union_double_callback(int64_t (*cb)(Fixtur
   memset(&u, 0, sizeof(u));
   u.a = a;
   return cb(u, gp_after, fp_after);
+}
+
+FIXTURE_API double fixture_aligned16_hfa_spilled(double d0,
+                                                 double d1,
+                                                 double d2,
+                                                 double d3,
+                                                 double d4,
+                                                 double d5,
+                                                 double d6,
+                                                 double d7,
+                                                 float odd,
+                                                 FixtureAligned16HfaF32x4 h,
+                                                 double tail) {
+  return d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7 + (double)odd + (double)h.v[0] * 2.0 + (double)h.v[1] * 3.0 +
+         (double)h.v[2] * 5.0 + (double)h.v[3] * 7.0 + tail * 10.0;
+}
+
+FIXTURE_API double fixture_aligned16_hfa_spilled_ref(void) {
+  FixtureAligned16HfaF32x4 h = {{1.5f, 2.5f, 3.5f, 4.5f}};
+  double (*volatile call)(double, double, double, double, double, double, double, double, float,
+                          FixtureAligned16HfaF32x4, double) = fixture_aligned16_hfa_spilled;
+  return call(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.5f, h, 9.0);
 }
 
 #ifndef _MSC_VER

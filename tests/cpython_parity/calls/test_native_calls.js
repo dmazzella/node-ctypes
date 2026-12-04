@@ -66,6 +66,12 @@ describe("TestNativeFixture", function () {
     lib = new c.CDLL(FIXTURE);
   });
 
+  it("test_float_instance_without_argtypes", function () {
+    const identity = lib.fixture_scalar_float;
+    identity.restype = c.c_float;
+    for (const n of [1.5, -2.25]) assert.equal(identity(new c.c_float(n)), n);
+  });
+
   it("test_array_parameters", function () {
     const Int4 = ARRAY(c.c_int32, 4);
     const values = Int4(1, 2, 3, 4);
