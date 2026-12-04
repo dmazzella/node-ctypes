@@ -127,6 +127,27 @@ struct AotTestPoint aot_c_point_make(int32_t x, int32_t y) {
   return p;
 }
 
+union AotTestWordsFirst aot_c_words_first(union AotTestWordsFirst v, uint64_t tag) {
+  v.words.a += tag;
+  v.words.b ^= tag;
+  return v;
+}
+
+union AotTestChoiceFirst aot_c_choice_first(union AotTestChoiceFirst v, uint64_t tag) {
+  v.words.a += tag;
+  v.words.b ^= tag;
+  return v;
+}
+
+uint64_t aot_c_variadic_words(int a, int b, int c, int d, int e, int f, int g, ...) {
+  va_list ap;
+  va_start(ap, g);
+  struct AotTestWords pair = va_arg(ap, struct AotTestWords);
+  int tail = va_arg(ap, int);
+  va_end(ap);
+  return (uint64_t)(a + b + c + d + e + f + g + 3 * tail) + pair.a + 2 * pair.b;
+}
+
 double aot_c_mixed16_eval(struct AotTestMixed16 m, int32_t scale) {
   return (double)m.tag * 10.0 + m.value * (double)scale;
 }
@@ -193,6 +214,22 @@ uint32_t aot_c_bytes4097_ends(struct AotTestBytes4097 v, int32_t set_err) {
   return (uint32_t)v.b[0] + 256u * (uint32_t)v.b[2048] + 65536u * (uint32_t)v.b[4096];
 }
 
+struct AotTestBytes33 aot_c_visit_pair33(struct AotTestBytes33 left,
+                                         struct AotTestBytes33 right,
+                                         uint8_t* original,
+                                         AotVisitCopiesFn* visit) {
+  visit(left.b, right.b, original, sizeof(left.b));
+  return right;
+}
+
+struct AotTestBytes4097 aot_c_visit_pair4097(struct AotTestBytes4097 left,
+                                             struct AotTestBytes4097 right,
+                                             uint8_t* original,
+                                             AotVisitCopiesFn* visit) {
+  visit(left.b, right.b, original, sizeof(left.b));
+  return right;
+}
+
 double aot_c_aligned16_double_after_int(int32_t tag, AotTestAligned16Double v) {
   return (double)tag * 100.0 + v.d;
 }
@@ -232,6 +269,25 @@ int64_t aot_c_spilled_pair(int64_t a,
 int64_t aot_c_invoke_spilled_pair(AotSpilledPairFn* fn) {
   AotTestAligned16Pair pair = {31, 32};
   return fn(1, 2, 3, 4, 5, 6, 7, 8, 9, pair, 41);
+}
+
+int64_t aot_c_drive_spilled_bytes(AotSpilledBytesFn* fn) {
+  struct AotTestBytes33 value;
+  for (size_t i = 0; i < sizeof(value.b); ++i) {
+    value.b[i] = (uint8_t)(5 + 3 * i);
+  }
+  return fn(1, 2, 3, 4, 5, 6, 7, 8, value, -19);
+}
+
+double aot_c_scaled_varargs(float scale, int32_t count, ...) {
+  va_list ap;
+  va_start(ap, count);
+  double result = 0;
+  for (int32_t i = 0; i < count; ++i) {
+    result += (i + 1) * va_arg(ap, double);
+  }
+  va_end(ap);
+  return scale * result;
 }
 
 int64_t aot_c_aligned16_union_abi(AotTestAligned16Union u, int64_t gp_after, double fp_after) {
@@ -333,6 +389,24 @@ double aot_c_variadic_mix(int32_t count, ...) {
   return sum;
 }
 
+long double aot_c_variadic_long_double(int count, ...) {
+  va_list ap;
+  va_start(ap, count);
+  long double bias = 0;
+  for (int i = 0; i < count; ++i) {
+    bias += (i + 1) * va_arg(ap, int);
+  }
+  for (int i = 0; i < count; ++i) {
+    bias += (i + 1) * va_arg(ap, double);
+  }
+  const long double left = va_arg(ap, long double);
+  const int tag = va_arg(ap, int);
+  const long double right = va_arg(ap, long double);
+  const double tail = va_arg(ap, double);
+  va_end(ap);
+  return (left - right) + (bias + tag + tail);
+}
+
 double aot_c_variadic_aggregates(struct AotTestHfaF32x2 fixed_f2, int32_t tag, ...) {
   va_list ap;
   va_start(ap, tag);
@@ -373,27 +447,7 @@ int64_t aot_c_invoke_cb_aligned16_union(int64_t (*cb)(AotTestAligned16Union, int
   return cb(u, gp_after, fp_after);
 }
 
-int64_t aot_c_invoke_cb_20_args(int64_t (*cb)(int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              double,
-                                              double,
-                                              double,
-                                              double,
-                                              double,
-                                              double,
-                                              double,
-                                              double,
-                                              double,
-                                              double),
-                                int32_t base) {
+int64_t aot_c_invoke_cb_20_args(AotTwentyArgsFn* cb, int32_t base) {
   return cb(base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7, base + 8, base + 9, base + 10, 0.5,
             1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5);
 }

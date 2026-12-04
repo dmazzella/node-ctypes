@@ -352,7 +352,7 @@ struct SysvWalk {
   std::array<SysvClass, 2> slots{SysvClass::kNone, SysvClass::kNone};
 
   void AddLeaf(CType type, size_t offset, size_t leaf_size) noexcept {
-    if (type == CType::CTYPES_LONGDOUBLE) {
+    if (type == CType::CTYPES_LONGDOUBLE || offset % CTypeAlignment(type) != 0) {
       valid = false;
       return;
     }
@@ -364,7 +364,7 @@ struct SysvWalk {
   }
 
   void Walk(const auto& info, size_t base) {
-    if (info.IsUnion() || info.HasMemoryClass()) {
+    if (info.IsUnion() || info.HasMemoryClass() || base % info.GetAlignment() != 0) {
       valid = false;
       return;
     }

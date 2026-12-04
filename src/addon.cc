@@ -1,5 +1,7 @@
 #include "addon.h"
 
+#include <aotffi/aotffi.h>
+
 #ifdef _MSC_VER
 #include <delayimp.h>
 #endif
@@ -21,7 +23,7 @@ Napi::Object CreateVersionObject(Napi::Env env) {
   version.Set("major", Napi::Number::New(env, CTYPES_MAJOR_VERSION));
   version.Set("minor", Napi::Number::New(env, CTYPES_MINOR_VERSION));
   version.Set("patch", Napi::Number::New(env, CTYPES_PATCH_VERSION));
-  version.Set("libffi", Napi::String::New(env, "0.0.0-aot"));
+  version.Set("aotffi", Napi::String::New(env, aotffi::GetVersion()));
   version.Set("backend", Napi::String::New(env, "aot"));
   version.Set("toString", Napi::Function::New(env, [](const Napi::CallbackInfo& info) -> Napi::Value {
                 return Napi::String::New(info.Env(), std::format("{}.{}.{}", CTYPES_MAJOR_VERSION, CTYPES_MINOR_VERSION,

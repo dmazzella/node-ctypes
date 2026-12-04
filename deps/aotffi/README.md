@@ -24,7 +24,11 @@ add_subdirectory(deps/aotffi)
 target_link_libraries(my_target PRIVATE aotffi::aotffi)
 ```
 
+`aotffi` is versioned independently of `node-ctypes`. In C++, include `<aotffi/aotffi.h>` and call `aotffi::GetVersion()` for the linked library's `major.minor.patch` string (a `std::string_view` backed by static storage). At configure time, use `get_target_property(version aotffi::aotffi VERSION)`. Both read the version declared by `project(aotffi VERSION ...)` in [CMakeLists.txt](CMakeLists.txt).
+
 For Control Flow Guard on Windows, compile **and link the final consumer** with `/guard:cf`. The static library supplies the callback targets; the final link builds the PE guard table.
+
+Windows ARM64 with MSVC requires **CMake 3.26 or newer** for `ASM_MARMASM`. The project minimum remains 3.15 on other targets.
 
 ### Build Options
 
@@ -118,6 +122,10 @@ void example_direct_frame() {
 
 Pass the full per-call argument list and set `named_args` to the count of fixed parameters preceding `...`:
 
+On Windows ARM64 a genuine variadic call follows MSVC's contiguous argument slots:
+an ordinary two-word aggregate may start in `x7` and finish on the stack. A fixed
+signature, or a composite requiring an even register pair, does not split there.
+
 ```cpp
 #include <cassert>
 #include <cstdio>
@@ -156,6 +164,12 @@ void example_variadic_call() {
 ### 4. By-Value Structs, Unions & Fixed Arrays (`StructLayout` + `ArrayLayout`)
 
 Build composite layouts dynamically with `StructLayout` (supporting unions via `StructLayout(true)`, over-alignment via `SetMinimumAlignment`, and packed/unaligned memory classification via `SetMemoryClass`). Adding a nested layout freezes it. Move the owning `shared_ptr` if necessary, not the descriptor: layouts have stable identities and cannot be move-constructed or reassigned.
+
+For a packed member, pass its effective alignment as the last argument to
+`AddField(type, nested, alignment)` or `AddArrayField(array, alignment)`.
+This changes storage alignment without replacing a floating-point member by
+bytes. A successful array construction freezes its element even at length zero;
+a rejected construction leaves it unchanged.
 
 ```cpp
 #include <cassert>
@@ -309,6 +323,10 @@ void example_threadsafe_callback() {
 
 ### 7. Cross-ABI Offline Classification (`AbiKind`)
 
+`kSysV` represents the x86-64 System V family. For the special case of an
+orphan `X87UP` in a `long double` union, Apple builds use the Darwin rule;
+other builds use the ELF rule.
+
 Pass an explicit `aotffi::AbiKind` to `ClassifyCall`, `ClassifyCallback`, or `StructLayout` to inspect register/stack placements and target data models (`LLP64` vs `LP64`) on any host machine. Signatures classified for a non-host ABI report `IsHostExecutable() == false`:
 
 ```cpp
@@ -341,7 +359,7 @@ void example_cross_abi() {
 
 ## Building & Running the Standalone Test Suite
 
-From the repository root (or inside `deps/aotffi`):
+From the repository root:
 
 ```bash
 cmake -S deps/aotffi -B build-aotffi -DCMAKE_BUILD_TYPE=Release
@@ -349,12 +367,48 @@ cmake --build build-aotffi --config Release
 ctest --test-dir build-aotffi -C Release --output-on-failure
 ```
 
-The standalone test suite requires **no Node.js headers or external dependencies** and compiles four test binaries:
+The standalone test suite requires **no Node.js headers or external test framework**. Its five executables share a [runner](tests/test_runner.cc) and a [group and assertion interface](tests/test_runner.h). Run any executable without arguments to run all its groups, with `--list` to list them, or with one group name to run just that group. Unknown groups and extra arguments fail.
+
+CTest keeps the existing 14 entries: four whole suites and ten independently selectable ABI matrix groups.
 
 1. `aotffi_test_classify` — cross-ABI unit tests verifying `ClassifyCall`, `ClassifyCallback`, `PopulateCallFrame`, `ExtractReturnValue`, target data models, and `StructLayout` immutability across all five 64-bit ABIs (`kWin64`, `kSysV`, `kLinuxArm64`, `kAppleArm64`, `kWinArm64`).
 2. `aotffi_test_calls` — live native forward-call execution against compiled C11 functions (`ExecuteCall` and `InvokeDirectFrame`, scalars, structs `1..4097` bytes, HFAs, over-aligned types, variadics, `errno` / `GetLastError()` preservation).
 3. `aotffi_test_callbacks` — live C-to-C++ callback execution, over-aligned register/HFA reconstruction, `> 16`-argument heap dispatch, one-shot slot activation, `noexcept` exception/OOM isolation, slot exhaustion/recycling, and multi-threaded concurrent slot retirement stress tests.
-4. `aotffi_test_cfg_consumer` — C++ consumer target verifying `PUBLIC cxx_std_20` propagation and Windows Control Flow Guard (`/guard:cf`) indirect-call and callback-stub validation.
+4. `aotffi_test_cfg_consumer` — C++ consumer target verifying `PUBLIC cxx_std_20` propagation, the linked library version against the CMake target, and Windows Control Flow Guard (`/guard:cf`) indirect-call and callback-stub validation.
+5. `aotffi_test_matrix` — deterministic ABI contracts. The [C11 fixture](tests/matrix_fixture.c) is compiled separately from the [C++ driver](tests/test_abi_matrix.cc). Fixed calls are compared to ordinary typed calls, and C drivers invoke the actual callback stubs; a round trip through two FFI paths is not the reference.
+
+| CTest group | What it checks |
+|---|---|
+| `scalar`, `fixed` | Integer return extension, platform aliases, pointer identity, signed zero, non-finite values and void side effects; zero-argument calls (including hidden return buffers) and 15 mixed prototypes spanning the register banks and the 16/17 and 32/33 boundaries. |
+| `bytes`, `hfa` | By-value copies and returns, untouched result guards, seven preceding FP arguments, 1–5 floating lanes, packed arrays, and byte aggregates around 8, 16, 32 and 1024 bytes. |
+| `mixed`, `layout` | Opposite GP/SSE field orders after each register bank is exhausted; shared nested union contributions at different offsets. |
+| `variadic`, `var-aggregates` | Real C `va_arg` callees, two different named prefixes, both scalar register banks, and 8/9/15/16/17-byte aggregates with 6, 7 or 8 leading GP slots on Windows ARM64. |
+| `plans`, `lifetime` | Invalid descriptors and recovery across five ABI models; moved plans, expired weak owners, reentrant callbacks and non-recycling until the **last** concurrent caller exits. The lifetime test uses latches, not sleeps, and works with a one-slot pool. |
+
+For example, `ctest --test-dir build-aotffi -C Release -R "matrix[.]var-aggregates" --output-on-failure` selects the variadic aggregate boundary tests. To isolate a callback test directly, run `aotffi_test_callbacks --list`, then `aotffi_test_callbacks concurrent-retirement` from the directory containing the executables. Only the host ABI is executed; cross-ABI checks inspect plans and frames without calling foreign-ABI functions.
+
+To add a group, write a `void Test...()` function and add its name and function to the suite's `groups` table. For a matrix group, also register its name in [CTest](tests/CMakeLists.txt) so it runs in its own process. Use `AOTFFI_CHECK` (active in Release, including inside callbacks). Parameterized tests can call `test::BeginCase(name)` and `test::SetSample(index)` to include the case and input in failures alongside the suite, group, file, line and expression. Keep C ABI reference functions in a separate C11 translation unit. The CFG consumer must link only `aotffi::aotffi`, inherit C++20 and keep `/guard:cf` on MSVC.
+
+The classification suite also checks synthetic register and stack **images** for other ABIs, data-model conversions, and descriptor-only limits without allocating the represented payload. Calls and callbacks use real host-ABI callees.
+
+Two forward-call groups use typed C calls as their reference. `aliased-value-copies` passes the same 33- or 4097-byte instance twice by value and once by pointer: the two parameters must be distinct copies, and only the explicit pointer may change the original. `variadic-long-double` checks two `va_arg(long double)` reads and the return value after 0, 6 or 9 integers and as many doubles, using the target's actual precision rather than comparing padding bytes.
+
+On Linux with GCC or Clang, `dispatch-allocation-failure` fails the first and second callback-dispatch allocations separately, with and without an error hook. It checks `errno`, the return value, hook and handler counts, and a successful retry on the same slot. The allocation wrapper is linked only into that test executable.
+
+### Measuring native line coverage
+
+On Linux, use a **fresh standalone GCC build** and the matching `gcov`. From the repository root:
+
+```bash
+cmake -S deps/aotffi -B build-aotffi-cov -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_CXX_FLAGS="--coverage -fprofile-update=atomic" \
+  -DCMAKE_C_FLAGS="--coverage -fprofile-update=atomic" -DCMAKE_EXE_LINKER_FLAGS=--coverage
+cmake --build build-aotffi-cov --parallel
+ctest --test-dir build-aotffi-cov --output-on-failure
+gcov -n build-aotffi-cov/CMakeFiles/aotffi.dir/src/classify.cc.gcno
+```
+
+Atomic counters are needed because callbacks execute concurrently. The final command reports coverage for the classifier translation unit and its headers, not for the whole backend or the assembly trampolines.
 
 ## License
 

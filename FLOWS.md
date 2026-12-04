@@ -1,8 +1,13 @@
 # Flussi di node-ctypes
 
 Diagrammi Mermaid dei percorsi nel livello JavaScript e nell'addon C++.
-Riferimento: versione 2.17.1 (`2026-12-04`, sezione
-[2.17.1](./CHANGELOG.md#2171---2026-12-04) del CHANGELOG: hardening ELF Linux
+Riferimento: versione 2.17.2 (`2026-12-04`, sezione
+[2.17.2](./CHANGELOG.md#2172---2026-12-04) del CHANGELOG: `Version.aotffi` al
+posto di `Version.libffi`, conservazione della classe ABI per campi floating-point
+packed (`storage_align`), classificazione delle union annidate System V x86-64,
+aggregati variadici Windows ARM64 divisi tra `x7` e stack, preservazione di
+`errno`/last-error al teardown dei callback e matrice test `aotffi_test_matrix`
+a 14 suite; oltre a [2.17.1](./CHANGELOG.md#2171---2026-12-04): hardening ELF Linux
 (`-Wl,-z,relro,-z,now`, `-fcf-protection=branch`, `-mbranch-protection=bti`,
 verifica [check-linux-elf.sh](./.github/scripts/check-linux-elf.sh)),
 conservazione della larghezza degli scalari tipizzati senza `argtypes` (anche
@@ -835,6 +840,11 @@ byte allineati a 8 byte. In `SimpleCall`, il flag `use_frame` richiede
 `abi_plan_.fixed == nullptr` quando `num_extra == 0`, evitando di inizializzare
 `DirectCallFrame` se viene invocato un invoker diretto.
 
+Su Windows ARM64, per una firma standalone dichiarata realmente variadica,
+MSVC può dividere un aggregato di due parole tra `x7` e il primo slot sullo
+stack. Le firme fisse e la convenzione scelta dal wrapper JS per gli extra
+non cambiano.
+
 Il percorso generico mantiene storage inline fino a 16 argomenti totali e usa
 invoker diretto o `ExecuteCall` AOT; stringhe e grandi aggregati possono comunque
 richiedere storage separato. La fusione per il **prefisso contiguo** di extra
@@ -865,7 +875,8 @@ gli altri due eseguono la chiamata nativa (Tier 1 C++ o Tier 2 AOT).
 [test_function_abi.js](./tests/node_specific/test_function_abi.js)
 verifica sia la chiamata sincrona sia `callAsync` dopo l'esaurimento dei
 registri: uno scalare stretto prima del puntatore e un aggregato con
-allineamento a 16 byte. `Version.backend` espone `"aot"`.
+allineamento a 16 byte. `Version.backend` espone `"aot"`; `Version.aotffi`
+riporta la versione della libreria collegata, distinta dalla versione di `node-ctypes`.
 
 Gli scope controllano che la libreria associata sia aperta e contano le chiamate
 attive. Una chiamata rientrante usa stato separato quando lo scratch riutilizzabile
@@ -1589,8 +1600,12 @@ da solo no; in modalità mirror la vista è sincronizzata come in §12.
 Per passare un aggregato a C per valore viene usata la descrizione nativa del
 layout (`StructInfo` / `ArrayInfo`). Il percorso di normalizzazione costruisce descrittori nativi a partire
 dal layout JavaScript; rifiuta tipi non gestiti, allineamenti non potenze di due,
-aggregati di dimensione zero o discrepanze di dimensione o allineamento. Per bitfield e campi disallineati
-può usare sequenze di byte, e su System V x86-64 propaga il flag `HasMemoryClass()` per campi disallineati o packed che forzano il passaggio in memoria.
+aggregati di dimensione zero o discrepanze di dimensione o allineamento.
+Il packing modifica l'allineamento di storage del campo, non la classe ABI
+di due `float` contigui. Bitfield e primitivi realmente disallineati possono
+ancora essere rappresentati come sequenze di byte. Su System V x86-64 la
+classificazione considera gli offset assoluti e determina le classi di ciascun
+sottoaggregato prima di fonderle nel padre.
 La definizione JS conserva offset effettivi, posizione dei bit, allineamenti ed
 endianness.
 
@@ -2433,7 +2448,7 @@ questo sottoinsieme.
 | 13-14: ABI callback                              | [test_callback_abi.js](./tests/node_specific/test_callback_abi.js): caller C indipendenti per callback ordinari e thread-safe, scalari, registri/stack, aggregati e HFA, contesti e snapshot indipendenti, 100.000 callback in una chiamata e callback di chiamate annidate (budget di 2048 scope), risultati Number interi fuori range ridotti modulo 2^64 e NaN/infiniti rifiutati, anche con `callAsync`                                                                                                                                                                                                                                                                                                     |
 | 14: hook nativi, payload e rientranza            | [test_callback_native_context.js](./tests/node_specific/test_callback_native_context.js), con stato thread-local in [ctypes_test_fixture.c](./tests/fixtures/ctypes_test_fixture.c)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | 14: contratti TypeScript (`skipLibCheck: false`) | [typings.ts](./tests/types/typings.ts): verifica strict dell'intero [index.d.ts](./lib/index.d.ts) con `skipLibCheck: false` (`npm run test:types`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| 1, 6, 13-14: libreria standalone `deps/aotffi`   | `npm run test:aotffi` ([test_classify.cc](./deps/aotffi/tests/test_classify.cc), [test_calls.cc](./deps/aotffi/tests/test_calls.cc), [test_callbacks.cc](./deps/aotffi/tests/test_callbacks.cc), [test_cfg_consumer.cc](./deps/aotffi/tests/test_cfg_consumer.cc)): classificazione cross-ABI (Win64, SysV x86-64, Linux/Apple/Windows ARM64) e modello dati LP64/LLP64, immutabilità di `StructLayout` dopo `Finalize()`, chiamate dirette/generiche/variadiche e `long double`, slot callback one-shot con contatore `in_flight`, capacità `1..65535`, allineamento argomenti sotto UBSan e consumer Windows protetto da Control Flow Guard (`/guard:cf`) |
+| 1, 6, 13-14: libreria standalone `deps/aotffi`   | `npm run test:aotffi`: le [cinque suite native](./deps/aotffi/README.md#building--running-the-standalone-test-suite) usano lo stesso runner (`--list` o nome del gruppo). Coprono classificazione cross-ABI e modello dati LP64/LLP64, immutabilità dei layout, chiamate e callback confrontate con fixture C11 indipendenti, variadiche, `long double`, ritiro concorrente degli slot, allineamento sotto UBSan e consumer Windows protetto da Control Flow Guard (`/guard:cf`). |
 | 15: close, GC e ownership dei simboli            | [test_library_views.js](./tests/node_specific/test_library_views.js), [test_call_lifetime_runtime.js](./tests/node_specific/test_call_lifetime_runtime.js), coppia [test_library_loading.js](./tests/cpython_parity/platform/test_library_loading.js)/[.py](./tests/cpython_parity/platform/test_library_loading.py)                                                                                                                                                                                                                                                                                                                                                                                            |
 
 Per il flusso 5, le prove accoppiate verificano anche l'ordine di conversione,

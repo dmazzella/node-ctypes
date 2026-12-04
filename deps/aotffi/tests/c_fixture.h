@@ -100,6 +100,25 @@ struct AotTestBytes4097 {
   uint8_t b[4097];
 };
 
+struct AotTestWords {
+  uint64_t a, b;
+};
+union AotTestLdChoice {
+  long double ld;
+  double d;
+};
+union AotTestWordsFirst {
+  struct AotTestWords words;
+  union AotTestLdChoice choice;
+};
+union AotTestChoiceFirst {
+  union AotTestLdChoice choice;
+  struct AotTestWords words;
+};
+union AotTestWordsFirst aot_c_words_first(union AotTestWordsFirst v, uint64_t tag);
+union AotTestChoiceFirst aot_c_choice_first(union AotTestChoiceFirst v, uint64_t tag);
+uint64_t aot_c_variadic_words(int a, int b, int c, int d, int e, int f, int g, ...);
+
 // Scalar & sign/zero-extension fixtures
 int8_t aot_c_neg_i8(int8_t v);
 uint8_t aot_c_u8_add(uint8_t a, uint8_t b);
@@ -174,6 +193,15 @@ struct AotTestBytes5 aot_c_bytes5_make(uint8_t seed);
 int32_t aot_c_bytes15_sum(struct AotTestBytes15 v);
 struct AotTestBytes33 aot_c_bytes33_mutate_copy(struct AotTestBytes33 v, uint8_t xor_mask);
 uint32_t aot_c_bytes4097_ends(struct AotTestBytes4097 v, int32_t set_err);
+typedef void AotVisitCopiesFn(uint8_t* left, uint8_t* right, uint8_t* original, size_t count);
+struct AotTestBytes33 aot_c_visit_pair33(struct AotTestBytes33 left,
+                                         struct AotTestBytes33 right,
+                                         uint8_t* original,
+                                         AotVisitCopiesFn* visit);
+struct AotTestBytes4097 aot_c_visit_pair4097(struct AotTestBytes4097 left,
+                                             struct AotTestBytes4097 right,
+                                             uint8_t* original,
+                                             AotVisitCopiesFn* visit);
 
 // Over-aligned NO_CLASS & union HFA tail-padding regression fixtures
 double aot_c_aligned16_double_after_int(int32_t tag, AotTestAligned16Double v);
@@ -193,6 +221,18 @@ typedef int64_t AotSpilledPairFn(int64_t,
                                  int64_t);
 AotSpilledPairFn aot_c_spilled_pair;
 int64_t aot_c_invoke_spilled_pair(AotSpilledPairFn* fn);
+typedef int64_t AotSpilledBytesFn(int32_t,
+                                  int32_t,
+                                  int32_t,
+                                  int32_t,
+                                  int32_t,
+                                  int32_t,
+                                  int32_t,
+                                  int32_t,
+                                  struct AotTestBytes33,
+                                  int32_t);
+int64_t aot_c_drive_spilled_bytes(AotSpilledBytesFn* fn);
+double aot_c_scaled_varargs(float scale, int32_t count, ...);
 int64_t aot_c_aligned16_union_abi(AotTestAligned16Union u, int64_t gp_after, double fp_after);
 int64_t aot_c_aligned16_union_abi_ref(double a, int64_t gp_after, double fp_after);
 AotTestAligned16Union aot_c_aligned16_union_make(double a);
@@ -246,6 +286,7 @@ double aot_c_invoke_cb_overaligned32_hfa(double (*cb)(int32_t, struct AotTestOve
 
 // Variadic C functions
 double aot_c_variadic_mix(int32_t count, ...);
+long double aot_c_variadic_long_double(int count, ...);
 double aot_c_variadic_aggregates(struct AotTestHfaF32x2 fixed_f2, int32_t tag, ...);
 
 // C callers that invoke aotffi callback pointers
@@ -258,27 +299,27 @@ int64_t aot_c_invoke_cb_aligned16_union(int64_t (*cb)(AotTestAligned16Union, int
                                         double a,
                                         int64_t gp_after,
                                         double fp_after);
-int64_t aot_c_invoke_cb_20_args(int64_t (*cb)(int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              int32_t,
-                                              double,
-                                              double,
-                                              double,
-                                              double,
-                                              double,
-                                              double,
-                                              double,
-                                              double,
-                                              double,
-                                              double),
-                                int32_t base);
+typedef int64_t AotTwentyArgsFn(int32_t,
+                                int32_t,
+                                int32_t,
+                                int32_t,
+                                int32_t,
+                                int32_t,
+                                int32_t,
+                                int32_t,
+                                int32_t,
+                                int32_t,
+                                double,
+                                double,
+                                double,
+                                double,
+                                double,
+                                double,
+                                double,
+                                double,
+                                double,
+                                double);
+int64_t aot_c_invoke_cb_20_args(AotTwentyArgsFn* cb, int32_t base);
 int64_t aot_c_invoke_cb_bytes33(int64_t (*cb)(struct AotTestBytes33, int32_t), uint8_t seed, int32_t bonus);
 
 #ifdef __cplusplus

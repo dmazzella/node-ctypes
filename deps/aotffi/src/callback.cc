@@ -69,7 +69,21 @@ uint32_t g_next_fresh_slot = 0;
   return slot;
 }
 
+struct PreserveSystemErrors {
+#ifdef _WIN32
+  DWORD last_error = ::GetLastError();
+#endif
+  int error = errno;
+  ~PreserveSystemErrors() noexcept {
+    errno = error;
+#ifdef _WIN32
+    ::SetLastError(last_error);
+#endif
+  }
+};
+
 void CompleteRetiredSlot(uint32_t slot) noexcept {
+  const PreserveSystemErrors saved;
   g_slots[slot].entry.reset();
   std::scoped_lock lock(g_slot_mutex);
   g_free_slots[g_free_count++] = slot;
@@ -170,6 +184,13 @@ void FillCallbackArgPointers(const CallbackSignature& sig,
       case ArgKind::kIndirectStack: {
         void* ptr = LoadAs<void*>(frame->caller_stack + op.stack_offset);
         arg_ptrs[i] = (ptr != nullptr) ? ptr : &dummy_zero;
+        break;
+      }
+      case ArgKind::kSplitGpStack: {
+        uint8_t* buf = alloc_aligned(req_align, op.size);
+        std::memcpy(buf, &frame->gp[op.reg0], sizeof(AbiWord));
+        std::memcpy(buf + sizeof(AbiWord), frame->caller_stack + op.stack_offset, op.size - sizeof(AbiWord));
+        arg_ptrs[i] = buf;
         break;
       }
       case ArgKind::kSysvMixedReg: {
@@ -383,8 +404,14 @@ extern "C" uint32_t aotffi_cb_dispatch(uint32_t slot_index, aotffi::CallbackFram
   struct SlotFlightGuard {
     SlotRecord& rec;
     uint32_t slot;
+    std::shared_ptr<void> pinned;
     SlotFlightGuard(SlotRecord& r, uint32_t s) noexcept : rec(r), slot(s) {}
     ~SlotFlightGuard() noexcept {
+      if (pinned) {
+        // Il distruttore dell'ultimo owner può eseguire codice applicativo.
+        const PreserveSystemErrors saved;
+        pinned.reset();
+      }
       const uint64_t prev = rec.state.fetch_sub(1, std::memory_order_acq_rel);
       if (prev == 1) [[unlikely]] {
         CompleteRetiredSlot(slot);
@@ -402,10 +429,9 @@ extern "C" uint32_t aotffi_cb_dispatch(uint32_t slot_index, aotffi::CallbackFram
   const CallbackSignature& sig = entry->sig;
   const CbReturnKind ret_kind = sig.return_kind;
 
-  std::shared_ptr<void> pinned_weak;
   if (entry->require_weak_lock) {
-    pinned_weak = entry->weak_owner.lock();
-    if (!pinned_weak) [[unlikely]] {
+    flight_guard.pinned = entry->weak_owner.lock();
+    if (!flight_guard.pinned) [[unlikely]] {
       std::memset(frame->ret_bytes, 0, sizeof(frame->ret_bytes));
       return static_cast<uint32_t>(ret_kind);
     }

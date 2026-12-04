@@ -7,6 +7,7 @@ import {
   c_long,
   Executor,
   Library,
+  Version,
   Structure,
   Union,
   POINTER,
@@ -97,6 +98,10 @@ declare function expectType<Expected>(): <Actual>(value: Actual) => Equal<Actual
 function check(result: true): void {
   void result;
 }
+
+check(expectType<string>()(Version.aotffi));
+// @ts-expect-error Version no longer reports libffi
+void Version.libffi;
 
 const libc = new CDLL(null);
 
@@ -322,7 +327,7 @@ class AbstractRecord extends Structure {
   static _fields_ = [["a", c_int32]];
 }
 void AbstractRecord;
-const nativeType = new StructType({ union: false, alignment: 4 }).addField("value", CType.INT32);
+const nativeType = new StructType({ union: false, alignment: 4 }).addField("value", CType.INT32, { alignment: 2 });
 check(expectType<Buffer>()(nativeType.create({ value: 1 })._buffer));
 new ArrayType(nativeType, 2);
 // @ts-expect-error native descriptors accept options, not the ignored boolean legacy declaration

@@ -15,6 +15,55 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
   });
   afterEach(() => lib.close());
 
+  it("preserves packed floating leaves through arrays, unions and async calls", async () => {
+    class Pair extends c.Structure {
+      static _pack_ = 1;
+      static _fields_ = [
+        ["x", c.c_float],
+        ["y", c.c_float],
+      ];
+    }
+    class Lanes extends c.Union {
+      static _pack_ = 1;
+      static _fields_ = [
+        ["pair", Pair],
+        ["lanes", c.ARRAY(c.c_float, 2)],
+      ];
+    }
+    class Block extends c.Structure {
+      static _fields_ = [["rows", c.ARRAY(Lanes, 2)]];
+    }
+    const block = new Block();
+    block.rows[0].pair = new Pair(1, 2);
+    block.rows[1].pair = new Pair(3, 4);
+    const fn = lib.func("fixture_packed_float_block", c.c_double, [Block, c.c_int32]);
+    assert.equal(await fn.callAsync(block, 12), 42);
+    assert.equal(fn(block, 12), 42);
+  });
+
+  it("distinguishes an unaligned nested member from its contiguous floating leaves", { skip: process.platform === "win32" && "MSVC keeps the explicitly aligned nested type at offset 8" }, async () => {
+    class Pair extends c.Structure {
+      static _align_ = 8;
+      static _fields_ = [
+        ["x", c.c_float],
+        ["y", c.c_float],
+      ];
+    }
+    class Three extends c.Structure {
+      static _layout_ = "ms";
+      static _pack_ = 1;
+      static _fields_ = [
+        ["head", c.c_float],
+        ["pair", Pair],
+      ];
+    }
+    const fn = lib.func("fixture_packed_three_float_tag", c.c_int32, [Three, c.c_int32]);
+    const value = new Three(1, new Pair(2, 3));
+    assert.equal(c.sizeof(Three), 12);
+    assert.equal(fn(value, 37), 37);
+    assert.equal(await fn.callAsync(value, 37), 37);
+  });
+
   it("passes arrays of packed records by value like a C caller", async () => {
     class Pair extends c.Structure {
       static _pack_ = 1;

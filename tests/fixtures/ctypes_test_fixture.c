@@ -1407,7 +1407,50 @@ struct FixturePackedPair {
   uint8_t tag;
   uint32_t value;
 };
+struct FixturePackedFloats {
+  float x, y;
+};
+union FixturePackedLanes {
+  struct FixturePackedFloats pair;
+  float lanes[2];
+};
 #pragma pack(pop)
+
+FIXTURE_API int32_t fixture_packed_float_tag(struct FixturePackedFloats pair, int32_t tag) {
+  (void)pair;
+  return tag;
+}
+FIXTURE_API struct FixturePackedFloats fixture_packed_float_make(float x, float y) {
+  struct FixturePackedFloats pair = {x, y};
+  return pair;
+}
+FIXTURE_API int32_t fixture_packed_float_callback(int32_t (*cb)(struct FixturePackedFloats, int32_t, int32_t)) {
+  struct FixturePackedFloats pair = {1, 2};
+  return cb(pair, 37, 59);
+}
+struct FixturePackedBlock {
+  union FixturePackedLanes rows[2];
+};
+FIXTURE_API double fixture_packed_float_block(struct FixturePackedBlock block, int32_t tag) {
+  return tag + block.rows[0].lanes[0] + 2 * block.rows[0].lanes[1] + 3 * block.rows[1].lanes[0] +
+         4 * block.rows[1].lanes[1];
+}
+
+#ifndef _MSC_VER
+struct __attribute__((aligned(8))) FixtureAlignedFloats {
+  float x, y;
+};
+#pragma pack(push, 1)
+struct FixturePackedThreeFloats {
+  float head;
+  struct FixtureAlignedFloats pair;
+};
+#pragma pack(pop)
+FIXTURE_API int32_t fixture_packed_three_float_tag(struct FixturePackedThreeFloats v, int32_t tag) {
+  (void)v;
+  return tag;
+}
+#endif
 
 struct FixturePackedRows {
   struct FixturePackedPair rows[2];

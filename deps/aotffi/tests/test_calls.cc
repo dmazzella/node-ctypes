@@ -1,21 +1,17 @@
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cerrno>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "aotffi/aotffi.h"
 #include "c_fixture.h"
-
-#define AOTFFI_CHECK(expr)                                                            \
-  do {                                                                                \
-    if (!(expr)) {                                                                    \
-      std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #expr); \
-      std::abort();                                                                   \
-    }                                                                                 \
-  } while (false)
+#include "test_runner.h"
 
 namespace {
 
@@ -429,6 +425,66 @@ void TestAggregatesAndRegressionFixtures() {
   }
 }
 
+void TestAggregateBoundaries() {
+  auto words = std::make_shared<StructLayout>(false, AbiKind::kSysV);
+  words->AddField(TypeKind::kUint64);
+  words->AddField(TypeKind::kUint64);
+  {
+    AotTestWords p{11, 22};
+    int zero = 0, tail = 33;
+    std::array<TypeDesc, 9> types;
+    types.fill({.type = TypeKind::kInt32});
+    types[7] = {.type = TypeKind::kStruct, .struct_info = words.get()};
+    void* args[] = {&zero, &zero, &zero, &zero, &zero, &zero, &zero, &p, &tail};
+    CallSignature sig;
+    AOTFFI_CHECK(ClassifyCall({.type = TypeKind::kUint64}, types, 7, true, sig));
+    uint64_t out = 0;
+    ExecuteCall(sig, reinterpret_cast<void*>(&aot_c_variadic_words), &out, args);
+    AOTFFI_CHECK(out == 154);
+  }
+  auto choice = std::make_shared<StructLayout>(true, AbiKind::kSysV);
+  choice->AddField(TypeKind::kLongDouble);
+  choice->AddField(TypeKind::kDouble);
+  const auto check = [&]<class U>(bool words_first, [[maybe_unused]] U (*fn)(U, uint64_t)) {
+    StructLayout layout(true, AbiKind::kSysV);
+    if (words_first) {
+      layout.AddField(TypeKind::kStruct, words);
+    }
+    layout.AddField(TypeKind::kUnion, choice);
+    if (!words_first) {
+      layout.AddField(TypeKind::kStruct, words);
+    }
+    const TypeDesc agg{.type = TypeKind::kUnion, .struct_info = &layout};
+    const TypeDesc types[]{agg, {.type = TypeKind::kUint64}};
+    CallSignature sig;
+    CallbackSignature cb;
+    AOTFFI_CHECK(ClassifyCall(agg, types, 2, false, sig, AbiKind::kSysV));
+    AOTFFI_CHECK(sig.ret.kind == ReturnKind::kSretGp0 && sig.args[0].kind == ArgKind::kStackBytes);
+    AOTFFI_CHECK(ClassifyCallback(TypeKind::kUint64, types, cb, AbiKind::kSysV));
+    AOTFFI_CHECK(cb.args[0].kind == ArgKind::kStackBytes && cb.args[1].reg0 == 0);
+    if constexpr (kHostAbi == AbiKind::kSysV) {
+      U in{}, out{};
+      in.words = {11, 22};
+      uint64_t tag = 33;
+      void* args[]{&in, &tag};
+      const auto expected = fn(in, tag);
+      ExecuteCall(sig, reinterpret_cast<void*>(fn), &out, args);
+      AOTFFI_CHECK(out.words.a == expected.words.a && out.words.b == expected.words.b);
+      SlotHandle handle;
+      void* code = nullptr;
+      AOTFFI_CHECK(AllocateCallbackSlot(handle, code));
+      AOTFFI_CHECK(ActivateCallbackSlot(handle, {.sig = std::move(cb), .handler = [](void* ret, void** argv, void*) {
+                                                   const auto v = LoadAs<U>(argv[0]);
+                                                   StoreReturnWord(
+                                                     ret, v.words.a + 2 * v.words.b + 3 * LoadAs<uint64_t>(argv[1]));
+                                                 }}));
+      AOTFFI_CHECK(reinterpret_cast<uint64_t (*)(U, uint64_t)>(code)(in, tag) == 154);
+    }
+  };
+  check(true, &aot_c_words_first);
+  check(false, &aot_c_choice_first);
+}
+
 void TestSpilledAlignedPair() {
   StructLayout pair;
   pair.SetMinimumAlignment(16);
@@ -512,13 +568,123 @@ void TestSpilledAlignedPair() {
                hfa_expected);
 }
 
+void TestVariadicFloatPrefix() {
+  using K = TypeKind;
+  const TypeDesc types[]{{K::kFloat}, {K::kInt32}, {K::kDouble}, {K::kDouble}};
+  CallSignature sig;
+  AOTFFI_CHECK(ClassifyCall({K::kDouble}, types, 2, true, sig) && sig.CanDirectFrame());
+  float scale = -1.5f;
+  int32_t count = 2;
+  double x = 7.25, y = -2.0;
+  const double expected = aot_c_scaled_varargs(scale, count, x, y);
+  auto* fn = reinterpret_cast<void*>(&aot_c_scaled_varargs);
+  void* args[]{&scale, &count, &x, &y};
+  test::GuardedWord ret;
+  AOTFFI_CHECK(test::Throws<std::invalid_argument>([&] { ExecuteCall(sig, nullptr, &ret.result, args); }));
+  ExecuteCall(sig, fn, &ret.result, args);
+  AOTFFI_CHECK(LoadAs<double>(&ret.result) == expected);
+  ret.CheckBounds();
+
+  DirectCallFrame df{};
+  std::ranges::fill(df.frame.gp, ~AbiWord{0});
+  InitDirectFrame(sig, df);
+  const AbiWord count_word = static_cast<AbiWord>(count);
+  std::memcpy(sig.DirectAt(df, 0), &scale, sizeof(scale));
+  std::memcpy(sig.DirectAt(df, 1), &count_word, sizeof(count_word));
+  std::memcpy(sig.DirectAt(df, 2), &x, sizeof(x));
+  std::memcpy(sig.DirectAt(df, 3), &y, sizeof(y));
+  if constexpr (kHostAbi == AbiKind::kWinArm64) {
+    AOTFFI_CHECK(df.frame.gp[0] == std::bit_cast<uint32_t>(scale));
+  }
+  ret.result = 0;
+  InvokeDirectFrame(sig, df, fn, &ret.result);
+  AOTFFI_CHECK(LoadAs<double>(&ret.result) == expected);
+  ret.CheckBounds();
+}
+
+template <class T>
+void CheckAliasedValueCopies(const char* name, T (*fn)(T, T, uint8_t*, AotVisitCopiesFn*)) {
+  using K = TypeKind;
+  test::BeginCase(name);
+  T source{};
+  for (size_t i = 0; i < sizeof(source.b); ++i) {
+    source.b[i] = static_cast<uint8_t>(3 + 37 * i);
+  }
+  AotVisitCopiesFn* visit = [](uint8_t* left, uint8_t* right, uint8_t* original, size_t n) {
+    AOTFFI_CHECK(n == sizeof(T::b));
+    AOTFFI_CHECK(left != right && left != original && right != original);
+    for (size_t i = 0; i < n; ++i) {
+      AOTFFI_CHECK(left[i] == original[i] && right[i] == original[i]);
+      left[i] ^= 0x55;
+      right[i] ^= 0xa3;
+      original[i] = left[i];
+    }
+  };
+  T reference = source;
+  const T expected = fn(reference, reference, reference.b, visit);
+  AOTFFI_CHECK(reference.b[0] == (3 ^ 0x55) && expected.b[0] == (3 ^ 0xa3));
+
+  StructLayout layout;
+  layout.AddArrayField(std::make_shared<ArrayLayout>(K::kUint8, sizeof(source.b)));
+  const TypeDesc agg{K::kStruct, &layout};
+  const TypeDesc types[]{agg, agg, {K::kPointer}, {K::kPointer}};
+  CallSignature sig;
+  AOTFFI_CHECK(ClassifyCall(agg, types, 4, false, sig));
+  uint8_t* original = source.b;
+  void* args[]{&source, &source, &original, &visit};
+  T out{};
+  ExecuteCall(sig, reinterpret_cast<void*>(fn), &out, args);
+  AOTFFI_CHECK(std::ranges::equal(source.b, reference.b) && std::ranges::equal(out.b, expected.b));
+}
+
+void TestAliasedValueCopies() {
+  CheckAliasedValueCopies("33-bytes", &aot_c_visit_pair33);
+  CheckAliasedValueCopies("4097-bytes", &aot_c_visit_pair4097);
+}
+
+template <size_t... I>
+void CheckVariadicLongDouble(const char* name, std::index_sequence<I...>) {
+  using K = TypeKind;
+  test::BeginCase(name);
+  constexpr auto n = sizeof...(I);
+  int count = static_cast<int>(n);
+  [[maybe_unused]] std::array<int, n> ints{static_cast<int>(I + 1)...};
+  [[maybe_unused]] std::array<double, n> doubles{-static_cast<double>(I + 1)...};
+  // La differenza è esatta e conserva un bit oltre la precisione di double sulle ABI con long double esteso.
+  long double right = 1.0L + std::numeric_limits<long double>::epsilon(), left = 2 * right;
+  int tag = -37;
+  double tail = 37;
+  const auto expected = aot_c_variadic_long_double(count, ints[I]..., doubles[I]..., left, tag, right, tail);
+  AOTFFI_CHECK(expected == right);
+
+  std::vector<TypeDesc> types(1 + n, TypeDesc{K::kInt32});
+  types.insert(types.end(), n, TypeDesc{K::kDouble});
+  types.insert(types.end(), {{K::kLongDouble}, {K::kInt32}, {K::kLongDouble}, {K::kDouble}});
+  void* args[]{&count, &ints[I]..., &doubles[I]..., &left, &tag, &right, &tail};
+  CallSignature sig;
+  AOTFFI_CHECK(ClassifyCall({K::kLongDouble}, types, 1, true, sig));
+  long double out = 0;
+  ExecuteCall(sig, reinterpret_cast<void*>(&aot_c_variadic_long_double), &out, args);
+  AOTFFI_CHECK(out == expected);
+}
+
+void TestVariadicLongDouble() {
+  CheckVariadicLongDouble("no-prefix-pairs", std::make_index_sequence<0>{});
+  CheckVariadicLongDouble("six-prefix-pairs", std::make_index_sequence<6>{});
+  CheckVariadicLongDouble("nine-prefix-pairs", std::make_index_sequence<9>{});
+}
+
+constexpr test::Group groups[] = {
+  {"aggregate-boundaries", TestAggregateBoundaries},
+  {"scalars-and-direct-frame", TestScalarsAndDirectFrame},
+  {"stack-spills", TestStackSpillsAndAlignment},
+  {"spilled-aligned-pair", TestSpilledAlignedPair},
+  {"aggregate-regressions", TestAggregatesAndRegressionFixtures},
+  {"variadic-float-prefix", TestVariadicFloatPrefix},
+  {"aliased-value-copies", TestAliasedValueCopies},
+  {"variadic-long-double", TestVariadicLongDouble},
+};
+
 }  // namespace
 
-int main() {
-  TestScalarsAndDirectFrame();
-  TestStackSpillsAndAlignment();
-  TestSpilledAlignedPair();
-  TestAggregatesAndRegressionFixtures();
-  std::puts("aotffi_test_calls: ALL TESTS PASSED");
-  return 0;
-}
+const aotffi::test::Suite aotffi::test::suite{"calls", groups};

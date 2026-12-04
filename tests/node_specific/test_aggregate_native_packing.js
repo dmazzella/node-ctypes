@@ -4,6 +4,18 @@ import { describe, it } from "node:test";
 import * as c from "node-ctypes";
 
 describe("Node native ABI alignment validation", function () {
+  it("rejects invalid packed field alignment without consuming a nested builder", function () {
+    const child = new c.StructType().addField("x", c.CType.FLOAT);
+    const outer = new c.StructType().addField("tag", c.CType.UINT8);
+    assert.throws(() => outer.addField("bad", child, { alignment: 3 }), RangeError);
+    assert.throws(() => outer.addField("bad", child, { alignment: 8 }), /natural alignment/);
+    child.addField("y", c.CType.FLOAT);
+    outer.addField("pair", child, { alignment: 1 });
+    const value = outer.create({ tag: 7, pair: { x: 1.5, y: -2.25 } });
+    assert.equal(value._buffer.length, 9);
+    assert.deepEqual([value._buffer[0], value._buffer.readFloatLE(1), value._buffer.readFloatLE(5)], [7, 1.5, -2.25]);
+  });
+
   it("non-power-of-two layouts are serializable but cannot pretend to be a native ABI", function () {
     class Record extends c.Structure {
       static _layout_ = "ms";

@@ -81,7 +81,8 @@ StructInfo::FieldInfo::FieldInfo(aotffi::StructLayout& layout,
                                  CType field_type,
                                  std::shared_ptr<StructInfo> nested,
                                  std::shared_ptr<ArrayInfo> array,
-                                 bool anonymous)
+                                 bool anonymous,
+                                 size_t storage_align)
   : name(field_name),
     type(field_type),
     struct_type(std::move(nested)),
@@ -90,10 +91,11 @@ StructInfo::FieldInfo::FieldInfo(aotffi::StructLayout& layout,
   // emplace_back ha già allocato lo spazio e il nome: dopo l'inserimento ABI nulla può lanciare.
   static_assert(std::is_nothrow_move_constructible_v<FieldInfo>);
   if (array_type) {
-    layout.AddArrayField(array_type->GetAotLayoutPtr());
+    layout.AddArrayField(array_type->GetAotLayoutPtr(), storage_align);
     array_type->Finalize();
   } else {
-    layout.AddField(static_cast<aotffi::TypeKind>(type), struct_type ? struct_type->GetAotLayoutPtr() : nullptr);
+    layout.AddField(static_cast<aotffi::TypeKind>(type), struct_type ? struct_type->GetAotLayoutPtr() : nullptr,
+                    storage_align);
     if (struct_type) {
       struct_type->Finalize();
     }
@@ -103,14 +105,18 @@ StructInfo::FieldInfo::FieldInfo(aotffi::StructLayout& layout,
   size = added.size;
 }
 
-void StructInfo::AddField(const std::string& name, CType type, std::shared_ptr<StructInfo> nested, bool is_anonymous) {
+void StructInfo::AddField(const std::string& name,
+                          CType type,
+                          std::shared_ptr<StructInfo> nested,
+                          bool is_anonymous,
+                          size_t storage_align) {
   EnsureMutable();
-  fields_.emplace_back(*aot_layout_, name, type, std::move(nested), nullptr, is_anonymous);
+  fields_.emplace_back(*aot_layout_, name, type, std::move(nested), nullptr, is_anonymous, storage_align);
 }
 
-void StructInfo::AddArrayField(const std::string& name, std::shared_ptr<ArrayInfo> array_type) {
+void StructInfo::AddArrayField(const std::string& name, std::shared_ptr<ArrayInfo> array_type, size_t storage_align) {
   EnsureMutable();
-  fields_.emplace_back(*aot_layout_, name, CType::CTYPES_ARRAY, nullptr, std::move(array_type), false);
+  fields_.emplace_back(*aot_layout_, name, CType::CTYPES_ARRAY, nullptr, std::move(array_type), false, storage_align);
 }
 
 bool StructInfo::JSToStruct(Napi::Env env,
@@ -229,7 +235,6 @@ void StructInfo::WriteFieldsTo(Napi::Env env, const void* buffer, Napi::Object o
 
 ArrayInfo::ArrayInfo(CType element_type, size_t count, std::shared_ptr<StructInfo> element_struct)
   : element_type_(element_type), count_(count), element_struct_(element_struct) {
-  Finalize();
   if (element_struct) {
     element_size_ = element_struct->GetSize();
     alignment_ = element_struct->GetAlignment();
@@ -245,6 +250,7 @@ ArrayInfo::ArrayInfo(CType element_type, size_t count, std::shared_ptr<StructInf
   size_ = element_size_ * count_;
   aot_layout_ = std::make_shared<aotffi::ArrayLayout>(static_cast<aotffi::TypeKind>(element_type), count,
                                                       element_struct ? element_struct->GetAotLayoutPtr() : nullptr);
+  Finalize();
 }
 
 ArrayInfo::~ArrayInfo() = default;

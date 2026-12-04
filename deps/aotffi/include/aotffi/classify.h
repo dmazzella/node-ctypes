@@ -23,6 +23,7 @@ enum class ArgKind : uint8_t {
   kSmallStructGp,   // Aggregate <= 16B in gp[reg0] (and gp[reg0 + 1] if size > 8)
   kSysvMixedReg,    // Aggregate <= 16B on SysV x64: eightbyte 0/1 in GP, SSE, or NO_CLASS
   kHfaReg,          // AArch64 HFA: hfa_count elements in fp[reg0 + i] (or gp if hfa_in_gp)
+  kSplitGpStack,    // Windows ARM64 variadico: prima parola in gp[reg0], resto sullo stack
 };
 
 enum class EightbyteMode : uint8_t {

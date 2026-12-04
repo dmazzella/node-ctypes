@@ -1,9 +1,8 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -13,14 +12,22 @@
 
 #include "aotffi/aotffi.h"
 #include "c_fixture.h"
+#include "test_runner.h"
 
-#define AOTFFI_CHECK(expr)                                                            \
-  do {                                                                                \
-    if (!(expr)) {                                                                    \
-      std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #expr); \
-      std::abort();                                                                   \
-    }                                                                                 \
-  } while (false)
+#ifdef AOTFFI_TEST_WRAP_NEW
+namespace {
+thread_local unsigned allocations_until_failure = 0;
+}
+
+// Solo in questo eseguibile ELF: il contatore seleziona un'allocazione del thread senza esaurire la memoria.
+extern "C" void* __real__Znwm(size_t size);
+extern "C" void* __wrap__Znwm(size_t size) {
+  if (allocations_until_failure != 0 && --allocations_until_failure == 0) {
+    throw std::bad_alloc{};
+  }
+  return __real__Znwm(size);
+}
+#endif
 
 namespace {
 
@@ -222,9 +229,7 @@ void TestCallbackAbiAndDispatch() {
     void* c20 = nullptr;
     AOTFFI_CHECK(AllocateCallbackSlot(h20, c20));
     AOTFFI_CHECK(ActivateCallbackSlot(h20, {.sig = std::move(sig20), .handler = &TwentyArgsCbHandler}));
-    using Cb20 = int64_t (*)(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
-                             double, double, double, double, double, double, double, double, double, double);
-    AOTFFI_CHECK(aot_c_invoke_cb_20_args(reinterpret_cast<Cb20>(c20), 10) == 2050);
+    AOTFFI_CHECK(aot_c_invoke_cb_20_args(reinterpret_cast<AotTwentyArgsFn*>(c20), 10) == 2050);
   }
   {
     auto st33 = std::make_shared<StructLayout>();
@@ -346,10 +351,54 @@ void TestSlotExhaustionRecycleAndNoexcept() {
     AOTFFI_CHECK(ActivateCallbackSlot(
       h20,
       {.sig = std::move(sig20), .handler = &ThrowingRuntimeHandler, .context = &rec, .on_error = &RecordErrorHook}));
-    using Cb20 = int64_t (*)(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
-                             double, double, double, double, double, double, double, double, double, double);
-    AOTFFI_CHECK(aot_c_invoke_cb_20_args(reinterpret_cast<Cb20>(c20), 1) == 0);
+    AOTFFI_CHECK(aot_c_invoke_cb_20_args(reinterpret_cast<AotTwentyArgsFn*>(c20), 1) == 0);
     AOTFFI_CHECK(rec.last_error == "boom from callback");
+  }
+}
+
+void TestRetirementErrorState() {
+  struct Owner {
+    ~Owner() {
+      errno = EDOM;
+#ifdef _WIN32
+      SetLastError(23);
+#endif
+    }
+  };
+  struct State {
+    SlotHandle handle;
+    std::shared_ptr<Owner> owner;
+  };
+  for (bool weak : {false, true}) {
+    State state{{}, std::make_shared<Owner>()};
+    CallbackSlotConfig config;
+    AOTFFI_CHECK(ClassifyCallback(TypeKind::kInt32, {}, config.sig));
+    config.context = &state;
+    config.handler = [](void* ret, void**, void* context) {
+      auto& active = *static_cast<State*>(context);
+      active.handle.reset();
+      active.owner.reset();
+      StoreReturnWord(ret, int32_t{42});
+      errno = ERANGE;
+#ifdef _WIN32
+      SetLastError(71);
+#endif
+    };
+    config.require_weak_lock = weak;
+    if (weak) {
+      config.weak_owner = state.owner;
+    } else {
+      config.strong_owner = std::move(state.owner);
+    }
+    void* code = nullptr;
+    AOTFFI_CHECK(AllocateCallbackSlot(state.handle, code));
+    AOTFFI_CHECK(ActivateCallbackSlot(state.handle, std::move(config)));
+    const int value = reinterpret_cast<int (*)()>(code)();
+#ifdef _WIN32
+    const auto last = GetLastError();
+    AOTFFI_CHECK(last == 71);
+#endif
+    AOTFFI_CHECK(value == 42 && errno == ERANGE);
   }
 }
 
@@ -425,12 +474,152 @@ void TestConcurrentWeakOwnerRetirement() {
   }
 }
 
+void TestReservedSlotAndErrors() {
+  using K = TypeKind;
+  CallbackFrame frame{};
+  SlotHandle slot;
+  AOTFFI_CHECK(!slot && slot.code_ptr() == nullptr);
+  AOTFFI_CHECK(aotffi_cb_dispatch(SlotHandle::kInvalidSlot, &frame) == static_cast<uint32_t>(CbReturnKind::kVoid));
+  void* code = nullptr;
+  AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
+  AOTFFI_CHECK(aotffi_cb_dispatch(slot.get(), nullptr) == static_cast<uint32_t>(CbReturnKind::kVoid));
+  AOTFFI_CHECK(aotffi_cb_dispatch(slot.get(), &frame) == static_cast<uint32_t>(CbReturnKind::kVoid));
+  CallbackSignature sig;
+  const TypeDesc args[]{{K::kInt32}, {K::kInt32}};
+  AOTFFI_CHECK(ClassifyCallback(K::kInt32, args, sig));
+  AOTFFI_CHECK(!ActivateCallbackSlot(slot, {.sig = sig}));
+  AOTFFI_CHECK(!ActivateCallbackSlot(slot, {.handler = &AddHandler}));
+  ErrorRecorder rec;
+  const auto handler = [](void* ret, void**, void*) {
+    StoreReturnWord(ret, int32_t{123});
+    errno = EDOM;
+#ifdef _WIN32
+    SetLastError(72);
+#endif
+    throw 17;
+  };
+  AOTFFI_CHECK(ActivateCallbackSlot(
+    slot, {.sig = std::move(sig), .handler = handler, .context = &rec, .on_error = &RecordErrorHook}));
+  errno = ERANGE;
+#ifdef _WIN32
+  SetLastError(31);
+#endif
+  const auto value = aot_c_invoke_cb_i32(reinterpret_cast<int32_t (*)(int32_t, int32_t)>(code), 2, 5);
+#ifdef _WIN32
+  const auto last = GetLastError();
+  AOTFFI_CHECK(last == 31);
+#endif
+  AOTFFI_CHECK(errno == ERANGE && value == 0 && rec.last_error == "unhandled callback exception");
+  slot.reset();
+  AOTFFI_CHECK(slot.code_ptr() == nullptr);
+}
+
+void TestContestedActivation() {
+  using K = TypeKind;
+  const TypeDesc args[]{{K::kInt32}, {K::kInt32}};
+  CallbackSignature sig;
+  AOTFFI_CHECK(ClassifyCallback(K::kInt32, args, sig));
+  SlotHandle slot;
+  void* code = nullptr;
+  AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
+  int32_t bonus[]{13, -31};
+  bool won[2]{};
+  std::latch start{2};
+  const auto contender = [&](size_t i) {
+    CallbackSlotConfig config{.sig = sig, .handler = &AddHandler, .context = &bonus[i]};
+    start.arrive_and_wait();
+    won[i] = ActivateCallbackSlot(slot, std::move(config));
+  };
+  std::thread a(contender, 0), b(contender, 1);
+  a.join();
+  b.join();
+  AOTFFI_CHECK(won[0] != won[1]);
+  AOTFFI_CHECK(aot_c_invoke_cb_i32(reinterpret_cast<int32_t (*)(int32_t, int32_t)>(code), 17, 4) ==
+               21 + bonus[won[0] ? 0 : 1]);
+}
+
+void TestSpilledIndirectArgument() {
+  using K = TypeKind;
+  ArrayLayout bytes(K::kUint8, sizeof(AotTestBytes33));
+  std::array<TypeDesc, 10> args;
+  args.fill({K::kInt32});
+  args[8] = {K::kArray, nullptr, &bytes};
+  CallbackSignature sig;
+  AOTFFI_CHECK(ClassifyCallback(K::kInt64, args, sig));
+  SlotHandle slot;
+  void* code = nullptr;
+  AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
+  AOTFFI_CHECK(ActivateCallbackSlot(slot, {.sig = std::move(sig), .handler = [](void* ret, void** argv, void*) {
+                                             for (int i = 0; i < 8; ++i) {
+                                               AOTFFI_CHECK(LoadAs<int32_t>(argv[i]) == i + 1);
+                                             }
+                                             const auto value = LoadAs<AotTestBytes33>(argv[8]);
+                                             int64_t sum = LoadAs<int32_t>(argv[9]);
+                                             for (size_t i = 0; i < sizeof(value.b); ++i) {
+                                               AOTFFI_CHECK(value.b[i] == 5 + 3 * i);
+                                               sum += value.b[i];
+                                             }
+                                             StoreReturnWord(ret, sum);
+                                           }}));
+  AOTFFI_CHECK(aot_c_drive_spilled_bytes(reinterpret_cast<AotSpilledBytesFn*>(code)) == 33 * (5 + 101) / 2 - 19);
+}
+
+#ifdef AOTFFI_TEST_WRAP_NEW
+void TestDispatchAllocationFailure() {
+  std::array<TypeDesc, 20> args;
+  std::fill_n(args.begin(), 10, TypeDesc{TypeKind::kInt32});
+  std::fill_n(args.begin() + 10, 10, TypeDesc{TypeKind::kDouble});
+  CallbackSignature sig;
+  AOTFFI_CHECK(ClassifyCallback(TypeKind::kInt64, args, sig));
+  struct State {
+    unsigned calls = 0, errors = 0;
+  };
+  const CallbackErrorHook hook = [](void* ctx, const char* message) noexcept {
+    AOTFFI_CHECK(std::strcmp(message, "out of memory") == 0);
+    ++static_cast<State*>(ctx)->errors;
+    errno = EDOM;
+  };
+  for (bool with_hook : {true, false}) {
+    test::BeginCase(with_hook ? "with-error-hook" : "without-error-hook");
+    State state;
+    SlotHandle slot;
+    void* code = nullptr;
+    AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
+    AOTFFI_CHECK(ActivateCallbackSlot(slot, {.sig = sig,
+                                             .handler =
+                                               [](void* ret, void**, void* ctx) {
+                                                 ++static_cast<State*>(ctx)->calls;
+                                                 StoreReturnWord(ret, int64_t{47});
+                                               },
+                                             .context = &state,
+                                             .on_error = with_hook ? hook : nullptr}));
+    auto* fn = reinterpret_cast<AotTwentyArgsFn*>(code);
+    for (unsigned ordinal : {1u, 2u}) {
+      test::SetSample(ordinal);
+      errno = ERANGE;
+      allocations_until_failure = ordinal;
+      const auto failed = aot_c_invoke_cb_20_args(fn, 3);
+      AOTFFI_CHECK(allocations_until_failure == 0 && errno == ERANGE && failed == 0);
+      AOTFFI_CHECK(state.calls == ordinal - 1 && state.errors == (with_hook ? ordinal : 0));
+      AOTFFI_CHECK(aot_c_invoke_cb_20_args(fn, 3) == 47 && state.calls == ordinal);
+    }
+  }
+}
+#endif
+
+constexpr test::Group groups[] = {
+  {"retirement-error-state", TestRetirementErrorState},
+  {"abi-dispatch", TestCallbackAbiAndDispatch},
+  {"slot-lifecycle", TestSlotExhaustionRecycleAndNoexcept},
+  {"concurrent-retirement", TestConcurrentWeakOwnerRetirement},
+  {"reserved-slot-and-errors", TestReservedSlotAndErrors},
+  {"contested-activation", TestContestedActivation},
+  {"spilled-indirect-argument", TestSpilledIndirectArgument},
+#ifdef AOTFFI_TEST_WRAP_NEW
+  {"dispatch-allocation-failure", TestDispatchAllocationFailure},
+#endif
+};
+
 }  // namespace
 
-int main() {
-  TestCallbackAbiAndDispatch();
-  TestSlotExhaustionRecycleAndNoexcept();
-  TestConcurrentWeakOwnerRetirement();
-  std::puts("aotffi_test_callbacks: ALL TESTS PASSED");
-  return 0;
-}
+const aotffi::test::Suite aotffi::test::suite{"callbacks", groups};

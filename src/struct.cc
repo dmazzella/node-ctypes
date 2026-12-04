@@ -3,6 +3,17 @@
 #include "array.h"
 
 namespace ctypes {
+namespace {
+size_t ReadAlignment(Napi::Value alignment) {
+  if (alignment.IsNumber()) {
+    const double n = alignment.As<Napi::Number>().DoubleValue();
+    if (n >= 1 && n <= (1 << 15) && std::trunc(n) == n && std::has_single_bit(static_cast<size_t>(n))) {
+      return static_cast<size_t>(n);
+    }
+  }
+  throw Napi::RangeError::New(alignment.Env(), "alignment must be a power of two between 1 and 32768");
+}
+}  // namespace
 // ============================================================================
 // StructType - Napi wrapper
 // ============================================================================
@@ -40,12 +51,7 @@ StructType::StructType(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Struct
     }
     Napi::Value alignment = options.Get("alignment");
     if (alignment.IsNumber()) {
-      const int64_t value = alignment.As<Napi::Number>().Int64Value();
-      if (alignment.As<Napi::Number>().DoubleValue() != static_cast<double>(value) || value < 1 || value > 1 << 15 ||
-          (value & (value - 1)) != 0) {
-        throw Napi::RangeError::New(info.Env(), "alignment must be a power of two between 1 and 32768");
-      }
-      min_alignment = static_cast<size_t>(value);
+      min_alignment = ReadAlignment(alignment);
     }
   }
 
@@ -73,12 +79,17 @@ Napi::Value StructType::AddField(const Napi::CallbackInfo& info) {
   std::string name = info[0].As<Napi::String>().Utf8Value();
 
   bool is_anonymous = false;
+  size_t storage_align = 0;
 
-  // Terzo parametro opzionale: { anonymous: true }
+  // L'allineamento opzionale del campo rappresenta il packing, non cambia il tipo.
   if (info.Length() > 2 && info[2].IsObject()) {
     Napi::Object options = info[2].As<Napi::Object>();
     if (options.Has("anonymous")) {
       is_anonymous = options.Get("anonymous").ToBoolean();
+    }
+    const Napi::Value alignment = options.Get("alignment");
+    if (!alignment.IsUndefined()) {
+      storage_align = ReadAlignment(alignment);
     }
   }
 
@@ -93,9 +104,9 @@ Napi::Value StructType::AddField(const Napi::CallbackInfo& info) {
   const std::shared_ptr<ArrayInfo>& array = spec.array_info;
 
   if (array) {
-    struct_info_->AddArrayField(name, array);
+    struct_info_->AddArrayField(name, array, storage_align);
   } else {
-    struct_info_->AddField(name, spec.type, spec.struct_info, is_anonymous);
+    struct_info_->AddField(name, spec.type, spec.struct_info, is_anonymous, storage_align);
   }
 
   return info.This();

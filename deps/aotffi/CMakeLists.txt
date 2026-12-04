@@ -101,6 +101,9 @@ if(WIN32 AND MSVC)
         enable_language(ASM_MASM)
         list(APPEND AOTFFI_ASM_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/aot_win64.asm")
     elseif(_AOTFFI_ARCH STREQUAL "arm64")
+        if(CMAKE_VERSION VERSION_LESS 3.26)
+            message(FATAL_ERROR "[aotffi] Windows ARM64 requires CMake 3.26 or later for ASM_MARMASM")
+        endif()
         enable_language(ASM_MARMASM)
         list(APPEND AOTFFI_ASM_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/aot_win_arm64.asm")
     else()
@@ -179,14 +182,17 @@ add_library(
     aotffi STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/classify.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/callback.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/version.cc"
     ${AOTFFI_ASM_SOURCES})
 add_library(aotffi::aotffi ALIAS aotffi)
 
+set_source_files_properties(src/version.cc PROPERTIES COMPILE_DEFINITIONS "AOTFFI_VERSION_STRING=\"${PROJECT_VERSION}\"")
 target_compile_features(aotffi PUBLIC cxx_std_20)
 
 set_target_properties(
     aotffi
-    PROPERTIES POSITION_INDEPENDENT_CODE ON
+    PROPERTIES VERSION "${PROJECT_VERSION}"
+               POSITION_INDEPENDENT_CODE ON
                CXX_STANDARD 20
                CXX_STANDARD_REQUIRED ON
                CXX_EXTENSIONS OFF)

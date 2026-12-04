@@ -43,7 +43,7 @@ convention.
 
 ## Building from source
 
-Requires Node.js >= 24, CMake >= 3.15, and a C++20 compiler, standard library
+Requires Node.js >= 24, CMake >= 3.15 (>= 3.26 on Windows ARM64), and a C++20 compiler, standard library
 and platform assembler (MSVC `ml64`/`armasm64` on Windows, Clang or GCC on macOS
 and Linux). There are no external C/FFI submodules. From the source checkout:
 

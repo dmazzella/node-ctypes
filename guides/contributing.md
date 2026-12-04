@@ -189,10 +189,20 @@ by-value aggregate signatures are rejected during signature preparation.
 [test_function_abi.js](../tests/node_specific/test_function_abi.js) checks the
 stack slots on every target.
 
+Packed descriptors keep the declared member types as well as their effective
+alignment. Packing alone does not disqualify a pair of floats from HFA/SSE
+registers; an actually misaligned leaf can force memory on SysV. The SysV
+classifier merges a nested type's classes into its parent only after classifying
+the child. Darwin builds keep the Darwin x86-64 handling of an orphan `X87UP`,
+which differs from ELF. The standalone GCC and Clang tests call C functions
+compiled with these layouts, in addition to checking the plan.
+
 **Extra arguments on Windows.** As CPython 3.14, whose Windows build never
 defines `HAVE_FFI_PREP_CIF_VAR`, node-ctypes prepares the arguments beyond a
 non-empty `argtypes` as fixed arguments on Windows and as variadic arguments
 on POSIX (`kVariadicExtras` in [call_platform.h](../src/call_platform.h)).
+This is distinct from an explicitly variadic standalone `aotffi` call on
+Windows ARM64 and is not changed by its register/stack split rule.
 The tests that call a variadic function with floating-point extras are
 skipped on Windows ARM64 (`SKIP_WINDOWS_ARM64_VARIADIC_FP`) and still run on
 other targets.

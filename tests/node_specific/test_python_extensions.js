@@ -26,10 +26,12 @@ describe("JavaScript extensions to the Python-shaped API", function () {
     assert.strictEqual(ctypes.get_last_error(), old);
   });
 
-  it("Version reports node-ctypes and the libffi it is built with", function () {
+  it("Version reports node-ctypes and the linked aotffi library", function () {
     const { Version } = ctypes;
     assert.strictEqual(Version.toString(), `${Version.major}.${Version.minor}.${Version.patch}`);
-    assert.match(Version.libffi, /^\d+\.\d+\.\d+/);
+    assert.strictEqual(Version.backend, "aot");
+    assert.match(Version.aotffi, /^\d+\.\d+\.\d+$/);
+    assert.strictEqual("libffi" in Version, false);
   });
 
   it("rejects values that are not one character", function () {

@@ -1,18 +1,11 @@
-#include <cstdio>
-#include <cstdlib>
+#include <array>
+#include <bit>
 #include <cstring>
 #include <memory>
 #include <string>
 
 #include "aotffi/aotffi.h"
-
-#define AOTFFI_CHECK(expr)                                                            \
-  do {                                                                                \
-    if (!(expr)) {                                                                    \
-      std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #expr); \
-      std::abort();                                                                   \
-    }                                                                                 \
-  } while (false)
+#include "test_runner.h"
 
 namespace {
 
@@ -57,6 +50,25 @@ void TestWin64Rules() {
 }
 
 void TestSysvNoClassAndAlignment() {
+  auto x87_int = std::make_shared<StructLayout>(true, AbiKind::kSysV);
+  x87_int->AddField(TypeKind::kLongDouble);
+  x87_int->AddField(TypeKind::kInt32);
+  StructLayout envelope(true, AbiKind::kSysV);
+  envelope.AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kUint64, 2));
+  envelope.AddField(TypeKind::kUnion, x87_int);
+  CallSignature inner_sig, outer_sig;
+  AOTFFI_CHECK(
+    ClassifyCall({.type = TypeKind::kUnion, .struct_info = x87_int.get()}, {}, 0, false, inner_sig, AbiKind::kSysV));
+  AOTFFI_CHECK(
+    ClassifyCall({.type = TypeKind::kUnion, .struct_info = &envelope}, {}, 0, false, outer_sig, AbiKind::kSysV));
+#ifdef __APPLE__
+  AOTFFI_CHECK(inner_sig.ret.kind == ReturnKind::kSysvMixed && inner_sig.ret.eb0 == EightbyteMode::kGp &&
+               inner_sig.ret.eb1 == EightbyteMode::kSse);
+  AOTFFI_CHECK(outer_sig.ret.kind == ReturnKind::kSysvMixed && outer_sig.ret.eb1 == EightbyteMode::kGp);
+#else
+  AOTFFI_CHECK(inner_sig.ret.kind == ReturnKind::kSretGp0 && outer_sig.ret.kind == ReturnKind::kSretGp0);
+#endif
+
   // 1. (SSE, NO_CLASS) after int32_t tag: must not consume or clobber gp[0]!
   auto s_d16 = std::make_shared<StructLayout>();
   s_d16->SetMinimumAlignment(16);
@@ -279,6 +291,25 @@ void TestArm64Variants() {
   AOTFFI_CHECK(sig_win_var_d3.args[1].kind == ArgKind::kIndirectReg && sig_win_var_d3.args[1].reg0 == 1);
   AOTFFI_CHECK(sig_win_var_d3.args[2].kind == ArgKind::kScalarGp && sig_win_var_d3.args[2].reg0 == 2);
 
+  // Solo le vere variadiche Windows dividono un composito tra x7 e lo stack.
+  StructLayout odd;
+  odd.AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kUint8, 9));
+  const TypeDesc bytes9{.type = TypeKind::kStruct, .struct_info = &odd};
+  std::array<TypeDesc, 9> boundary;
+  boundary.fill({.type = TypeKind::kInt32});
+  boundary[7] = bytes9;
+  CallSignature at_boundary;
+  for (size_t named : {7u, 8u}) {
+    AOTFFI_CHECK(ClassifyCall({.type = TypeKind::kVoid}, boundary, named, true, at_boundary, AbiKind::kWinArm64));
+    AOTFFI_CHECK(at_boundary.args[7].kind == ArgKind::kSplitGpStack && at_boundary.args[7].reg0 == 7);
+    AOTFFI_CHECK(at_boundary.args[7].stack_offset == 0 && at_boundary.args[8].stack_offset == 8);
+  }
+  AOTFFI_CHECK(ClassifyCall({.type = TypeKind::kVoid}, boundary, 9, false, at_boundary, AbiKind::kWinArm64));
+  AOTFFI_CHECK(at_boundary.args[7].kind == ArgKind::kStackBytes && at_boundary.args[8].stack_offset == 16);
+  odd.SetMinimumAlignment(16);
+  AOTFFI_CHECK(ClassifyCall({.type = TypeKind::kVoid}, boundary, 7, true, at_boundary, AbiKind::kWinArm64));
+  AOTFFI_CHECK(at_boundary.args[7].kind == ArgKind::kStackBytes && at_boundary.args[8].stack_offset == 16);
+
   // 4. > 16B non-HFA return uses sret in X8 without consuming X0.
   auto arr33 = std::make_shared<ArrayLayout>(TypeKind::kUint8, 33);
   auto s33 = std::make_shared<StructLayout>();
@@ -416,6 +447,18 @@ void TestCrossAbiDataModelAndLayoutFreeze() {
 }
 
 void TestValidationGuards() {
+  auto element = std::make_shared<StructLayout>();
+  element->AddField(TypeKind::kDouble);
+  bool overflow = false;
+  try {
+    ArrayLayout bad(TypeKind::kStruct, std::numeric_limits<size_t>::max(), element);
+  } catch (const std::overflow_error&) {
+    overflow = true;
+  }
+  AOTFFI_CHECK(overflow && !element->IsFinalized());
+  element->AddField(TypeKind::kDouble);
+  ArrayLayout valid(TypeKind::kStruct, 0, element);
+  AOTFFI_CHECK(element->IsFinalized());
   StructLayout empty_struct;
   CallSignature sig;
   TypeDesc bad_struct{.type = TypeKind::kStruct, .struct_info = &empty_struct};
@@ -466,14 +509,250 @@ void TestValidationGuards() {
   AOTFFI_CHECK(!sig.IsHostExecutable() && !sig.CanDirectFrame());
 }
 
+void TestTargetIntegerWords() {
+  using K = TypeKind;
+  constexpr AbiWord raw = 0x12345678800080ffULL;
+  constexpr AbiWord s32 = 0xffffffff800080ffULL, u32 = 0x800080ff;
+  constexpr AbiWord s8 = ~AbiWord{0};
+  struct Model {
+    AbiKind abi;
+    AbiWord character, wide, slong, ulong;
+  };
+  constexpr Model models[]{
+    {AbiKind::kWin64, s8, 0x80ff, s32, u32},     {AbiKind::kSysV, s8, s32, raw, raw},
+    {AbiKind::kLinuxArm64, 0xff, u32, raw, raw}, {AbiKind::kAppleArm64, s8, s32, raw, raw},
+    {AbiKind::kWinArm64, s8, 0x80ff, s32, u32},
+  };
+  alignas(8) std::array<uint8_t, 9> input{};
+  std::memcpy(input.data() + 1, &raw, sizeof(raw));
+  for (const auto& model : models) {
+    struct Value {
+      const char* name;
+      K kind;
+      AbiWord expected;
+    };
+    const Value values[]{
+      {"char", K::kChar, model.character}, {"wchar", K::kWChar, model.wide}, {"long", K::kLong, model.slong},
+      {"ulong", K::kULong, model.ulong},   {"size", K::kSizeT, raw},         {"ssize", K::kSSizeT, raw},
+    };
+    for (const auto& v : values) {
+      test::BeginCase(v.name);
+      test::SetSample(static_cast<unsigned>(model.abi));
+      test::GuardedWord out;
+      StoreNarrowIntegerValue(v.kind, input.data() + 1, &out.result, model.abi);
+      AOTFFI_CHECK(out.result == v.expected);
+      out.CheckBounds();
+      AOTFFI_CHECK(ExtendScalarToGpWord(v.kind, input.data() + 1, model.abi) == v.expected);
+    }
+  }
+}
+
+void TestLayoutRejectionAndReuse() {
+  using K = TypeKind;
+  constexpr auto invalid_abi = static_cast<AbiKind>(255);
+  AOTFFI_CHECK(test::Throws<std::invalid_argument>([&] { StructLayout bad(false, invalid_abi); }));
+  AOTFFI_CHECK(test::Throws<std::invalid_argument>([&] { ArrayLayout bad(K::kInt8, 2, nullptr, invalid_abi); }));
+  auto child = std::make_shared<StructLayout>();
+  child->AddField(K::kUint32);
+  StructLayout parent;
+  AOTFFI_CHECK(test::Throws<std::invalid_argument>([&] { ArrayLayout bad(K::kInt32, 1, child); }));
+  AOTFFI_CHECK(test::Throws<std::invalid_argument>([] { ArrayLayout bad(K::kStruct, 1); }));
+  AOTFFI_CHECK(test::Throws<std::invalid_argument>([&] { child->AddField(K::kStruct, child); }));
+  AOTFFI_CHECK(test::Throws<std::invalid_argument>([&] { parent.AddField(K::kFloat, child); }));
+  AOTFFI_CHECK(test::Throws<std::invalid_argument>([&] { parent.AddField(K::kUnion); }));
+  AOTFFI_CHECK(test::Throws<std::invalid_argument>([&] { parent.AddArrayField(nullptr); }));
+  for (size_t align : {3u, 8u}) {
+    AOTFFI_CHECK(test::Throws<std::invalid_argument>([&] { parent.AddField(K::kStruct, child, align); }));
+  }
+  AOTFFI_CHECK(parent.GetFields().empty() && !child->IsFinalized() && child->GetSize() == 4);
+  parent.AddField(K::kStruct, child, 2);
+  AOTFFI_CHECK(parent.GetSize() == 4 && parent.GetAlignment() == 2 && child->IsFinalized());
+
+  // Solo metadati: non viene allocato il contenuto dell'array.
+  constexpr auto largest = std::numeric_limits<size_t>::max() / 2;
+  StructLayout full;
+  full.AddArrayField(std::make_shared<ArrayLayout>(K::kUint8, largest));
+  AOTFFI_CHECK(test::Throws<std::overflow_error>([&] { full.AddField(K::kUint8); }));
+  AOTFFI_CHECK(test::Throws<std::overflow_error>([&] { full.SetMinimumAlignment(2); }));
+  AOTFFI_CHECK(full.GetSize() == largest && full.GetAlignment() == 1 && full.GetFields().size() == 1);
+}
+
+void TestSignatureLimits() {
+  using K = TypeKind;
+  CallSignature call;
+  CallbackSignature cb;
+  const auto accepts = [&](std::span<const TypeDesc> args, bool expected, AbiKind abi) {
+    AOTFFI_CHECK(ClassifyCall({K::kVoid}, args, args.size(), false, call, abi) == expected);
+    AOTFFI_CHECK(ClassifyCallback(K::kVoid, args, cb, abi) == expected);
+    AOTFFI_CHECK(call.prepared == expected && cb.prepared == expected);
+  };
+  accepts({}, false, static_cast<AbiKind>(255));
+  std::vector<TypeDesc> many(65536, TypeDesc{K::kInt8});
+  accepts(std::span(many).first(65535), true, kHostAbi);
+  accepts(many, false, kHostAbi);
+
+  ArrayLayout block(K::kUint8, size_t{1} << 30);
+  const TypeDesc pair[]{{K::kArray, nullptr, &block}, {K::kArray, nullptr, &block}};
+  accepts(std::span(pair).first(1), true, AbiKind::kSysV);
+  accepts(pair, false, AbiKind::kSysV);
+
+  // Il padding tra blocchi può esaurire lo stack ABI prima del limite sui byte degli argomenti.
+  StructLayout aligned;
+  aligned.AddField(K::kUint8);
+  aligned.SetMinimumAlignment(size_t{1} << 20);
+  std::vector<TypeDesc> stack(6, TypeDesc{K::kInt32});
+  for (unsigned i = 0; i < 1025; ++i) {
+    stack.push_back({K::kStruct, &aligned});
+    stack.push_back({K::kUint8});
+  }
+  accepts(std::span(stack).first(stack.size() - 2), true, AbiKind::kSysV);
+  AOTFFI_CHECK(call.stack_size == (size_t{2047} << 20) + 16);
+  accepts(stack, false, AbiKind::kSysV);
+  accepts({}, true, kHostAbi);
+}
+
+void TestSysvRegisterImages() {
+  using K = TypeKind;
+  constexpr auto abi = AbiKind::kSysV;
+  for (const auto first : {K::kUint64, K::kDouble}) {
+    for (const auto last : {K::kUint64, K::kDouble}) {
+      StructLayout pair(false, abi);
+      pair.AddField(first);
+      pair.AddField(last);
+      TypeDesc arg{K::kStruct, &pair};
+      CallSignature sig;
+      AOTFFI_CHECK(ClassifyCall(arg, {&arg, 1}, 1, false, sig, abi));
+      AOTFFI_CHECK(sig.args[0].kind == ArgKind::kSysvMixedReg && sig.ret.kind == ReturnKind::kSysvMixed);
+      std::array<AbiWord, 2> input{0x4012000000000000ULL, 0xc034800000000000ULL};
+      void* argv[]{input.data()};
+      CallFrame frame{};
+      PopulateCallFrame(sig, frame, argv, nullptr, nullptr, 0);
+      unsigned gp = 0, fp = 0;
+      for (size_t i = 0; i < input.size(); ++i) {
+        if ((i ? last : first) == K::kDouble) {
+          AOTFFI_CHECK(LoadAs<AbiWord>(frame.fp[fp]) == input[i]);
+          std::memcpy(frame.ret_fp[fp++], &input[1 - i], sizeof(AbiWord));
+        } else {
+          AOTFFI_CHECK(frame.gp[gp] == input[i]);
+          frame.ret_gp[gp++] = input[1 - i];
+        }
+      }
+      std::array<AbiWord, 3> output{0, 0, 17};
+      ExtractReturnValue(sig.ret, frame, output.data(), abi);
+      AOTFFI_CHECK(output[0] == input[1] && output[1] == input[0] && output[2] == 17);
+    }
+  }
+
+  std::array<TypeDesc, 10> floats;
+  floats.fill({K::kDouble});
+  floats[9] = {K::kLongDouble};
+  CallSignature sig;
+  AOTFFI_CHECK(ClassifyCall({K::kLongDouble}, floats, 1, true, sig, abi));
+  AOTFFI_CHECK(sig.sse_count == 8 && sig.ret.kind == ReturnKind::kSysvX87);
+  AOTFFI_CHECK(sig.args[8].kind == ArgKind::kStackBytes && sig.args[8].stack_offset == 0);
+  AOTFFI_CHECK(sig.args[9].kind == ArgKind::kStackBytes && sig.args[9].stack_offset == 16 && sig.stack_size == 32);
+}
+
+void TestSysvNestedStorage() {
+  using K = TypeKind;
+  constexpr auto abi = AbiKind::kSysV;
+  const auto check = [](const TypeDesc& arg, ArgKind arg_kind, ReturnKind ret_kind) {
+    CallSignature sig;
+    AOTFFI_CHECK(ClassifyCall(arg, {&arg, 1}, 1, false, sig, AbiKind::kSysV));
+    AOTFFI_CHECK(sig.args[0].kind == arg_kind && sig.ret.kind == ret_kind);
+  };
+  ArrayLayout words(K::kUint16, 3);
+  check({K::kArray, nullptr, &words}, ArgKind::kSmallStructGp, ReturnKind::kSmallStructGp);
+  for (bool memory : {false, true}) {
+    auto elem = std::make_shared<StructLayout>(false, abi);
+    elem->AddField(K::kDouble);
+    elem->SetMemoryClass(memory);
+    ArrayLayout lanes(K::kStruct, 2, elem);
+    check({K::kArray, nullptr, &lanes}, memory ? ArgKind::kStackBytes : ArgKind::kSysvMixedReg,
+          memory ? ReturnKind::kSretGp0 : ReturnKind::kSysvMixed);
+  }
+  StructLayout x87(true, abi);
+  x87.AddField(K::kLongDouble);
+  check({K::kUnion, &x87}, ArgKind::kStackBytes, ReturnKind::kSysvX87);
+  x87.AddField(K::kDouble);
+  check({K::kUnion, &x87}, ArgKind::kStackBytes, ReturnKind::kSretGp0);
+
+  // Il wrapper packed ha allineamento 1, ma a offset 1 il membro naturale è disallineato.
+  for (K member : {K::kUint32, K::kStruct, K::kArray}) {
+    auto packed = std::make_shared<StructLayout>(false, abi);
+    if (member == K::kStruct) {
+      auto child = std::make_shared<StructLayout>(false, abi);
+      child->AddField(K::kUint32);
+      packed->AddField(member, child, 1);
+    } else if (member == K::kArray) {
+      packed->AddArrayField(std::make_shared<ArrayLayout>(K::kUint32, 1), 1);
+    } else {
+      packed->AddField(member, nullptr, 1);
+    }
+    StructLayout parent(false, abi);
+    parent.AddField(K::kUint8);
+    parent.AddField(K::kStruct, packed);
+    check({K::kStruct, &parent}, ArgKind::kStackBytes, ReturnKind::kSretGp0);
+  }
+}
+
+void TestWindowsRegisterImages() {
+  using K = TypeKind;
+  ArrayLayout four_bytes(K::kUint8, 4), odd(K::kUint8, 9);
+  const TypeDesc fixed[]{{K::kInt32},
+                         {K::kFloat},
+                         {K::kDouble},
+                         {K::kInt32},
+                         {K::kFloat},
+                         {K::kArray, nullptr, &four_bytes},
+                         {K::kArray, nullptr, &odd}};
+  CallSignature sig;
+  AOTFFI_CHECK(ClassifyCall({K::kVoid}, fixed, 7, false, sig, AbiKind::kWin64));
+  AOTFFI_CHECK(sig.stack_size == 32 && sig.indirect_copy_bytes == 16);
+  int32_t i = -7;
+  float f = -3.25f;
+  double d = 17.5;
+  uint32_t blob = 0xabcdef98;
+  std::array<uint8_t, 9> bytes{1, 2, 3, 4, 5, 6, 7, 8, 9};
+  void* args[]{&i, &f, &d, &i, &f, &blob, bytes.data()};
+  alignas(16) std::array<uint8_t, 32> stack{};
+  alignas(16) std::array<uint8_t, 16> indirect{};
+  CallFrame frame{};
+  PopulateCallFrame(sig, frame, args, stack.data(), indirect.data(), indirect.size());
+  AOTFFI_CHECK(LoadAs<float>(frame.fp[1]) == f && frame.gp[1] == std::bit_cast<uint32_t>(f));
+  AOTFFI_CHECK(LoadAs<double>(frame.fp[2]) == d && frame.gp[2] == std::bit_cast<uint64_t>(d));
+  AOTFFI_CHECK(LoadAs<float>(stack.data()) == f && LoadAs<uint32_t>(stack.data() + 8) == blob);
+  AOTFFI_CHECK(LoadAs<void*>(stack.data() + 16) == indirect.data());
+  AOTFFI_CHECK(std::ranges::equal(bytes, std::span(indirect).first(9)));
+
+  std::array<TypeDesc, 9> var;
+  var.fill({K::kInt32});
+  var[0] = {K::kFloat};
+  var[7] = {K::kArray, nullptr, &odd};
+  var[8] = {K::kDouble};
+  AOTFFI_CHECK(ClassifyCall({K::kVoid}, var, 2, true, sig, AbiKind::kWinArm64));
+  AOTFFI_CHECK(sig.stack_size == 16 && sig.args[7].kind == ArgKind::kSplitGpStack);
+  void* v[]{&f, &i, &i, &i, &i, &i, &i, bytes.data(), &d};
+  frame.gp[0] = ~AbiWord{0};
+  PopulateCallFrame(sig, frame, v, stack.data(), nullptr, 0);
+  AOTFFI_CHECK(frame.gp[0] == std::bit_cast<uint32_t>(f) && frame.gp[7] == LoadAs<AbiWord>(bytes.data()));
+  AOTFFI_CHECK(LoadAs<AbiWord>(stack.data()) == bytes[8] && LoadAs<double>(stack.data() + 8) == d);
+}
+
+constexpr test::Group groups[] = {
+  {"win64", TestWin64Rules},
+  {"sysv-alignment", TestSysvNoClassAndAlignment},
+  {"arm64", TestArm64Variants},
+  {"data-model-and-layout", TestCrossAbiDataModelAndLayoutFreeze},
+  {"validation", TestValidationGuards},
+  {"integer-words", TestTargetIntegerWords},
+  {"layout-rejection", TestLayoutRejectionAndReuse},
+  {"signature-limits", TestSignatureLimits},
+  {"sysv-register-images", TestSysvRegisterImages},
+  {"sysv-nested-storage", TestSysvNestedStorage},
+  {"windows-register-images", TestWindowsRegisterImages},
+};
+
 }  // namespace
 
-int main() {
-  TestWin64Rules();
-  TestSysvNoClassAndAlignment();
-  TestArm64Variants();
-  TestCrossAbiDataModelAndLayoutFreeze();
-  TestValidationGuards();
-  std::puts("aotffi_test_classify: ALL TESTS PASSED");
-  return 0;
-}
+const aotffi::test::Suite aotffi::test::suite{"classify", groups};

@@ -58,7 +58,8 @@ class StructInfo {
               CType field_type,
               std::shared_ptr<StructInfo> nested,
               std::shared_ptr<ArrayInfo> array,
-              bool anonymous);
+              bool anonymous,
+              size_t storage_align);
     std::string name;
     CType type;
     size_t offset;                            // offset in bytes dall'inizio della struct
@@ -79,10 +80,11 @@ class StructInfo {
   void AddField(const std::string& name,
                 CType type,
                 std::shared_ptr<StructInfo> nested = nullptr,
-                bool is_anonymous = false);
+                bool is_anonymous = false,
+                size_t storage_align = 0);
 
   // Aggiunge un campo array in O(1)
-  void AddArrayField(const std::string& name, std::shared_ptr<ArrayInfo> array_type);
+  void AddArrayField(const std::string& name, std::shared_ptr<ArrayInfo> array_type, size_t storage_align = 0);
 
   // Allineamento minimo (Python `_align_`, o il tipo base dei bitfield
   // rappresentati come byte): la struct ha almeno questo allineamento.
@@ -110,7 +112,7 @@ class StructInfo {
   size_t GetAlignment() const noexcept { return aot_layout_->GetAlignment(); }
   const std::vector<FieldInfo>& GetFields() const { return fields_; }
   bool IsUnion() const noexcept { return aot_layout_->IsUnion(); }
-  bool HasMemoryClass() const noexcept { return aot_layout_->HasMemoryClass(); }
+  bool HasMemoryClass() const noexcept { return aot_layout_->HasEffectiveMemoryClass(); }
   bool HasAddressFields() const noexcept { return has_address_fields_; }
   const std::shared_ptr<aotffi::StructLayout>& GetAotLayoutPtr() const noexcept { return aot_layout_; }
   const aotffi::StructLayout& GetAotLayout() const noexcept { return *aot_layout_; }

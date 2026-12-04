@@ -431,7 +431,6 @@ class StructLayout {
         if (element_type_ != TypeKind::kStruct && element_type_ != TypeKind::kUnion) {
           throw std::invalid_argument("Struct-backed ArrayLayout requires kStruct or kUnion element type");
         }
-        element_struct_->Finalize();
         element_size_ = element_struct_->GetSize();
         alignment_ = element_struct_->GetAlignment();
       } else {
@@ -452,6 +451,9 @@ class StructLayout {
       traits_.fp_count =
         count_ <= 4 && count_ * traits_.fp_count <= 4 ? static_cast<uint8_t>(count_ * traits_.fp_count) : 0;
       traits_ = traits_.ForStorage(size_);
+      if (element_struct_) {
+        element_struct_->Finalize();
+      }
     }
 
     Array(const Array&) = default;
@@ -514,11 +516,10 @@ class StructLayout {
     memory_class_ = memory_class;
   }
 
-  void AddField(TypeKind type, std::shared_ptr<StructLayout> nested = nullptr) {
+  void AddField(TypeKind type, std::shared_ptr<StructLayout> nested = nullptr, size_t storage_align = 0) {
     EnsureMutable();
-    size_t field_size = 0;
-    size_t field_align = 1;
-    bool child_memory_class = false;
+    Field field;
+    field.type = type;
     if (nested) {
       if (type != TypeKind::kStruct && type != TypeKind::kUnion) {
         throw std::invalid_argument("Nested StructLayout requires kStruct or kUnion field type");
@@ -527,93 +528,33 @@ class StructLayout {
       if (nested.get() == this) {
         throw std::invalid_argument("A structure cannot contain itself by value");
       }
-      field_size = nested->GetSize();
-      field_align = nested->GetAlignment();
-      child_memory_class = nested->HasEffectiveMemoryClass();
+      field.size = nested->GetSize();
+      field.struct_type = nested;
+      AppendField(std::move(field), nested->GetAlignment(), storage_align, nested->GetTraits(),
+                  nested->HasEffectiveMemoryClass());
+      nested->Finalize();
     } else {
       if (!IsValidScalarType(type)) {
         throw std::invalid_argument("Invalid scalar field type for StructLayout");
       }
-      field_size = TypeSize(type, abi_);
-      field_align = TypeAlignment(type, abi_);
+      field.size = TypeSize(type, abi_);
+      AppendField(std::move(field), TypeAlignment(type, abi_), storage_align, AggregateTraits::Scalar(type, abi_),
+                  false);
     }
-
-    if (!std::has_single_bit(field_align) || field_align > kMaxTypeAlignment) {
-      throw std::invalid_argument("Invalid field alignment");
-    }
-
-    size_t field_offset = 0;
-    size_t next_raw_size = raw_size_;
-    if (is_union_) {
-      field_offset = 0;
-      next_raw_size = std::max(raw_size_, field_size);
-    } else {
-      field_offset = AlignChecked(raw_size_, field_align);
-      next_raw_size = CheckedAdd(field_offset, field_size);
-    }
-    const size_t next_max_field_align = std::max(max_field_align_, field_align);
-    const size_t next_align = std::max(min_alignment_, next_max_field_align);
-    const size_t next_size = AlignChecked(next_raw_size, next_align);
-
-    Field field;
-    field.type = type;
-    field.offset = field_offset;
-    field.size = field_size;
-    field.struct_type = std::move(nested);
-    fields_.push_back(std::move(field));
-    if (const auto& child = fields_.back().struct_type) {
-      child->Finalize();
-    }
-
-    const auto& child = fields_.back().struct_type;
-    traits_.Append(child ? child->GetTraits() : AggregateTraits::Scalar(type, abi_), fields_.size() == 1, is_union_);
-    raw_size_ = next_raw_size;
-    max_field_align_ = next_max_field_align;
-    alignment_ = next_align;
-    size_ = next_size;
-    nested_memory_class_ = nested_memory_class_ || child_memory_class;
   }
 
-  void AddArrayField(std::shared_ptr<Array> array_type) {
+  void AddArrayField(std::shared_ptr<Array> array_type, size_t storage_align = 0) {
     EnsureMutable();
     if (!array_type) {
       throw std::invalid_argument("Array field requires a non-null ArrayLayout");
     }
     const auto& elem = array_type->GetElementStruct();
-    const bool child_memory_class = elem && elem->HasEffectiveMemoryClass();
-
-    const size_t field_size = array_type->GetSize();
-    const size_t field_align = array_type->GetAlignment();
-    if (!std::has_single_bit(field_align) || field_align > kMaxTypeAlignment) {
-      throw std::invalid_argument("Invalid array field alignment");
-    }
-
-    size_t field_offset = 0;
-    size_t next_raw_size = raw_size_;
-    if (is_union_) {
-      field_offset = 0;
-      next_raw_size = std::max(raw_size_, field_size);
-    } else {
-      field_offset = AlignChecked(raw_size_, field_align);
-      next_raw_size = CheckedAdd(field_offset, field_size);
-    }
-    const size_t next_max_field_align = std::max(max_field_align_, field_align);
-    const size_t next_align = std::max(min_alignment_, next_max_field_align);
-    const size_t next_size = AlignChecked(next_raw_size, next_align);
-
     Field field;
     field.type = TypeKind::kArray;
-    field.offset = field_offset;
-    field.size = field_size;
-    field.array_type = std::move(array_type);
-    fields_.push_back(std::move(field));
-
-    traits_.Append(fields_.back().array_type->GetTraits(), fields_.size() == 1, is_union_);
-    raw_size_ = next_raw_size;
-    max_field_align_ = next_max_field_align;
-    alignment_ = next_align;
-    size_ = next_size;
-    nested_memory_class_ = nested_memory_class_ || child_memory_class;
+    field.size = array_type->GetSize();
+    field.array_type = array_type;
+    AppendField(std::move(field), array_type->GetAlignment(), storage_align, array_type->GetTraits(),
+                elem && elem->HasEffectiveMemoryClass());
   }
 
   void Finalize() noexcept { finalized_ = true; }
@@ -627,12 +568,35 @@ class StructLayout {
   [[nodiscard]] bool HasMemoryClass() const noexcept { return memory_class_; }
   [[nodiscard]] bool HasEffectiveMemoryClass() const noexcept { return memory_class_ || nested_memory_class_; }
   [[nodiscard]] AggregateTraits GetTraits() const noexcept {
-    return traits_.ForStorage(size_, HasEffectiveMemoryClass());
+    // I tratti dei figli includono già gli override espliciti. Un membro
+    // disallineato per SysV non esclude un HFA AArch64 senza padding.
+    return traits_.ForStorage(size_, memory_class_);
   }
   [[nodiscard]] bool IsFinalized() const noexcept { return finalized_; }
 
  private:
   static constexpr size_t kMaxLayoutSize = std::numeric_limits<size_t>::max() / 2;
+
+  void AppendField(Field field, size_t natural_align, size_t storage_align, AggregateTraits traits, bool child_memory) {
+    // Il packing cambia la posizione del campo, non il suo tipo ABI.
+    const size_t align = storage_align == 0 ? natural_align : storage_align;
+    if (!std::has_single_bit(align) || align > natural_align) {
+      throw std::invalid_argument("Field alignment must be a power of two no larger than its natural alignment");
+    }
+    field.offset = is_union_ ? 0 : AlignChecked(raw_size_, align);
+    const bool unaligned = field.offset % natural_align != 0;
+    const size_t raw = is_union_ ? std::max(raw_size_, field.size) : CheckedAdd(field.offset, field.size);
+    const size_t max_field = std::max(max_field_align_, align);
+    const size_t aggregate_align = std::max(min_alignment_, max_field);
+    const size_t size = AlignChecked(raw, aggregate_align);
+    fields_.push_back(std::move(field));
+    traits_.Append(traits, fields_.size() == 1, is_union_);
+    raw_size_ = raw;
+    max_field_align_ = max_field;
+    alignment_ = aggregate_align;
+    size_ = size;
+    nested_memory_class_ = nested_memory_class_ || child_memory || unaligned;
+  }
 
   static size_t CheckedAdd(size_t a, size_t b) {
     if (b > kMaxLayoutSize - a) {

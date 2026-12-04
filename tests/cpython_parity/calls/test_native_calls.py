@@ -205,6 +205,27 @@ class TestNativeFixture(unittest.TestCase):
         self.assertEqual(tagged_int(tagged, 4), 10)
         self.assertEqual(tagged_make(0, 7).value.i, 7)
 
+    def test_packed_float_pair_call_return_and_callback(self):
+        class Pair(c.Structure):
+            _layout_ = "ms"
+            _pack_ = 1
+            _fields_ = [("x", c.c_float), ("y", c.c_float)]
+
+        tag = self.lib.fixture_packed_float_tag
+        tag.argtypes = [Pair, c.c_int32]
+        tag.restype = c.c_int32
+        self.assertEqual(tag(Pair(1, 2), 37), 37)
+        make = self.lib.fixture_packed_float_make
+        make.argtypes = [c.c_float, c.c_float]
+        make.restype = Pair
+        pair = make(1.5, -2.25)
+        self.assertEqual((pair.x, pair.y), (1.5, -2.25))
+        cb_type = c.CFUNCTYPE(c.c_int32, Pair, c.c_int32, c.c_int32)
+        invoke = self.lib.fixture_packed_float_callback
+        invoke.argtypes = [cb_type]
+        invoke.restype = c.c_int32
+        self.assertEqual(invoke(cb_type(lambda p, first, last: int(p.x + 2 * p.y) + first)), 42)
+
     @SKIP_SYSV_PACKED
     def test_packed_structure_by_value(self):
         size = self.lib.fixture_packed_size

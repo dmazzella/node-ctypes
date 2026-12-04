@@ -79,12 +79,8 @@ describe("c_longdouble", function () {
     const s = func("tf_ld_struct", LDStruct, [LDStruct])(new LDStruct(1, 1.25));
     assert.deepEqual([s.c, s.d], [2, 2.5]);
     assert.equal(func("tf_ld_union", LDUnion, [LDUnion])(new LDUnion(3)).d, 6);
-    // A union of an x87 long double and an int: the SysV ABI (and libffi,
-    // also for CPython) passes it in memory, while the Darwin x86-64 ABI of
-    // clang passes and returns it in an integer and an SSE register.
-    if (!(process.platform === "darwin" && process.arch === "x64")) {
-      assert.equal(func("tf_ld_mix_union", LDMixUnion, [LDMixUnion])(new LDMixUnion(3)).d, 4);
-    }
+    // ELF x86-64 uses memory; Darwin x86-64 uses an integer and an SSE register.
+    assert.equal(func("tf_ld_mix_union", LDMixUnion, [LDMixUnion])(new LDMixUnion(3)).d, 4);
   });
 
   it("is a callback argument and result", function () {

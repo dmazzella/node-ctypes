@@ -187,6 +187,11 @@ inline void PopulateCallFrame(const CallSignature& sig,
         }
         break;
       }
+      case ArgKind::kSplitGpStack:
+        std::memcpy(&frame.gp[op.reg0], src, sizeof(AbiWord));
+        std::memcpy(stack_buf + op.stack_offset, static_cast<const uint8_t*>(src) + sizeof(AbiWord),
+                    op.size - sizeof(AbiWord));
+        break;
       case ArgKind::kSysvMixedReg: {
         const size_t len0 = std::min<size_t>(op.size, 8);
         if (op.eb0 == EightbyteMode::kSse) {

@@ -136,8 +136,8 @@ export type FFIType = AnyType | StructureClass | PointerTypeDef | ArrayTypeDef |
  * @example
  * ```javascript
  * import { Version } from 'node-ctypes';
- * console.log(Version.toString());  // "2.8.0"
- * console.log(Version.libffi);      // "3.8.2"
+ * console.log(Version.toString());  // node-ctypes package version
+ * console.log(Version.aotffi);      // linked aotffi library version
  * ```
  *
  * @category Library Loading
@@ -148,8 +148,8 @@ export class Version {
   static get patch(): number;
   /** Native FFI backend identifier (`"aot"`). */
   static get backend(): string;
-  /** Legacy compatibility string (`"0.0.0-aot"`). */
-  static get libffi(): string;
+  /** Version of the linked aotffi library, in `major.minor.patch` format. */
+  static get aotffi(): string;
   static toString(): string;
 }
 
@@ -1923,8 +1923,8 @@ type PointerTargetInstance = Buffer | PointerConstructTarget;
  */
 export class StructType {
   constructor(options?: { union?: boolean; alignment?: number; memoryClass?: boolean });
-  /** Append a field while the builder is open; throws after finalization. */
-  addField(name: string, type: number | StructType | ArrayType | { readonly _native: ArrayType }, options?: { anonymous?: boolean }): this;
+  /** Append a field while the builder is open. An optional packed alignment must not exceed the natural field alignment. */
+  addField(name: string, type: number | StructType | ArrayType | { readonly _native: ArrayType }, options?: { anonymous?: boolean; alignment?: number }): this;
   /** Query without finalizing an unused builder. */
   getSize(): number;
   /** Query without finalizing an unused builder. */

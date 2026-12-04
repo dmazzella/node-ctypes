@@ -69,6 +69,16 @@ jobs:
           cmake --build build-aotffi-ubsan --config Debug
           ctest --test-dir build-aotffi-ubsan -C Debug --output-on-failure
 
+      - name: Check native SysV x86-64 calls and callbacks against Clang
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -S deps/aotffi -B build-aotffi-clang -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-aotffi-clang --parallel 2
+          ctest --test-dir build-aotffi-clang --output-on-failure
+
       - name: Install dependencies
         run: |
           npm install

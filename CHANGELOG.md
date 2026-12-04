@@ -5,6 +5,57 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.17.2] - 2026-12-04
+
+`Version.aotffi` metadata replacing `Version.libffi`, packed floating-point and
+nested union ABI classification fixes, callback teardown error preservation,
+expanded `aotffi` ABI test matrix, and Clang SysV x86-64 CI coverage.
+
+### Changed
+
+- **Breaking (`Version.aotffi`)**
+  ([`src/addon.cc`](./src/addon.cc),
+  [`deps/aotffi/include/aotffi/aotffi.h`](./deps/aotffi/include/aotffi/aotffi.h),
+  [`deps/aotffi/src/version.cc`](./deps/aotffi/src/version.cc),
+  [`lib/index.d.ts`](./lib/index.d.ts)): replaced the legacy `Version.libffi`
+  placeholder with `Version.aotffi`, reporting the version of the linked
+  `aotffi` library (`0.1.0`). `Version.toString()` continues to report the
+  `node-ctypes` version.
+
+### Added
+
+- **Expanded `aotffi` ABI matrix tests & Clang CI check**
+  ([`deps/aotffi/tests/test_abi_matrix.cc`](./deps/aotffi/tests/test_abi_matrix.cc),
+  [`deps/aotffi/tests/matrix_fixture.c`](./deps/aotffi/tests/matrix_fixture.c),
+  [`deps/aotffi/tests/test_runner.cc`](./deps/aotffi/tests/test_runner.cc),
+  [`deps/aotffi/tests/CMakeLists.txt`](./deps/aotffi/tests/CMakeLists.txt),
+  [`.github/workflows/build.yml`](./.github/workflows/build.yml)): added 10
+  focused `aotffi_test_matrix.*` CTest suites (`scalar`, `fixed`, `bytes`,
+  `hfa`, `mixed`, `layout`, `variadic`, `var-aggregates`, `plans`, `lifetime`,
+  bringing `test:aotffi` to 14 suites) and a native Linux SysV x86-64 Clang
+  build/test step in CI.
+
+### Fixed
+
+- **Packed floating-point, nested SysV unions, and Windows ARM64 variadic composites**
+  ([`deps/aotffi/src/classify.cc`](./deps/aotffi/src/classify.cc),
+  [`deps/aotffi/include/aotffi/types.h`](./deps/aotffi/include/aotffi/types.h),
+  [`src/layout.h`](./src/layout.h), [`src/layout.cc`](./src/layout.cc),
+  [`src/struct.cc`](./src/struct.cc), [`src/call_fixed.h`](./src/call_fixed.h),
+  [`lib/core/native-aggregate.js`](./lib/core/native-aggregate.js)): preserved
+  the ABI type of packed floating-point members (`storage_align`) in by-value
+  arguments, returns, and callbacks; classified nested System V x86-64 unions
+  before merging into their parents; and handled MSVC ARM64 variadic composites
+  split between `x7` and the first stack slot (without changing the Windows
+  ctypes wrapper's ordinary calling convention for extra arguments).
+- **Callback teardown error state, standalone array rejection, and CMake diagnostics**
+  ([`deps/aotffi/src/callback.cc`](./deps/aotffi/src/callback.cc),
+  [`deps/aotffi/CMakeLists.txt`](./deps/aotffi/CMakeLists.txt),
+  [`src/layout.cc`](./src/layout.cc)): preserved `errno` and Windows last-error
+  state when callback teardown releases the final owner, prevented a rejected
+  standalone array layout from freezing its element type, and diagnosed the
+  CMake 3.26 requirement on Windows ARM64 builds.
+
 ## [2.17.1] - 2026-12-04
 
 Linux ELF hardening & CI verification, CPython 3.14 untyped/callback parity
@@ -3469,7 +3520,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.17.1...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.17.2...HEAD
+[2.17.2]: https://github.com/dmazzella/node-ctypes/compare/v2.17.1...v2.17.2
 [2.17.1]: https://github.com/dmazzella/node-ctypes/compare/v2.17.0...v2.17.1
 [2.17.0]: https://github.com/dmazzella/node-ctypes/compare/v2.16.4...v2.17.0
 [2.16.4]: https://github.com/dmazzella/node-ctypes/compare/v2.16.3...v2.16.4

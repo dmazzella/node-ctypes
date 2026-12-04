@@ -218,6 +218,36 @@ describe("TestNativeFixture", function () {
     assert.equal(tagged_make(0, 7).value.i, 7);
   });
 
+  it("test_packed_float_pair_call_return_and_callback", function () {
+    class Pair extends c.Structure {
+      static _layout_ = "ms";
+      static _pack_ = 1;
+      static _fields_ = [
+        ["x", c.c_float],
+        ["y", c.c_float],
+      ];
+    }
+    const tag = lib.fixture_packed_float_tag;
+    tag.argtypes = [Pair, c.c_int32];
+    tag.restype = c.c_int32;
+    assert.equal(tag(new Pair(1, 2), 37), 37);
+    const make = lib.fixture_packed_float_make;
+    make.argtypes = [c.c_float, c.c_float];
+    make.restype = Pair;
+    const pair = make(1.5, -2.25);
+    assert.deepEqual([pair.x, pair.y], [1.5, -2.25]);
+    const cbType = c.CFUNCTYPE(c.c_int32, Pair, c.c_int32, c.c_int32);
+    const invoke = lib.fixture_packed_float_callback;
+    invoke.argtypes = [cbType];
+    invoke.restype = c.c_int32;
+    const cb = cbType((p, first) => p.x + 2 * p.y + first);
+    try {
+      assert.equal(invoke(cb), 42);
+    } finally {
+      cb.release();
+    }
+  });
+
   it("test_packed_structure_by_value", { skip: sysvPacked }, function () {
     const size = lib.fixture_packed_size;
     size.argtypes = [];

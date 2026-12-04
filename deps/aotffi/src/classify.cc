@@ -122,6 +122,10 @@ void ClassifySysvLeaf(TypeKind type, size_t offset, size_t size, std::span<SysvC
   if (size == 0) {
     return;
   }
+  if (offset % TypeAlignment(type, AbiKind::kSysV) != 0) {
+    classes[0] = SysvClass::kMemory;
+    return;
+  }
   if (type == TypeKind::kLongDouble && TypeSize(TypeKind::kLongDouble, AbiKind::kSysV) == 16) {
     if (offset == 0) {
       classes[0] = MergeSysvClasses(classes[0], SysvClass::kX87);
@@ -141,48 +145,85 @@ void ClassifySysvLeaf(TypeKind type, size_t offset, size_t size, std::span<SysvC
 }
 
 struct SysvWalk {
-  std::span<SysvClass, 2> classes;
+  using Classes = std::array<SysvClass, 2>;
+  struct Cached {
+    uint16_t known = 0;
+    std::array<Classes, 16> at{};
+  };
   unsigned budget = 8;
-  std::optional<std::unordered_map<const StructLayout*, uint16_t>> offsets;
+  std::optional<std::unordered_map<const StructLayout*, Cached>> cache;
 
-  void Visit(const StructLayout& info, size_t base) {
-    // Per <=16 byte, ogni coppia (layout, offset) ha un solo contributo.
-    // Nessuna tabella per i primi otto nodi; oltre, il costo resta lineare.
+  static void Merge(Classes& out, const Classes& child) noexcept {
+    for (size_t i = 0; i < out.size(); ++i) {
+      out[i] = MergeSysvClasses(out[i], child[i]);
+    }
+  }
+
+  static Classes Finish(Classes out) noexcept {
+    if (out[0] == SysvClass::kMemory || out[1] == SysvClass::kMemory) {
+      return {SysvClass::kMemory, SysvClass::kMemory};
+    }
+#ifndef __APPLE__
+    // Il psABI ELF scarta X87UP orfana prima della fusione nel padre. Darwin la ammette.
+    if (out[1] == SysvClass::kX87Up && out[0] != SysvClass::kX87) {
+      return {SysvClass::kMemory, SysvClass::kMemory};
+    }
+#endif
+    return out;
+  }
+
+  Classes Visit(const StructLayout& info, size_t base) {
+    // Il contributo del figlio non dipende dai fratelli. Solo per i DAG più
+    // grandi memorizziamo le classi per (layout, offset assoluto < 16).
     if (budget != 0) {
       --budget;
-    } else {
-      if (!offsets) {
-        offsets.emplace();
-      }
-      auto& mask = (*offsets)[&info];
-      const auto bit = static_cast<uint16_t>(1u << base);
-      if ((mask & bit) != 0) {
-        return;
-      }
-      mask |= bit;
+      return StructFields(info, base);
     }
+    if (!cache) {
+      cache.emplace();
+    }
+    auto& node = (*cache)[&info];
+    const auto bit = static_cast<uint16_t>(1u << base);
+    if (!(node.known & bit)) {
+      node.at[base] = StructFields(info, base);
+      node.known |= bit;
+    }
+    return node.at[base];
+  }
+
+  Classes StructFields(const StructLayout& info, size_t base) {
+    if (base % info.GetAlignment() != 0) {
+      return {SysvClass::kMemory, SysvClass::kMemory};
+    }
+    Classes classes{};
     for (const auto& field : info.GetFields()) {
       const size_t pos = base + field.offset;
       if (field.array_type) {
-        Visit(*field.array_type, pos);
+        Merge(classes, Visit(*field.array_type, pos));
       } else if (field.struct_type) {
-        Visit(*field.struct_type, pos);
+        Merge(classes, Visit(*field.struct_type, pos));
       } else {
         ClassifySysvLeaf(field.type, pos, field.size, classes);
       }
     }
+    return Finish(classes);
   }
 
-  void Visit(const ArrayLayout& array, size_t base) {
+  Classes Visit(const ArrayLayout& array, size_t base) {
+    if (base % array.GetAlignment() != 0) {
+      return {SysvClass::kMemory, SysvClass::kMemory};
+    }
+    Classes classes{};
     const size_t size = array.GetSize() / array.GetCount();
     for (size_t i = 0; i < array.GetCount(); ++i) {
       const size_t pos = base + i * size;
       if (const auto& child = array.GetElementStruct()) {
-        Visit(*child, pos);
+        Merge(classes, Visit(*child, pos));
       } else {
         ClassifySysvLeaf(array.GetElementType(), pos, size, classes);
       }
     }
+    return Finish(classes);
   }
 };
 
@@ -211,11 +252,11 @@ SysvAggregateResult ClassifySysvAggregate(const TypeDesc& desc) {
     return res;
   }
 
-  SysvWalk walk{.classes = res.classes, .offsets = std::nullopt};
+  SysvWalk walk;
   if (desc.struct_info != nullptr) {
-    walk.Visit(*desc.struct_info, 0);
+    res.classes = walk.Visit(*desc.struct_info, 0);
   } else if (desc.array_info != nullptr) {
-    walk.Visit(*desc.array_info, 0);
+    res.classes = walk.Visit(*desc.array_info, 0);
   } else {
     res.in_memory = true;
     return res;
@@ -223,6 +264,11 @@ SysvAggregateResult ClassifySysvAggregate(const TypeDesc& desc) {
 
   const size_t words = (size + 7) / 8;
   res.num_eightbytes = static_cast<uint8_t>(words);
+#ifdef __APPLE__
+  if (res.classes[1] == SysvClass::kX87Up && res.classes[0] != SysvClass::kX87) {
+    res.classes[1] = SysvClass::kSse;
+  }
+#endif
 
   // Post-merger cleanup per System V AMD64 psABI 3.2.3.
   for (size_t i = 0; i < words; ++i) {
@@ -738,6 +784,14 @@ bool ClassifyArguments(std::span<const TypeDesc> args,
       op.kind = ArgKind::kSmallStructGp;
       op.reg0 = static_cast<uint8_t>(candidate_ngrn);
       ngrn = candidate_ngrn + words;
+    } else if (win_arm64_var && candidate_ngrn == 7 && words == 2) {
+      // MSVC tratta x0..x7 come i primi otto slot della sequenza variadica.
+      op.kind = ArgKind::kSplitGpStack;
+      op.reg0 = 7;
+      ngrn = 8;
+      if (!alloc_stack(8, 8, op.stack_offset)) {
+        return false;
+      }
     } else {
       ngrn = 8;
       op.kind = ArgKind::kStackBytes;
@@ -902,7 +956,7 @@ bool ClassifyCallback(TypeKind result, std::span<const TypeDesc> args, CallbackS
     const ArgPlacement& op = out.args[i];
     const size_t req_align = std::bit_ceil(std::max<size_t>(op.align, 1));
     const bool needs_scratch =
-      op.kind == ArgKind::kSysvMixedReg || op.kind == ArgKind::kHfaReg ||
+      op.kind == ArgKind::kSysvMixedReg || op.kind == ArgKind::kHfaReg || op.kind == ArgKind::kSplitGpStack ||
       (op.kind == ArgKind::kSmallStructGp && (req_align > 16 || (req_align == 16 && (op.reg0 & 1u) != 0))) ||
       (op.kind == ArgKind::kStackBytes && req_align > 8);
     if (needs_scratch) {
