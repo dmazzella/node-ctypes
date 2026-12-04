@@ -20,6 +20,10 @@ SKIP_SYSV_PACKED = unittest.skipIf(
     platform.machine().lower() in ("x86_64", "amd64") and sys.platform != "win32",
     "CPython passes structures with misaligned fields in registers on x86-64 System V (GCC and clang use memory)",
 )
+SKIP_WIN_ARM64_PACKED_HFA = unittest.skipIf(
+    sys.platform == "win32" and platform.machine().lower() in ("arm64", "aarch64"),
+    "CPython libffi on Windows ARM64 does not classify _pack_=1 float[2] as an HFA (reads x0 instead of s0/s1)",
+)
 
 
 class Bits(c.Structure):
@@ -205,6 +209,7 @@ class TestNativeFixture(unittest.TestCase):
         self.assertEqual(tagged_int(tagged, 4), 10)
         self.assertEqual(tagged_make(0, 7).value.i, 7)
 
+    @SKIP_WIN_ARM64_PACKED_HFA
     def test_packed_float_pair_call_return_and_callback(self):
         class Pair(c.Structure):
             _layout_ = "ms"
