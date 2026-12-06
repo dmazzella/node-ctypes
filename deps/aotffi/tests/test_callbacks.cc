@@ -833,6 +833,7 @@ void TestCallbackAggregateReturns() {
     }
 
     // Throwing handler must zero all 33 bytes of sret storage even after partial writes
+    slot.reset();
     SlotHandle throw_slot;
     void* throw_code = nullptr;
     AOTFFI_CHECK(AllocateCallbackSlot(throw_slot, throw_code));
@@ -931,6 +932,7 @@ void TestCallbackAggregateReturns() {
     AOTFFI_CHECK(out.v[0] == 1.5f && out.v[1] == 3.5f && out.v[2] == 5.5f && out.v[3] == 7.5f);
 
     // Failed CreateCallbackSlot (invalid config) must not leak a reserved slot
+    slot.reset();
     const auto before = GetCallbackPoolStats();
     SlotHandle bad_slot;
     void* bad_code = reinterpret_cast<void*>(0x1);
