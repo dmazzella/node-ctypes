@@ -363,6 +363,53 @@ try {
     () => otherInvoke(otherCallback, 7),
     8,
   );
+  for (const [name, Type, cType, input, expected] of [
+    ["i8", c.c_int8, "int8_t", -127, -64],
+    ["u8", c.c_uint8, "uint8_t", 255, 127],
+    ["i16", c.c_int16, "int16_t", -32767, -16384],
+    ["u16", c.c_uint16, "uint16_t", 65535, 32767],
+  ]) {
+    const half = (value) => value >> 1;
+    const proto = koffi.proto(`BenchmarkUnary_${name}`, cType, [cType]);
+    const cb = c.callback(half, Type, [Type]);
+    const otherCb = registerCallback(cb, proto, half);
+    const symbol = `fixture_callback_${name}`;
+    const unary = bind(symbol, Type, [c.c_void_p, Type]);
+    const otherUnary = other.func(symbol, cType, [koffi.pointer(proto), cType]);
+    add(
+      `C -> JS callback (${name})`,
+      "Callbacks",
+      "number",
+      () => unary(cb, input),
+      () => otherUnary(otherCb, input),
+      expected,
+    );
+  }
+  const increment = (value) => value + 1;
+  for (const [name, Type, cType] of [
+    ["i8", c.c_int8, "int8_t"],
+    ["u8", c.c_uint8, "uint8_t"],
+    ["i16", c.c_int16, "int16_t"],
+    ["u16", c.c_uint16, "uint16_t"],
+    ["i32", c.c_int32, "int32_t"],
+  ]) {
+    const proto = koffi.proto(`BenchmarkResult_${name}`, cType, ["int32_t"]);
+    const cb = c.callback(increment, Type, [c.c_int32]);
+    const otherCb = registerCallback(cb, proto, increment);
+    const symbol = `fixture_callback_result_${name}`;
+    const run = bind(symbol, c.c_int32, [c.c_void_p, c.c_int32, c.c_uint32]);
+    const otherRun = other.func(symbol, "int32_t", [koffi.pointer(proto), "int32_t", "uint32_t"]);
+    for (const count of [1, 64]) {
+      add(
+        `JS -> C callback result (${name}, ${count}x)`,
+        "Callbacks",
+        "number; time per native invocation",
+        () => run(cb, 41, count),
+        () => otherRun(otherCb, 41, count),
+        42,
+      );
+    }
+  }
   const invokeLoop = bind("fixture_callback_loop", c.c_int64, [c.c_void_p, c.c_int32]);
   const otherInvokeLoop = other.func("fixture_callback_loop", "int64_t", [koffi.pointer(Callback), "int32_t"]);
   add(
@@ -545,13 +592,13 @@ try {
     unsupported,
     notes: [
       "Both libraries call the same C fixture with matching native signatures.",
-      "Sync bindings use fixed C++ direct invokers (bounded scalars and common <= 64 B aggregates) or the static AOT assembly trampoline (with direct-slot frame marshalling up to 32 simple arguments). Fixed async bindings use direct invokers or the AOT trampoline.",
+      `Native backend: aotffi ${c.Version.aotffi}; sync and async calls use fixed invokers or the AOT trampoline, callbacks use static AOT stubs.`,
       "CFUNCTYPE rows use independently bound functions to keep optimization feedback separate from direct-call rows.",
       "String lengths and the narrow/inferred-stack i64 results are normalized to Number; BigInt-to-Number conversion is included.",
       "Wide i64 values return BigInt in both APIs. Struct results are plain objects in both APIs.",
-      "The aggregate workloads use natural structs/HFAs, including large double5 arguments/results. Fixed async workers reuse their binding's direct invoker or prepared AOT CallSignature.",
+      "The aggregate workloads use natural structs/HFAs, including large double5 arguments/results. Fixed async workers reuse their binding's native call interface.",
       "The i32 C-loop row performs 64 completed callbacks inside one native invocation. Times are ns/op per 64-callback batch, not per callback; the int64 sum is normalized to Number in both APIs.",
-      "Callback trampolines use static AOT stubs in .text, independently of the C caller's outgoing backend. Aggregate arguments are by-value snapshots with equivalent field values, using ctypes objects versus Koffi plain objects. Thread-safe sync rows run on the host thread; async rows include foreign-thread delivery and scheduling. The bytes33 callback result is normalized to Number in both APIs.",
+      "Aggregate arguments are by-value snapshots with equivalent field values, using ctypes objects versus Koffi plain objects. Thread-safe sync rows run on the host thread; async rows include foreign-thread delivery and scheduling. The bytes33 callback result is normalized to Number in both APIs.",
       "node-ctypes uses owned, non-reused pooled snapshots for ordinary aggregate/derived-scalar callback arguments and prototype-backed struct/array views. Native raw callbacks and over-aligned snapshots retain the Node-API allocator. Snapshot bytes and object identity/lifetime remain independent across reentry and later calls.",
       "Inferred rows omit node-ctypes argtypes, while Koffi uses an explicit fixed signature for the same C function. Doubles in inferred and variadic node-ctypes rows are c_double instances created once, as CPython requires; Koffi variadic rows include explicit extra type tags.",
       "Async compares fixed, inferred and variadic calls at concurrency 1 and 8, including Promise completion; the libraries use different worker pools.",

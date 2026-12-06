@@ -23,7 +23,7 @@ abs2(-42); // 42
 For Windows `__stdcall` APIs use `WinDLL` instead of `CDLL`. For COM-style
 auto-`HRESULT`-checking use `OleDLL`.
 
-How a call reaches C depends on its signature; the JavaScript API is the same:
+With **aotffi**, how a call reaches C depends on its signature:
 
 - A bounded set of exact scalar signatures (up to four arguments) and common
   by-value aggregate/HFA shapes up to 64 bytes use fixed C++ direct invokers
@@ -100,10 +100,10 @@ instance passed without `argtypes` retains its `float` width, including with
 node-ctypes instead applies C's default promotions (`float` to `double`,
 small integers to `int`). Always declare the fixed prefix of a variadic function.
 
-As in CPython, the arguments beyond a non-empty `argtypes` are variadic
-arguments on Linux and macOS (`ffi_prep_cif_var`), and ordinary fixed
-arguments on Windows (`ffi_prep_cif`: the Windows build of CPython does not use
-`ffi_prep_cif_var`). On Windows x64 the two conventions put every argument in
+As in CPython, the arguments beyond a non-empty `argtypes` are passed using the
+variadic convention on Linux and macOS (matching CPython's `ffi_prep_cif_var`),
+and as ordinary fixed arguments on Windows (where CPython's Windows build does
+not use `ffi_prep_cif_var`). On Windows x64 the two conventions put every argument in
 the same registers. On Windows ARM64 a non-variadic function whose `argtypes`
 omit trailing parameters receives its `float`, `double` and floating-point
 structure arguments, while a variadic function such as `printf` does not

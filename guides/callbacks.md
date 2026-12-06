@@ -129,14 +129,13 @@ After `release()`, reading `.pointer` (or
 or a `CFUNCTYPE` instance over it, as an argument throws instead of passing
 a dangling address.
 
-Because callbacks use precompiled static AOT trampolines in `.text` from
-[`aotffi`](../deps/aotffi/README.md) (with no
-runtime executable memory allocation), a Node.js process shares a fixed pool of
-**4,096** trampoline slots across the main thread and any `worker_threads`
+The [`aotffi`](../deps/aotffi/README.md) backend uses precompiled static
+trampolines in `.text` with no runtime executable memory allocation.
+The limit is **4,096** callbacks shared across the main thread and `worker_threads` loading the same addon binary
 (configurable at build time with `-DCTYPES_MAX_CALLBACKS=<1..65535>` when building `node-ctypes`, or `-DAOTFFI_MAX_CALLBACKS=<1..65535>` when building `deps/aotffi` standalone). Exceeding
 the available slots throws `Error: Failed to allocate FFI closure`. Calling
-`callback.release()` outside an active callback returns its slot to the pool
-immediately; a `threadSafeCallback()` returns its slot once the wrapper has been
+`callback.release()` outside an active call makes its slot available again;
+a `threadSafeCallback()` returns its slot once the wrapper has been
 garbage-collected, its `ThreadSafeFunction` queue has finalized, and any
 in-flight native trampoline call has returned.
 

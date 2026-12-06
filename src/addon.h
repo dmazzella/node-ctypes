@@ -1,6 +1,6 @@
 #pragma once
 
-#include "shared.h"
+#include "runtime/shared.h"
 
 namespace ctypes {
 
@@ -138,6 +138,8 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   std::unordered_set<const void*> callback_result_data_;
 
  public:
+  Napi::FunctionReference numeric_record_factory;
+
   // Thread JS: registra un oggetto da avvisare alla chiusura dell'environment
   // (subito, se è già iniziata).
   void AddClosingListener(const std::shared_ptr<EnvClosingListener>& listener) {
@@ -206,6 +208,7 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   Napi::Value GetCapturedErrno(const Napi::CallbackInfo& info);
   Napi::Value SetCapturedErrno(const Napi::CallbackInfo& info);
   Napi::Value SetArgumentError(const Napi::CallbackInfo& info);
+  Napi::Value SetNumericRecordFactory(const Napi::CallbackInfo& info);
   Napi::Value SetEntryExtrasConverter(const Napi::CallbackInfo& info);
   // checkArgument(index, type, value): FFIFunction::CheckArgument.
   Napi::Value CheckArgument(const Napi::CallbackInfo& info);

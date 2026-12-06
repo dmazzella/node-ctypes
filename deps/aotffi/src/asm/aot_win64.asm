@@ -125,6 +125,8 @@ aotffi_cb_entry PROC FRAME
     je      short cb_ret_fp32
     cmp     eax, 3
     je      short cb_ret_fp64
+    xor     eax, eax
+    xorps   xmm0, xmm0
     jmp     short cb_done
 
 cb_ret_gp64:

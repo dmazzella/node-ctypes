@@ -130,6 +130,8 @@ aotffi_cb_entry PROC
     b.eq    cb_ret_fp64
     cmp     w0, #4
     b.eq    cb_ret_fp128
+    mov     x0, xzr
+    movi    v0.2d, #0
     b       cb_done
 
 cb_ret_gp64

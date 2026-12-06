@@ -250,13 +250,10 @@ Prefix JS commands with `NODE_CTYPES_NO_EXTERNAL_BUFFERS=1` to validate mirrored
 native memory. Native operating-system/architecture CI is still needed to
 certify those targets; a local run is not a cross-platform result.
 
-## Native backends and ABI regressions
+## Native backend and ABI regressions
 
-The [native source map](../guides/contributing.md) separates direct invokers,
-register-frame calls and `abi_*` C++20/AOT assembly trampolines from shared
-Node-API conversions, sync/async ownership and TSFN delivery. CMake discovers
-C++ sources recursively with `GLOB_RECURSE`/`CONFIGURE_DEPENDS` and compiles
-the platform assembly trampoline in `src/asm/`. Return-slot tests preserve
+The tests exercise aotffi's fixed invokers, register frames and static callback
+trampolines, including sync/async ownership and TSFN delivery. Return-slot tests preserve
 sign extension and bounds across all call tiers.
 
 [test_function_abi.js](./node_specific/test_function_abi.js) checks scalar
@@ -299,10 +296,15 @@ them. Other targets retain the full sync/async tests.
 
 [benchmark_koffi.js](./benchmarks/benchmark_koffi.js) retains the matched
 scalar/CFUNCTYPE, narrow GP/FP stack, struct/HFA/large-value, inferred/variadic
-and ordinary/thread-safe callback workloads. The C-loop row performs 64 i32
-callbacks per native invocation, checking the int64 sum 2080 in both APIs and
-reporting ns/op per batch, not per callback. Async rows include scheduling and
-Promise completion at concurrency 1/8; unsupported competitor APIs are reported
+and ordinary/thread-safe callback workloads. The unary i8/u8/i16/u16 callback
+rows include one native call and one callback; the callback halves the value
+so the checked result distinguishes signed from unsigned input.
+The `JS -> C callback result` rows hold the argument (`int32`, 41), JS operation (`+1`)
+and outer result (`int32`, 42) fixed; only the callback return type changes.
+They time one native invocation with 1 or 64 callbacks, not a single callback
+in the 64x case. The separate i32 C-loop checks the int64 sum 2080 per batch.
+Async rows include scheduling and Promise completion at concurrency 1/8;
+unsupported competitor APIs are reported
 as not compared. Run benchmarks serially; use `--filter "C-loop"`,
 `--filter "struct,HFA,double5"` or `--filter "async"` to select workloads.
 `npm run bench:koffi -- --duration 500 --output comparison.json` keeps at

@@ -84,7 +84,15 @@ arrays), `struct()`/`union()` creation and array-field reads, `Structure`
 array fields, callbacks receiving `POINTER(T)` arguments and prototype
 instantiation. The `call_aggregate` cases cover plain-object point and HFA
 arguments, plus synchronous and sequential asynchronous point results.
+`call_native_record_object` and `call_native_record_bytes` use the same raw
+`Library.func()` binding, C echo function and nested plain-object result;
+they isolate the cost of accepting field values rather than prepacked input.
+`call_native_record_group` passes two different records by value with a scalar
+between them, and checks a weighted result that depends on both records.
 Each case checks its result before it is timed.
+`call_frame_i32` and `call_frame_mixed` exercise ABI frame entries with ten
+integers and sixteen narrow mixed integers, respectively; `call_string_length`
+isolates the unary C-string entry against the same `size_t` result on both builds.
 
 ```bash
 npm run build:test-fixture

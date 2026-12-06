@@ -47,6 +47,13 @@ if (!fixturePath) {
 }
 
 const lib = new CDLL(fixturePath);
+const rawLib = new ctypes.Library(fixturePath);
+const nativePair = new ctypes.StructType().addField("first", ctypes.CType.DOUBLE).addField("second", ctypes.CType.DOUBLE);
+const nativeRecord = new ctypes.StructType().addField("weight", ctypes.CType.FLOAT).addField("position", nativePair);
+const echoRecord = rawLib.func("fixture_numeric_record_echo", nativeRecord, [nativeRecord]);
+const blendRecords = rawLib.func("fixture_record_blend", ctypes.CType.DOUBLE, [ctypes.CType.DOUBLE, nativeRecord, ctypes.CType.DOUBLE, nativePair]);
+const recordInput = { weight: 2, position: { first: 9, second: 13 } };
+const recordBytes = nativeRecord.create(recordInput)._buffer;
 const libErr = new CDLL(fixturePath, { use_errno: true, use_last_error: true });
 
 const PInt = POINTER(c_int32);
@@ -61,6 +68,15 @@ const fUseErrno = libErr.func("fixture_scalar_i32", c_int32, [c_int32]);
 const fByref = lib.func("fixture_address", c_void_p, [PInt]);
 const fPtrArg = lib.func("fixture_address", c_void_p, [PInt]);
 const fVoidNullary = lib.func("fixture_notify_context", null, []);
+const fStringLength = lib.func("fixture_string_length", ctypes.c_size_t, [ctypes.c_char_p]);
+const fIntFrame = lib.func("fixture_abi_i32_stack", ctypes.c_int64, Array(10).fill(c_int32));
+const narrowTypes = [ctypes.c_int8, ctypes.c_uint8, ctypes.c_int16, ctypes.c_uint16];
+const fMixedFrame = lib.func(
+  "fixture_abi_narrow_stack",
+  ctypes.c_int64,
+  Array.from({ length: 16 }, (_, i) => narrowTypes[i % 4]),
+);
+const text16 = "x".repeat(16);
 
 // void *fixture_callback_pointer(void *(*callback)(void *), void *value):
 // the callback receives a POINTER(c_int32) instance and returns its address.
@@ -121,6 +137,9 @@ function measure(name, iters, fn) {
 }
 
 const cases = [
+  ["call_native_record_object", 120000, () => echoRecord.call(recordInput).position.second],
+  ["call_native_record_bytes", 120000, () => echoRecord.call(recordBytes).position.second],
+  ["call_native_record_group", 120000, () => blendRecords.call(1, recordInput, 2, recordInput.position)],
   ["call_aggregate_point_arg", 800000, () => sumPoint(pointInput)],
   ["call_aggregate_point_result", 800000, (i) => makePoint(i, 2).x],
   ["call_aggregate_hfa_arg", 600000, () => sumHfa(hfaInput)],
@@ -148,11 +167,20 @@ const cases = [
   ["call_ptr_restype", 200000, () => fPtrRet(pBuf)],
   ["call_use_errno", 200000, (i) => fUseErrno(i)],
   ["call_void_nullary", 400000, () => fVoidNullary()],
+  ["call_string_length", 400000, () => fStringLength(text16)],
+  ["call_frame_i32", 200000, (i) => fIntFrame(i, 2, 3, 4, 5, 6, 7, 8, 9, 10)],
+  ["call_frame_mixed", 200000, () => fMixedFrame(-7, 8, -9, 10, -7, 8, -9, 10, -7, 8, -9, 10, -7, 8, -9, 10)],
   ["callback_pointer_arg", 100000, () => fCallbackPtr(ptrCallback, xAddr)],
   ["funcptr_instantiate", 10000, () => protoScalar(scalarAddr)],
 ];
 
 // Self-check: every case must compute what it claims before it is timed.
+if (fStringLength(text16) !== 16n || fIntFrame(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) !== 385n || fMixedFrame(-7, 8, -9, 10, -7, 8, -9, 10, -7, 8, -9, 10, -7, 8, -9, 10) !== 136n) throw new Error("native entry signature: wrong result");
+if (blendRecords.call(1, recordInput, 2, recordInput.position) !== 130) throw new Error("multiple numeric record inputs: wrong result");
+for (const input of [recordInput, recordBytes]) {
+  const out = echoRecord.call(input);
+  if (out.weight !== 2 || out.position.first !== 9 || out.position.second !== 13) throw new Error("native record echo: wrong values");
+}
 if (sumPoint(pointInput) !== 42 || sumHfa(hfaInput) !== 20 || makePoint(7, 9).y !== 9 || (await makePoint.callAsync(7, 9)).x !== 7) throw new Error("aggregate calls: wrong values");
 if (fCallbackPtr(ptrCallback, xAddr) !== xAddr) throw new Error("callback_pointer_arg: wrong address");
 if (fPtrArg(pX) !== xAddr) throw new Error("call_pointer_instance_arg: wrong address");
@@ -194,3 +222,4 @@ if (jsonMode) {
 ptrCallback.release();
 lib.close();
 libErr.close();
+rawLib.close();

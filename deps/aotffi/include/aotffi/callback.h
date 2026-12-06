@@ -16,18 +16,12 @@ class SlotHandle {
   static constexpr uint32_t kInvalidSlot = UINT32_MAX;
 
   SlotHandle() noexcept = default;
-  ~SlotHandle() noexcept { reset(); }
+  ~SlotHandle() noexcept;
 
   SlotHandle(const SlotHandle&) = delete;
   SlotHandle& operator=(const SlotHandle&) = delete;
   SlotHandle(SlotHandle&& other) noexcept : slot_(std::exchange(other.slot_, kInvalidSlot)) {}
-  SlotHandle& operator=(SlotHandle&& other) noexcept {
-    if (this != &other) {
-      reset();
-      slot_ = std::exchange(other.slot_, kInvalidSlot);
-    }
-    return *this;
-  }
+  SlotHandle& operator=(SlotHandle&& other) noexcept;
 
   void reset() noexcept;
   [[nodiscard]] uint32_t get() const noexcept { return slot_; }

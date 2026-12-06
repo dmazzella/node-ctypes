@@ -5,6 +5,75 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.17.3] - 2026-12-06
+
+Modular `src/` and `lib/` architecture reorganization, `aotffi` correctness &
+ELF symbol-visibility hardening, compiled numeric record codecs, static module
+graph validation, and new cross-platform raytracer example.
+
+### Added
+
+- **Cross-platform raytracer example**
+  ([`examples/cross-platform/raytracer/README.md`](./examples/cross-platform/raytracer/README.md)):
+  added a cross-platform software raytracer demo using shared raylib helpers
+  ([`examples/cross-platform/vendor/raylib/raylib-common.js`](./examples/cross-platform/vendor/raylib/raylib-common.js)).
+- **Module-boundary, formatting, and Windows ARM64 Debug CI checks**
+  ([`tests/check_modules.mjs`](./tests/check_modules.mjs),
+  [`scripts/format-native.mjs`](./scripts/format-native.mjs),
+  [`.github/workflows/build.yml`](./.github/workflows/build.yml),
+  [`.github/scripts/build-linux.sh`](./.github/scripts/build-linux.sh)):
+  `npm run test:types` now validates the 59-module JS dependency graph (zero
+  cycles or upward imports) and 111 public value exports against
+  [`lib/index.d.ts`](./lib/index.d.ts); CI also runs MSVC Debug ABI tests on
+  Windows ARM64 and verifies `Version.backend === 'aot'` on built addons.
+
+### Changed
+
+- **Centralized cross-platform example vendor binaries**
+  (`examples/cross-platform/vendor/{box2d,raylib,sqlite,softhsm2}/`):
+  consolidated shared third-party example binaries and `raylib-common.js` into a
+  single per-library vendor tree, and added portable builds for `darwin-x64`
+  (Box2D `3.2.0`, raylib `6.2`, SoftHSM2 `2.7.0`), `linux-x64` / `linux-arm64`
+  (`GLIBC_2.28`, SQLite `3.54.1` and SoftHSM2 `2.7.0`), and `win32-arm64`
+  (SoftHSM2 `2.7.0`).
+- **Layered `src/` and `lib/` directory reorganization**
+  ([`CMakeLists.txt`](./CMakeLists.txt), [`lib/bootstrap.js`](./lib/bootstrap.js),
+  [`FLOWS.md`](./FLOWS.md), [`guides/contributing.md`](./guides/contributing.md)):
+  grouped native C++ sources into `src/abi/`, `src/call/`, `src/callback/`,
+  `src/runtime/`, and `src/types/`, and JavaScript sources into `lib/call/`,
+  `lib/cdata/`, `lib/native/`, and `lib/protocol/` without changing the public
+  API.
+
+### Fixed
+
+- **`aotffi` correctness, ELF symbol isolation, and target guards**
+  ([`deps/aotffi/include/aotffi/call.h`](./deps/aotffi/include/aotffi/call.h),
+  [`deps/aotffi/include/aotffi/detail/system_errors.h`](./deps/aotffi/include/aotffi/detail/system_errors.h),
+  [`deps/aotffi/src/classify.cc`](./deps/aotffi/src/classify.cc),
+  [`deps/aotffi/src/callback.cc`](./deps/aotffi/src/callback.cc),
+  [`deps/aotffi/CMakeLists.txt`](./deps/aotffi/CMakeLists.txt),
+  [`.github/scripts/check-linux-elf.sh`](./.github/scripts/check-linux-elf.sh)):
+  - Supply an aligned scratch return buffer to C when discarding an indirect
+    aggregate return, and preserve `errno` / Windows `GetLastError()` around
+    large scratch heap allocations via `PreserveSystemErrors`.
+  - Reject unpromoted scalar types in the anonymous tail of standalone variadic
+    calls.
+  - Keep embedded ELF `aotffi` callback dispatch and internal symbols hidden
+    within the shared object, verified by `check-linux-elf.sh` against
+    `--dyn-syms`.
+  - Report explicit build errors on unsupported big-endian and MinGW targets.
+
+### Performance
+
+- **Compiled numeric record & signature codecs**
+  ([`lib/call/record-codec.js`](./lib/call/record-codec.js),
+  [`src/addon.cc`](./src/addon.cc),
+  [`src/call/function_marshal.cc`](./src/call/function_marshal.cc)):
+  added `setNumericRecordFactory` (`MakeNumericRecord` / `MakeNumericGroup`)
+  compiling prototype-isolated `DataView` codecs for plain numeric struct
+  records (shared via an `LRUCache(64)` program cache, with automatic fallback
+  when code generation from strings is disallowed).
+
 ## [2.17.2] - 2026-12-04
 
 `Version.aotffi` metadata replacing `Version.libffi`, packed floating-point and
@@ -3520,7 +3589,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.17.2...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.17.3...HEAD
+[2.17.3]: https://github.com/dmazzella/node-ctypes/compare/v2.17.2...v2.17.3
 [2.17.2]: https://github.com/dmazzella/node-ctypes/compare/v2.17.1...v2.17.2
 [2.17.1]: https://github.com/dmazzella/node-ctypes/compare/v2.17.0...v2.17.1
 [2.17.0]: https://github.com/dmazzella/node-ctypes/compare/v2.16.4...v2.17.0

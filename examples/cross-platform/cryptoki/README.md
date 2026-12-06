@@ -19,8 +19,8 @@ a demo, documentation and the supplied native libraries:
   including constants, C types, structures, callbacks, function prototypes,
   library loading, interface discovery and calls.
 - [demo_softhsm2.js](./demo_softhsm2.js): standalone SoftHSM setup, explicit PKCS #11 calls, cryptographic operations and cleanup.
-- [softhsm2.conf](./softhsm2/config/softhsm2.conf): ready-to-use SoftHSM configuration shared by the supplied builds.
-- `softhsm2/`: supplied SoftHSM builds and their build/license notes.
+- [softhsm2.conf](../vendor/softhsm2/config/softhsm2.conf): ready-to-use SoftHSM configuration shared by the supplied builds.
+- `../vendor/softhsm2/`: supplied SoftHSM builds and their build/license notes.
 
 The declarations are adapted from the
 [OASIS PKCS #11 3.2 Standard headers](https://docs.oasis-open.org/pkcs11/pkcs11-spec/v3.2/os/include/pkcs11-v3.2/).
@@ -287,8 +287,14 @@ session state and provider-specific threading restrictions.
 
 ## Standalone SoftHSM demo
 
-The repository includes [Windows x64](./softhsm2/win32-x64/BUILD.md) and
-[macOS ARM64](./softhsm2/darwin-arm64/BUILD.md) builds and their licenses.
+The repository includes prebuilt portable SoftHSM 2.7.0 binaries for all six
+desktop targets and their licenses:
+[Windows x64](../vendor/softhsm2/win32-x64/BUILD.md),
+[Windows ARM64](../vendor/softhsm2/win32-arm64/BUILD.md),
+[macOS ARM64](../vendor/softhsm2/darwin-arm64/BUILD.md),
+[macOS Intel](../vendor/softhsm2/darwin-x64/BUILD.md),
+[Linux x64](../vendor/softhsm2/linux-x64/BUILD.md), and
+[Linux ARM64](../vendor/softhsm2/linux-arm64/BUILD.md).
 They are not rebuilt or replaced by this example.
 
 Run the demo directly from the repository root; no configuration is required:
@@ -304,7 +310,7 @@ It accepts no arguments and does not read `.env`, `PIN`, `SO_PIN` or
 `PKCS11_*` settings.
 
 The demo sets `SOFTHSM2_CONF` to the supplied
-[softhsm2.conf](./softhsm2/config/softhsm2.conf) before loading the bundled
+[softhsm2.conf](../vendor/softhsm2/config/softhsm2.conf) before loading the bundled
 library. This file is reused unchanged, not generated or deleted on each run.
 The bundled `softhsm2-util` prepares a fresh token labeled `node-ctypes-demo`
 in a temporary store. This keeps administrative setup out of the cryptographic
@@ -319,8 +325,8 @@ its fresh temporary directory, independently of where it is launched.
 On exit, including an error, it restores the original working directory and
 `SOFTHSM2_CONF`, then removes the temporary token store. No initialized token
 is included in the repository or kept between runs.
-The supplied native library must match the current platform and architecture;
-no Linux build is bundled.
+The supplied native library must match the current platform and architecture
+(Windows x64/ARM64, macOS ARM64/Intel, and glibc Linux x64/ARM64 are bundled).
 
 The demo then:
 

@@ -34,6 +34,7 @@ rm -rf build-aotffi
 
 npm install
 npm run build
+node -e "require('node:assert/strict').equal(require('./build/Release/ctypes.node').Version.backend, 'aot')"
 
 cd tests
 npm install

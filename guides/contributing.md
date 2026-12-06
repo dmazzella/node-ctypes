@@ -39,13 +39,29 @@ npm run docs:serve                                   # preview
 See the [test suite guide](../tests/README.md) for paired-case conventions,
 runtime differences and focused commands.
 
-## Native AOT backend and direct C++ invokers
+## Source boundaries
 
-For both structures and unions, [fields.js](../lib/structures/helpers/fields.js)
+[index.js](../lib/index.js) is the public entry; [bootstrap.js](../lib/bootstrap.js)
+loads the addon and wires the factories in dependency order. `lib/protocol` owns
+shared identity and error contracts, `lib/memory` owns backing stores and their
+lifetimes, and `lib/cdata` implements the typed values and aggregate layouts.
+`lib/call` handles arguments, results, callbacks and executors. In particular,
+[aggregate-bytes.js](../lib/cdata/aggregates/aggregate-bytes.js) depends on neither
+the field-access module nor its proxy wrapper. `npm run test:types` also verifies
+the direction of static imports, absence of cycles and the value exports of the
+TypeScript declarations (interfaces are not runtime exports).
+
+The native folders separate ABI call plans, types, synchronous/asynchronous calls,
+callbacks and runtime support. The hot entries remain in the same translation
+unit; callback delivery and Executor keep their existing separate TSFNs.
+
+## Native FFI backend and direct C++ invokers
+
+For both structures and unions, [fields.js](../lib/cdata/aggregates/fields.js)
 resolves field declarations and records natural alignment before packing.
-[layout.js](../lib/structures/helpers/layout.js) computes field positions,
-[types.js](../lib/core/types.js) normalizes argument and return declarations,
-and [native-aggregate.js](../lib/core/native-aggregate.js) turns the computed
+[layout.js](../lib/cdata/aggregates/layout.js) computes field positions,
+[native-types.js](../lib/call/native-types.js) normalizes argument and return declarations,
+and [native-aggregate.js](../lib/call/native-aggregate.js) turns the computed
 layout into a cached ABI descriptor. Extend the descriptor builder when a new
 field representation needs ABI support; do not recalculate offsets in the
 call wrappers. An array parameter decays to a pointer; a matrix field stays
@@ -59,16 +75,16 @@ the natural matrix uses registers, but the packed matrix must use memory. A
 larger integer matrix would use memory either way and could mask a descriptor
 bug. Compare arguments and results separately against a typed C caller.
 
-[funcptr.js](../lib/core/funcptr.js) owns prototype caching and binding by
+[funcptr.js](../lib/call/funcptr.js) owns prototype caching and binding by
 address, symbol or JavaScript callback. Only callbacks own a native trampoline:
-[callback.js](../lib/core/callback.js) prevents its release until the callable's
+[callback.js](../lib/call/callback/callback.js) prevents its release until the callable's
 active invocations finish, including result hooks and pending completions.
-Bindings with output or named parameters use [paramflags.js](../lib/core/paramflags.js).
+Bindings with output or named parameters use [paramflags.js](../lib/call/paramflags.js).
 Keep shape and pointer checks before symbol lookup, and read names and defaults
 after it: getters and the first exception are observable. Plain address calls
 do not go through either the release guard or the `paramflags` wrapper.
 
-[conversions.js](../lib/core/conversions.js) selects a converter for each
+[convert.js](../lib/call/arguments/convert.js) selects a converter for each
 declared argument type, then captures its optional `from_param` hook. When
 a hook returns a value, `marshalAdapted` handles it if the type accepts a
 different representation from an unadapted input. Finish converting each
@@ -77,19 +93,19 @@ values, not their acceptance rules: a typed pointer accepts a direct `null`
 but rejects an `_as_parameter_` chain that resolves to `null`. Each converter
 may retain a temporary in the current call's owner list, but does not manage
 that list's lifetime.
-[invocation.js](../lib/core/invocation.js) keeps those temporaries alive
+[invocation.js](../lib/call/invocation.js) keeps those temporaries alive
 through synchronous result handling or asynchronous completion, including
 when another call reenters an adapter. For the reverse direction, change
-[callback-conversions.js](../lib/core/callback-conversions.js): it presents
+[conversions.js](../lib/call/callback/conversions.js): it presents
 C arguments to the JS callback and converts its return value back to C.
 
 For a new scalar representation, start in
-[scalar-protocol.js](../lib/types/scalar-protocol.js): reading an argument and
+[scalar-protocol.js](../lib/cdata/scalar-protocol.js): reading an argument and
 constructing a view of C-owned bytes must not invoke application constructors.
-For `_as_parameter_` chains, change [parameters.js](../lib/core/parameters.js);
+For `_as_parameter_` chains, change [parameters.js](../lib/protocol/parameters.js);
 it retains intermediate objects while a getter can reenter a call.
 Aggregate builders share their identity and conversion hooks with the call
-code through [protocol.js](../lib/structures/protocol.js), without adding
+code through [brands.js](../lib/protocol/brands.js), without adding
 properties to user declarations.
 
 Pointer ownership is a separate concern from field layout. In
@@ -100,15 +116,15 @@ two views can overlap. A by-value argument keeps those owners even if a
 later argument adapter changes the original fields. Copying bytes with
 `memmove` does not acquire those owners.
 
-[results.js](../lib/core/results.js) defines how a declared `restype` represents
+[results.js](../lib/call/results.js) defines how a declared `restype` represents
 the native value and applies its captured `_check_retval_`. It has no reference
 to the invoked function or its arguments. Those belong to a single invocation:
-the checked path in [invocation.js](../lib/core/invocation.js) passes the
+the checked path in [invocation.js](../lib/call/invocation.js) passes the
 converted result, public callable and original arguments to the captured
 `errcheck` while any argument owners are still alive. Keep this distinction
 when adding a return type or changing how a call completes.
 
-The maintained outgoing paths have two tiers: bounded C++ direct invokers
+Outgoing calls have two tiers: bounded C++ direct invokers
 (`call_fixed.h`) and the standalone zero-JIT [`aotffi`](../deps/aotffi/README.md) static library
 (`deps/aotffi/`, linked as `aotffi::aotffi`). For eligible scalar and pointer
 signatures (including `c_char_p`) up to 32 arguments, `CallSignature::direct`
@@ -123,8 +139,8 @@ The general AOT execution path (`ExecuteCall`) handles arbitrary aggregate shape
 function itself when the arguments need no JavaScript conversion (scalars,
 `c_char_p` strings), as Koffi does; objects, `errcheck` and the other
 signatures are forwarded to the JavaScript converters.
-Ordinary and thread-safe callbacks use precompiled static AOT trampolines in `.text`
-(4,096 slots process-wide by default, configurable via `-DCTYPES_MAX_CALLBACKS=<1..65535>` on the addon build or
+In the AOT build, ordinary and thread-safe callbacks use precompiled static trampolines in `.text`
+(4,096 slots per loaded addon binary by default, shared by its threads and configurable via `-DCTYPES_MAX_CALLBACKS=<1..65535>` on the addon build or
 `-DAOTFFI_MAX_CALLBACKS=<1..65535>` when building `deps/aotffi` standalone, with Intel CET `endbr64`, ARM BTI `bti c`, Windows Control Flow Guard `/guard:cf`, and zero runtime executable
 memory allocation), independently of the outgoing call path. On Windows the Release
 addon is compiled **and linked** with CFG; use `dumpbin /loadconfig` to
@@ -137,11 +153,11 @@ until the last C caller exits `aotffi_cb_dispatch`. They share the Node-API brid
 running inside one synchronous call reuse its handle scope instead of opening
 their own.
 
-The Node-API binding headers live in `src/` and link against the self-contained
+The Node-API binding links against the self-contained
 `aotffi::aotffi` static library in `deps/aotffi` (which has zero Node-API dependencies
 and its own standalone CTest suite via `npm run test:aotffi`).
-After finalizing the layouts, `FFIFunction` calls [abi::PrepareCall](../src/call_prepare.h)
-once for the declared signature to select a fixed C++ invoker when supported;
+After finalizing the layouts, `FFIFunction` passes the type descriptors and the declared
+argument count to the [call plan](../src/abi/call_plan.cc), which can select a fixed C++ invoker for the declared signature;
 the plan retains no layout pointers. Whenever there is no fixed invoker, the addon
 prepares an `aotffi::CallSignature` (which includes `DirectFramePlan` when eligible)
 used by fast frame calls, general synchronous calls and asynchronous workers. Argument
@@ -149,22 +165,26 @@ conversion, buffer ownership, error state and callback delivery stay in the addo
 
 | Files                                                                                              | Responsibility                                                                                              |
 | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| [deps/aotffi/include/aotffi/](../deps/aotffi/include/aotffi), [deps/aotffi/src/](../deps/aotffi/src) | Standalone `aotffi` C++20 ABI classifier, `CallFrame` / `DirectCallFrame` execution, lock-free callback slot pool and `src/asm/aot_*.{S,asm}` trampolines |
-| [call_platform.h](../src/call_platform.h), [c_types.h](../src/c_types.h)                           | Calling conventions, C types, sizes, alignments and ABI return words                                        |
-| [call_plan.h](../src/call_plan.h), [call_prepare.h](../src/call_prepare.h)                         | Declared-signature `CallPlan` and fixed C++ invoker selection from finalized layouts                        |
-| [types.h](../src/types.h), [types.cc](../src/types.cc)                                             | JavaScript/native scalar conversion                                                                         |
-| [call_fixed.h](../src/call_fixed.h)                                                                | Exact fixed-signature and common-aggregate C++ direct invokers (Tier 1)                                     |
-| [abi_call.cc](../src/abi_call.cc), [abi_call.h](../src/abi_call.h)                                 | Node-API bridge to `aotffi` forward calls, variadic cache and async workers                                 |
-| [abi_callback.cc](../src/abi_callback.cc), [abi_callback.h](../src/abi_callback.h)                 | Node-API bridge to `aotffi` static callback slots (`Callback` and `ThreadSafeCallback`)                     |
-| [function.cc](../src/function.cc), [function.h](../src/function.h)                                 | `FFIFunction` lifecycle, call preparation, error state and general synchronous calls        |
-| [function_marshal.cc](../src/function_marshal.cc), [function_marshal.h](../src/function_marshal.h) | Scalar, pointer, string, aggregate and variadic marshalling helpers and return conversion   |
-| [function_fast.cc](../src/function_fast.cc)                                                        | Hot Node-API entry points (`FastCall`, `FastEntry`, `SimpleCall` and specialized entries)   |
-| [function_async.cc](../src/function_async.cc)                                                      | `PreparedCall` (inline SBO up to 8 args / 64 B return), `CallWorker` and `callOn` dispatch  |
-| [callback.cc](../src/callback.cc), [callback.h](../src/callback.h)                                 | Shared callback JS-thread execution, snapshot pool and main-thread `Callback`               |
-| [callback_threadsafe.cc](../src/callback_threadsafe.cc)                                            | `ThreadSafeCallback`, TSFN delivery, `nativeContext` hooks and `drain()`                    |
+| [Standalone aotffi](../deps/aotffi/README.md) | C++20 ABI classifier, `CallFrame` / `DirectCallFrame` execution, lock-free callback slot pool and `src/asm/aot_*.{S,asm}` trampolines |
+| [call_platform.h](../src/abi/call_platform.h), [c_types.h](../src/types/c_types.h)                           | Calling conventions, C types, sizes, alignments and ABI return words                                        |
+| [call_plan.h](../src/abi/call_plan.h), [call_plan.cc](../src/abi/call_plan.cc) | Prepare and invoke fixed and variadic call plans |
+| [types.h](../src/types/types.h), [types.cc](../src/types/types.cc)                                             | JavaScript/native scalar conversion                                                                         |
+| [call_fixed.h](../src/abi/call_fixed.h) | Fixed C++ invokers for exact signatures and common aggregates |
+| [signature.cc](../src/call/signature.cc)                                                                | Build plan inputs from finalized binding types, cache variadic signatures and retain async metadata        |
+| [closure_binding.cc](../src/callback/closure_binding.cc) | Connect an AOT callback slot to `Callback` or `ThreadSafeCallback` |
+| [function.cc](../src/call/function.cc), [function.h](../src/call/function.h)                                 | `FFIFunction` lifecycle, call preparation, error state and general synchronous calls        |
+| [function_marshal.cc](../src/call/function_marshal.cc), [function_marshal.h](../src/call/function_marshal.h) | Scalar, pointer, string, aggregate and variadic marshalling helpers and return conversion   |
+| [function_fast.cc](../src/call/function_fast.cc) | Node-API call dispatch, `FastCall`/`FastEntry`, `SimpleCall`, and fallback paths |
+| [function_fast_scalars.cc](../src/call/function_fast_scalars.cc) | Specialized fast entries for scalar prototypes and direct register frames |
+| [function_fast_pointers.cc](../src/call/function_fast_pointers.cc) | Specialized fast entries for pointers, strings, unary structs, and inferred extras |
+| [function_fast_helpers.h](../src/call/function_fast_helpers.h) | Shared inline helpers for the fast-path translation units |
+| [function_async.cc](../src/call/function_async.cc)                                                      | `PreparedCall` (inline SBO up to 8 args / 64 B return), `CallWorker` and `callOn` dispatch  |
+| [callback.cc](../src/callback/callback.cc), [callback.h](../src/callback/callback.h)                                 | Shared callback JS-thread execution, snapshot pool and main-thread `Callback`               |
+| [callback_threadsafe.cc](../src/callback/callback_threadsafe.cc)                                            | `ThreadSafeCallback`, TSFN delivery, `nativeContext` hooks and `drain()`                    |
 
-CMake discovers native C++ files with `file(GLOB_RECURSE ... CONFIGURE_DEPENDS ...)`
-and selects the matching static assembly trampoline in `src/asm/`.
+The callback state owns its `aotffi::SlotHandle` directly. Both synchronous
+calls and workers invoke the prepared call plan; they capture `errno`/last-error on
+the calling thread immediately after the native call.
 The public layouts retain their physical size/alignment without any external FFI
 descriptor cache in `layout.h`.
 Callback snapshot pooling (a native C++ 8 KB `ArrayBuffer` pool for functional
@@ -200,7 +220,7 @@ compiled with these layouts, in addition to checking the plan.
 **Extra arguments on Windows.** As CPython 3.14, whose Windows build never
 defines `HAVE_FFI_PREP_CIF_VAR`, node-ctypes prepares the arguments beyond a
 non-empty `argtypes` as fixed arguments on Windows and as variadic arguments
-on POSIX (`kVariadicExtras` in [call_platform.h](../src/call_platform.h)).
+on POSIX (`kVariadicExtras` in [call_platform.h](../src/abi/call_platform.h)).
 This is distinct from an explicitly variadic standalone `aotffi` call on
 Windows ARM64 and is not changed by its register/stack split rule.
 The tests that call a variadic function with floating-point extras are
@@ -211,7 +231,7 @@ Fixed direct calls and workers need no `CallSignature`; other signatures use the
 AOT trampoline, and async inferred/variadic calls own `CallSignature` instances
 prepared on the JavaScript thread. Workers retain the parent function, metadata
 and library through completion. Follow the
-[native validation commands](../tests/README.md#native-backends-and-abi-regressions)
+[native validation commands](../tests/README.md#native-backend-and-abi-regressions)
 when modifying ABI classification or assembly trampolines.
 
 ## Release validation

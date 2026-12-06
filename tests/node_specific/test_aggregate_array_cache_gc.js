@@ -6,7 +6,7 @@ import { describe, it } from "node:test";
 import v8 from "node:v8";
 import vm from "node:vm";
 import * as c from "node-ctypes";
-import { _toNativeType } from "../../lib/core/types.js";
+import { _toNativeType } from "../../lib/call/native-types.js";
 import { cacheWeakValue } from "../../lib/utils/cache.js";
 
 v8.setFlagsFromString("--expose-gc");

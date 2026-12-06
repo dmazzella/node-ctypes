@@ -13,7 +13,7 @@ on:
     branches: [main]
 
 jobs:
-  # Type-checks lib/index.d.ts against tests/types (no native build needed).
+  # Checks the declarations, JS module graph and public value exports without a native build.
   types:
     runs-on: ubuntu-latest
     steps:
@@ -38,7 +38,7 @@ jobs:
           releaseTag(manifest.version, process.env.GITHUB_REF);
           NODE
 
-      - name: Check TypeScript declarations
+      - name: Check TypeScript declarations and module boundaries
         run: npm run test:types
 
   # Runs standalone aotffi CTest + full JS suite (external + mirror) under UndefinedBehaviorSanitizer on x64 and ARM64.
@@ -84,7 +84,7 @@ jobs:
           npm install
           npm --prefix tests install
 
-      - name: Build and test under UBSan (external + mirror)
+      - name: Build and test the addon under UBSan (external + mirror)
         run: |
           npm run build:test-fixture
           npx cmake-js compile --target ctypes --out build-ubsan --debug \
@@ -177,7 +177,9 @@ jobs:
 
       - name: Build
         if: ${{ !matrix.container }}
-        run: npm run build
+        run: |
+          npm run build
+          node -e "require('node:assert/strict').equal(require('./build/Release/ctypes.node').Version.backend, 'aot')"
 
       - name: Run tests
         if: ${{ !matrix.container }}
@@ -193,6 +195,15 @@ jobs:
         run: |
           cd tests
           npm test
+
+      - name: Check the addon under MSVC Debug on Windows ARM64
+        if: matrix.artifact == 'win32-arm64'
+        shell: pwsh
+        run: |
+          npx cmake-js compile --target ctypes --debug --out build-ctypes-debug --CDFFI_ARCHITECTURE=aarch64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:NODE_CTYPES_NATIVE_PATH = (Resolve-Path build-ctypes-debug/Debug/ctypes.node).Path
+          node --test tests/node_specific/test_function_abi.js tests/node_specific/test_callback_abi.js
 
       # Run paired parity cases and existing references with Python ctypes.
       # Version-specific contracts use Python 3.14+.

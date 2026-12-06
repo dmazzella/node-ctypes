@@ -99,9 +99,10 @@ function check(result: true): void {
   void result;
 }
 
+check(expectType<"aot">()(Version.backend));
 check(expectType<string>()(Version.aotffi));
-// @ts-expect-error Version no longer reports libffi
-void Version.libffi;
+// @ts-expect-error Only the linked aotffi version is exposed.
+Version.libffi;
 
 const libc = new CDLL(null);
 

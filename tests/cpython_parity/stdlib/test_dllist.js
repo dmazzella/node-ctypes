@@ -9,9 +9,8 @@ if (process.platform === "win32") {
 } else if (process.platform === "darwin") {
   KNOWN_LIBRARIES = ["libSystem.B.dylib"];
 } else {
-  // node-ctypes links libffi statically, and musl's libc is its dynamic
-  // loader, listed as /lib/ld-musl-<arch>.so.1 (CPython finds libffi.so there).
-  KNOWN_LIBRARIES = ["libc.so", "libffi.so", "/ld-musl-"];
+  // On musl, libc is also the dynamic loader, listed as /lib/ld-musl-<arch>.so.1.
+  KNOWN_LIBRARIES = ["libc.so", "/ld-musl-"];
 }
 
 describe("ListSharedLibraries", function () {

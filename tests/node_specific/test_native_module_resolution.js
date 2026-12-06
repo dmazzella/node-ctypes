@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { findNativeModule } from "../../lib/core/native-module.js";
+import { findNativeModule } from "../../lib/native/loader.js";
 
 test("native module resolution uses the package or Electron, never the current directory", (t) => {
   const tmp = mkdtempSync(path.join(tmpdir(), "ctypes-resolution-"));

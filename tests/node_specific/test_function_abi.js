@@ -901,7 +901,7 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
       "passes floating-point extras to a non-variadic function as fixed arguments",
       {
         skip:
-          process.platform === "darwin" && process.arch === "arm64" && "as in CPython, POSIX prepares extra arguments with ffi_prep_cif_var, and Apple ARM64 passes variadic arguments on the stack, not in the registers a non-variadic function reads",
+          process.platform === "darwin" && process.arch === "arm64" && "as in CPython, POSIX passes extra arguments using the variadic convention, and Apple ARM64 passes variadic arguments on the stack, not in the registers a non-variadic function reads",
       },
       async (t) => {
         // The extra arguments of a non-variadic function after a declared prefix

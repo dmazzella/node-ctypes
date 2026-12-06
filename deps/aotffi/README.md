@@ -30,6 +30,8 @@ For Control Flow Guard on Windows, compile **and link the final consumer** with 
 
 Windows ARM64 with MSVC requires **CMake 3.26 or newer** for `ASM_MARMASM`. The project minimum remains 3.15 on other targets.
 
+Execution requires a little-endian target; Windows requires an MSVC-compatible toolchain (not MinGW). Each shared object embedding the static library has its own callback pool. On AArch64 ELF the assembly advertises BTI; it also advertises GCS when the assembly compiler defines `__ARM_FEATURE_GCS_DEFAULT` as `1`. To request both on supporting toolchains, use `-mbranch-protection=bti+gcs` for C++ and preprocessed assembly. Check the final binary: its properties depend on all linked objects.
+
 ### Build Options
 
 - `AOTFFI_MAX_CALLBACKS` (default `4096`, range `1..65535`): number of static 16-byte callback trampoline stubs compiled into `.text`.
@@ -73,6 +75,8 @@ void example_forward_call() {
   assert(static_cast<aotffi::SignedAbiWord>(ret) == 35);
 }
 ```
+
+Passing `nullptr` for `ret` to `ExecuteCall` executes the function and discards its result. If the ABI requires a hidden result pointer, aotffi supplies aligned temporary storage. A non-null `ret` must point to writable storage of the required size and alignment.
 
 ### 2. Direct-Frame Fast Path (`InitDirectFrame` + `DirectAt` + `InvokeDirectFrame`)
 
@@ -120,7 +124,7 @@ void example_direct_frame() {
 
 ### 3. Variadic Call (`named_args` + `is_variadic = true`)
 
-Pass the full per-call argument list and set `named_args` to the count of fixed parameters preceding `...`:
+Pass the full per-call argument list and set `named_args` to the count of fixed parameters preceding `...`. Only the anonymous tail must already use C's default argument promotions, both in the descriptors and in the actual storage: pass `double` for `float`, and a promoted integer for `bool`, `char`, and integer types narrower than `int` on the target ABI. `ClassifyCall` rejects unpromoted tail descriptors rather than reading the wrong width. Named parameters and aggregate members keep their original types.
 
 On Windows ARM64 a genuine variadic call follows MSVC's contiguous argument slots:
 an ordinary two-word aggregate may start in `x7` and finish on the stack. A fixed
@@ -266,7 +270,7 @@ void example_callback() {
 
 ### 6. Multi-Threaded Callback with Weak-Pinned State (`weak_owner` + `require_weak_lock`)
 
-When native worker threads may invoke `code_ptr` concurrently with teardown, own `SlotHandle` inside a `std::shared_ptr` state and set `require_weak_lock = true`. `aotffi_cb_dispatch` atomically tracks `in_flight` callers, locks `weak_owner` for each already-entered call, and returns zero safely once the owner expires. Before dropping `state` (which recycles the slot once `in_flight` reaches zero), ensure the native library has unregistered `code_ptr` so no new C calls target a recycled slot later:
+When native worker threads may invoke `code_ptr` concurrently with teardown, own `SlotHandle` inside a `std::shared_ptr` state and set `require_weak_lock = true`. An **active** slot whose weak owner expired returns zero according to its registered result type. This does not extend the lifetime of a callback address: do not call a reserved slot before activation, or a retired slot after `reset()`. Unregister `code_ptr` on the native side before dropping `state`; the same address can be reused for a different callback once the last in-flight call returns.
 
 ```cpp
 #include <atomic>

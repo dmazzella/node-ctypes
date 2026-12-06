@@ -16,7 +16,7 @@
     {
       from: "../../..",
       to: "node_modules/node-ctypes",
-      filter: ["package.json", "LICENSE", "lib/**/*", "third-party/libffi/LICENSE"],
+      filter: ["package.json", "LICENSE", "lib/**/*"],
     },
     {
       from: "../../../node_modules/node-addon-api",

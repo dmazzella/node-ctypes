@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it, before, after } from "node:test";
 import * as ctypes from "node-ctypes";
-import { scalarTypeInfo } from "../../lib/types/scalar-protocol.js";
+import { scalarTypeInfo } from "../../lib/cdata/scalar-protocol.js";
 import { SKIP_WINDOWS_ARM64_VARIADIC_FP } from "../cpython_parity/_support.js";
 
 const platform = os.platform();
@@ -101,7 +101,7 @@ describe("CDLL.func conversion entry-point regressions", function () {
     });
   });
 
-  // Scalar signatures may skip libffi, but on x64 a variadic callee declared with
+  // On x64 a variadic callee declared with
   // fixed argtypes still needs the variadic register setup for its double arguments
   // (Win64 mirrors them in GPRs, SysV sets AL). Elsewhere this declaration is not
   // ABI-compatible: Apple ARM64 reads variadic arguments from the stack and Windows
@@ -433,7 +433,7 @@ describe("CDLL.func conversion entry-point regressions", function () {
     });
 
     it("specialized entries handle dynamic errcheck, reentrancy, overflow and fallback transitions", { skip: !fixtureAvailable && "native fixture not built" }, async function () {
-      // Dynamic errcheck + reentrancy on CoreDirectEntry and AllInt32Entry<32>
+      // Dynamic errcheck + reentrancy on CoreDirectEntry and FrameEntry<kInt32, 32>
       const mixed = fixture.func("fixture_exact_mixed", ctypes.c_double, [ctypes.c_int32, ctypes.c_double, ctypes.c_float, ctypes.c_int32]);
       let nestedSeen = 0;
       mixed.errcheck = (result) => {
@@ -456,7 +456,7 @@ describe("CDLL.func conversion entry-point regressions", function () {
       const vals32 = Array.from({ length: 32 }, (_, i) => i + 1);
       const expected32 = vals32.reduce((sum, v) => sum + v * v, 0);
       assert.strictEqual(stack32(...vals32), expected32);
-      // BigInt truncation + boolean + _as_parameter_ on 32-arg AllInt32Entry<32>
+      // BigInt truncation + boolean + _as_parameter_ on 32-arg FrameEntry<kInt32, 32>
       assert.strictEqual(stack32(0x100000001n, ...vals32.slice(1)), expected32);
       assert.strictEqual(stack32(true, ...vals32.slice(1)), expected32);
       assert.strictEqual(stack32({ _as_parameter_: 1 }, ...vals32.slice(1)), expected32);
@@ -651,14 +651,14 @@ describe("CDLL.func conversion entry-point regressions", function () {
       }
       assert.throws(() => vdbl(1.5, d(0.5), d(1.5)), /argument 1/);
 
-      // ScalarFrameEntry: mixed numeric types (BigInt, boolean, _as_parameter_, float error, errcheck)
+      // FrameEntry<kScalar>: mixed numeric types (BigInt, boolean, _as_parameter_, float error, errcheck)
       const narrow8 = [ctypes.c_int8, ctypes.c_uint8, ctypes.c_int16, ctypes.c_uint16, ctypes.c_int8, ctypes.c_uint8, ctypes.c_int16, ctypes.c_uint16];
       const stackTypes = [...Array(8).fill(ctypes.c_int32), ...Array(8).fill(ctypes.c_double), ...narrow8, ctypes.c_float, ctypes.c_double];
       const stack26 = fixture.func("fixture_abi_narrow_mixed_stack", ctypes.c_double, stackTypes);
       const stackVals = [...Array.from({ length: 8 }, (_, i) => i - 4), ...Array.from({ length: 8 }, (_, i) => i + 0.25), -128, 255, -32768, 65535, 127, 128, 32767, 32768, -1.5, 2.25];
       const expected26 = stackVals.reduce((s, v, i) => s + v * (i + 1), 0);
       assert.strictEqual(stack26(...stackVals), expected26);
-      // BigInt + boolean + _as_parameter_ object fallback on ScalarFrameEntry
+      // BigInt + boolean + _as_parameter_ object fallback on FrameEntry<kScalar>
       const mixedSpecial = stackVals.slice();
       mixedSpecial[0] = -4n;
       mixedSpecial[5] = true;

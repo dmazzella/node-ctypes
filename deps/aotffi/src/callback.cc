@@ -9,6 +9,8 @@
 #include <mutex>
 #include <vector>
 
+#include "aotffi/detail/system_errors.h"
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -69,18 +71,7 @@ uint32_t g_next_fresh_slot = 0;
   return slot;
 }
 
-struct PreserveSystemErrors {
-#ifdef _WIN32
-  DWORD last_error = ::GetLastError();
-#endif
-  int error = errno;
-  ~PreserveSystemErrors() noexcept {
-    errno = error;
-#ifdef _WIN32
-    ::SetLastError(last_error);
-#endif
-  }
-};
+using detail::PreserveSystemErrors;
 
 void CompleteRetiredSlot(uint32_t slot) noexcept {
   const PreserveSystemErrors saved;
@@ -310,6 +301,18 @@ AOTFFI_NOINLINE uint32_t DispatchCallbackHeap(const SlotEntry* entry, CallbackFr
 }
 
 }  // namespace
+
+SlotHandle::~SlotHandle() noexcept {
+  reset();
+}
+
+SlotHandle& SlotHandle::operator=(SlotHandle&& other) noexcept {
+  if (this != &other) {
+    reset();
+    slot_ = std::exchange(other.slot_, kInvalidSlot);
+  }
+  return *this;
+}
 
 void SlotHandle::reset() noexcept {
   adopt(kInvalidSlot);

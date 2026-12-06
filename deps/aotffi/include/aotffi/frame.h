@@ -1,9 +1,13 @@
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 
 namespace aotffi {
+
+static_assert(std::endian::native == std::endian::little,
+              "aotffi call and callback frames require a little-endian target");
 
 #ifndef AOTFFI_MAX_CALLBACKS
 #define AOTFFI_MAX_CALLBACKS 4096

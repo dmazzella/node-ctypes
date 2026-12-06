@@ -118,7 +118,7 @@ function(ctypes_use_shared_ucrt target)
 endfunction()
 
 # ============================================================================
-# Standalone AOT FFI Backend (deps/aotffi -> static target aotffi::aotffi)
+# Standalone AOT backend
 # ============================================================================
 
 set(_ctypes_default_capacity 4096)
@@ -134,13 +134,12 @@ if(DEFINED AOTFFI_MAX_CALLBACKS)
     set(_ctypes_default_capacity "${AOTFFI_MAX_CALLBACKS}")
     unset(AOTFFI_MAX_CALLBACKS CACHE)
 endif()
-set(CTYPES_MAX_CALLBACKS "${_ctypes_default_capacity}" CACHE STRING "Maximum number of simultaneous AOT FFI callbacks")
+set(CTYPES_MAX_CALLBACKS "${_ctypes_default_capacity}" CACHE STRING "Maximum number of simultaneous AOT callbacks")
 set(AOTFFI_MAX_CALLBACKS "${CTYPES_MAX_CALLBACKS}")
-
 if(DEFINED FFI_ARCHITECTURE)
     set(AOTFFI_ARCHITECTURE "${FFI_ARCHITECTURE}")
 endif()
-add_subdirectory("${CMAKE_SOURCE_DIR}/deps/aotffi")
+add_subdirectory(deps/aotffi)
 
 # ============================================================================
 # node-ctypes module
@@ -152,8 +151,15 @@ execute_process(
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     OUTPUT_VARIABLE NODE_ADDON_API_DIR
     OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-file(GLOB_RECURSE SOURCE_FILES CONFIGURE_DEPENDS "src/*.cc" "src/*.h")
-add_library(${PROJECT_NAME} SHARED ${SOURCE_FILES} ${CMAKE_JS_SRC})
+add_library(${PROJECT_NAME} SHARED ${CMAKE_JS_SRC})
+target_sources(${PROJECT_NAME} PRIVATE
+    src/addon.cc src/library.cc src/module.cc
+    src/abi/call_plan.cc
+    src/call/executor.cc src/call/function.cc src/call/function_async.cc src/call/function_fast.cc
+    src/call/function_fast_pointers.cc src/call/function_fast_scalars.cc src/call/function_marshal.cc
+    src/call/signature.cc
+    src/callback/callback.cc src/callback/callback_threadsafe.cc src/callback/closure_binding.cc
+    src/types/array.cc src/types/layout.cc src/types/struct.cc src/types/types.cc)
 
 set_target_properties(${PROJECT_NAME} PROPERTIES PREFIX "" SUFFIX ".node")
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_20)
@@ -185,8 +191,8 @@ else()
         elseif(FFI_ARCH STREQUAL "aarch64")
             check_cxx_compiler_flag("-mbranch-protection=bti" CTYPES_HAS_BTI)
             if(CTYPES_HAS_BTI)
-                target_compile_options(${PROJECT_NAME} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-mbranch-protection=bti>)
-                target_link_options(${PROJECT_NAME} PRIVATE "-mbranch-protection=bti")
+                # Applies at compile and link time, before explicit toolchain/configuration flags.
+                string(PREPEND CMAKE_CXX_FLAGS "-mbranch-protection=bti ")
             endif()
         endif()
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -254,5 +260,5 @@ message(STATUS "")
 message(STATUS "=== node-ctypes ===")
 message(STATUS "  Platform: ${CMAKE_SYSTEM_NAME}")
 message(STATUS "  Architecture: ${FFI_ARCH}")
-message(STATUS "  FFI backend: aotffi (deps/aotffi static library)")
+message(STATUS "  FFI backend: aotffi")
 message(STATUS "===================")

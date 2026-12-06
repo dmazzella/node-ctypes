@@ -552,7 +552,7 @@ function findBox2DLibrary(explicitPath) {
   if (process.env.BOX2D_LIB) candidates.push(process.env.BOX2D_LIB);
 
   const bundledName = process.platform === "win32" ? "box2d.dll" : process.platform === "darwin" ? "libbox2d.dylib" : "libbox2d.so";
-  const bundledPath = fileURLToPath(new URL(`./vendor/${process.platform}-${process.arch}/${bundledName}`, import.meta.url));
+  const bundledPath = fileURLToPath(new URL(`../vendor/box2d/${process.platform}-${process.arch}/${bundledName}`, import.meta.url));
   if (existsSync(bundledPath)) candidates.push(bundledPath);
 
   const discovered = util.find_library("box2d");

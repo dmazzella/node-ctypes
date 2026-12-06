@@ -26,7 +26,7 @@ describe("JavaScript extensions to the Python-shaped API", function () {
     assert.strictEqual(ctypes.get_last_error(), old);
   });
 
-  it("Version reports node-ctypes and the linked aotffi library", function () {
+  it("Version reports node-ctypes and only the linked aotffi library", function () {
     const { Version } = ctypes;
     assert.strictEqual(Version.toString(), `${Version.major}.${Version.minor}.${Version.patch}`);
     assert.strictEqual(Version.backend, "aot");

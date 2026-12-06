@@ -9,9 +9,9 @@ import * as ck from "./cryptoki.js";
 
 if (process.argv.length > 2) throw new Error("This demo accepts no arguments and uses only the bundled SoftHSM with a temporary token");
 const filename = process.platform === "win32" ? "softhsm2.dll" : process.platform === "darwin" ? "libsofthsm2.dylib" : "libsofthsm2.so";
-const libraryPath = fileURLToPath(new URL(`./softhsm2/${process.platform}-${process.arch}/${filename}`, import.meta.url));
-const utilityPath = fileURLToPath(new URL(`./softhsm2/${process.platform}-${process.arch}/softhsm2-util${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
-const configurationPath = fileURLToPath(new URL("./softhsm2/config/softhsm2.conf", import.meta.url));
+const libraryPath = fileURLToPath(new URL(`../vendor/softhsm2/${process.platform}-${process.arch}/${filename}`, import.meta.url));
+const utilityPath = fileURLToPath(new URL(`../vendor/softhsm2/${process.platform}-${process.arch}/softhsm2-util${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
+const configurationPath = fileURLToPath(new URL("../vendor/softhsm2/config/softhsm2.conf", import.meta.url));
 
 // Keep all SoftHSM state in an isolated temporary directory.
 using cleanup = new DisposableStack();

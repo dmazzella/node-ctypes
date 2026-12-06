@@ -72,6 +72,12 @@ struct ReturnPlacement {
   uint8_t reg1 = 0;
   uint8_t hfa_count = 0;
   uint8_t hfa_elem_size = 0;
+  uint8_t alignment_shift = 0;  // Log2 dell'allineamento, nel padding del piano.
+
+  [[nodiscard]] constexpr size_t Alignment() const noexcept { return size_t{1} << alignment_shift; }
+  [[nodiscard]] constexpr bool IsIndirect() const noexcept {
+    return kind == ReturnKind::kSretGp0 || kind == ReturnKind::kSretX8;
+  }
 };
 
 struct DirectFramePlan {
@@ -173,6 +179,11 @@ struct CallbackSignature {
   [[nodiscard]] constexpr bool IsHostExecutable() const noexcept { return prepared && abi == kHostAbi; }
 };
 
+#if defined(__GNUC__) && !defined(_WIN32)
+// Il classificatore appartiene alla copia statica del consumatore.
+#pragma GCC visibility push(hidden)
+#endif
+
 [[nodiscard]] bool ClassifyCall(TypeDesc result,
                                 std::span<const TypeDesc> args,
                                 size_t named_args,
@@ -184,5 +195,9 @@ struct CallbackSignature {
                                     std::span<const TypeDesc> args,
                                     CallbackSignature& out,
                                     AbiKind abi = kHostAbi);
+
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility pop
+#endif
 
 }  // namespace aotffi

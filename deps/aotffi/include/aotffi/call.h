@@ -1,20 +1,20 @@
 #pragma once
 
 #include <algorithm>
-#include <cerrno>
 #include <cstring>
 #include <memory>
+#include <span>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 #include "aotffi/classify.h"
+#include "aotffi/detail/system_errors.h"
+
+#if defined(__GNUC__) && !defined(_WIN32)
+// Anche le copie inline emesse dal consumatore devono usare il proprio trampolino.
+#pragma GCC visibility push(hidden)
+#endif
 
 namespace aotffi {
 
@@ -229,33 +229,59 @@ inline void PopulateCallFrame(const CallSignature& sig,
   }
 }
 
+namespace detail {
+
+[[nodiscard]] inline size_t CallScratchSize(const CallSignature& sig, const void* ret) noexcept {
+  const size_t args_size = sig.stack_size + sig.indirect_copy_bytes;
+  return !ret && sig.ret.IsIndirect() ? args_size + sig.ret.size + sig.ret.Alignment() - 1 : args_size;
+}
+
+inline void CallWithScratch(const CallSignature& sig,
+                            CallFrame& frame,
+                            void* fn,
+                            void* ret,
+                            void** args,
+                            std::span<uint8_t> scratch) {
+  if (sig.ret.IsIndirect()) {
+    void* dest = ret;
+    if (!dest) [[unlikely]] {
+      // La callee deve poter scrivere il risultato anche quando il chiamante lo scarta.
+      auto tail = scratch.subspan(sig.stack_size + sig.indirect_copy_bytes);
+      dest = tail.data();
+      size_t space = tail.size();
+      if (!std::align(sig.ret.Alignment(), sig.ret.size, dest, space)) {
+        throw std::logic_error("Insufficient scratch for indirect return");
+      }
+    }
+    if (sig.ret.kind == ReturnKind::kSretGp0) {
+      frame.gp[0] = reinterpret_cast<uint64_t>(dest);
+    } else {
+      frame.indirect_ret = reinterpret_cast<uint64_t>(dest);
+    }
+  }
+  PopulateCallFrame(sig, frame, args, scratch.data(), scratch.data() + sig.stack_size, sig.indirect_copy_bytes);
+  aotffi_call(&frame, fn);
+  ExtractReturnValue(sig.ret, frame, ret, sig.abi);
+}
+
+}  // namespace detail
+
 AOTFFI_NOINLINE inline void ExecuteCallLargeScratch(const CallSignature& sig,
                                                     CallFrame& frame,
                                                     void* fn,
                                                     void* ret,
                                                     void** args) {
   const size_t align_req = std::max<size_t>(sig.max_indirect_align, 16);
-  const size_t total_scratch = sig.stack_size + sig.indirect_copy_bytes;
+  const size_t total_scratch = detail::CallScratchSize(sig, ret);
+  detail::PreserveSystemErrors errors;
   std::vector<uint8_t> heap_scratch(total_scratch + align_req, 0);
   void* p = heap_scratch.data();
   size_t space = heap_scratch.size();
   auto* const scratch_base = static_cast<uint8_t*>(std::align(align_req, total_scratch, p, space));
 
-  PopulateCallFrame(sig, frame, args, scratch_base, scratch_base + sig.stack_size, sig.indirect_copy_bytes);
-  aotffi_call(&frame, fn);
-  ExtractReturnValue(sig.ret, frame, ret, sig.abi);
-
-  const int saved_errno = errno;
-#ifdef _WIN32
-  const DWORD saved_gle = ::GetLastError();
-#endif
-  {
-    auto to_free = std::move(heap_scratch);
-  }
-#ifdef _WIN32
-  ::SetLastError(saved_gle);
-#endif
-  errno = saved_errno;
+  errors.Restore();
+  detail::CallWithScratch(sig, frame, fn, ret, args, {scratch_base, total_scratch});
+  errors.Capture();
 }
 
 inline void ExecuteCall(const CallSignature& sig, void* fn, void* ret, void** args) {
@@ -280,23 +306,15 @@ inline void ExecuteCall(const CallSignature& sig, void* fn, void* ret, void** ar
     std::memset(frame.ret_fp[0], 0, 16);
   }
 
-  if (sig.ret.kind == ReturnKind::kSretGp0) {
-    frame.gp[0] = reinterpret_cast<uint64_t>(ret);
-  } else if (sig.ret.kind == ReturnKind::kSretX8) {
-    frame.indirect_ret = reinterpret_cast<uint64_t>(ret);
-  }
-
   static constexpr size_t kInlineScratchBytes = 1024;
-  const size_t total_scratch = sig.stack_size + sig.indirect_copy_bytes;
+  const size_t total_scratch = detail::CallScratchSize(sig, ret);
   if (total_scratch > kInlineScratchBytes) [[unlikely]] {
     ExecuteCallLargeScratch(sig, frame, fn, ret, args);
     return;
   }
 
   alignas(16) uint8_t inline_scratch[kInlineScratchBytes];
-  PopulateCallFrame(sig, frame, args, inline_scratch, inline_scratch + sig.stack_size, sig.indirect_copy_bytes);
-  aotffi_call(&frame, fn);
-  ExtractReturnValue(sig.ret, frame, ret, sig.abi);
+  detail::CallWithScratch(sig, frame, fn, ret, args, inline_scratch);
 }
 
 AOTFFI_ALWAYS_INLINE void InitDirectFrame(const CallSignature& sig, DirectCallFrame& df) noexcept {
@@ -377,3 +395,7 @@ struct DirectFrameInvoker {
 };
 
 }  // namespace aotffi
+
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility pop
+#endif

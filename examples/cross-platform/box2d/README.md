@@ -6,7 +6,7 @@ title: Box2D v3 physics
 
 A cross-platform C11 FFI binding for [Box2D v3](https://box2d.org/) (`3.x`) built with `node-ctypes`, showing by-value C structs (`b2WorldId`, `b2BodyId`, `b2ShapeId`, `b2Transform`, `b2Vec2`, `b2Rot`, `b2RayResult`, `b2Polygon`), default struct constructors (`b2DefaultWorldDef`, `b2DefaultBodyDef`, `b2DefaultShapeDef`), physics step event buffers (`b2World_GetContactEvents`), raycast & AABB overlap `CFUNCTYPE` callbacks receiving structs by value, and high-frequency transform reads.
 
-**Platforms:** Prebuilt portable binaries included (`darwin-arm64`, `linux-x64`, `linux-arm64`, `win32-x64`, `win32-arm64` — zero system installs required): [darwin-arm64/BUILD.md](vendor/darwin-arm64/BUILD.md), [linux-x64/BUILD.md](vendor/linux-x64/BUILD.md), [linux-arm64/BUILD.md](vendor/linux-arm64/BUILD.md), [win32-x64/BUILD.md](vendor/win32-x64/BUILD.md), [win32-arm64/BUILD.md](vendor/win32-arm64/BUILD.md) · **Libraries:** [box2d.js](box2d.js), [raylib.js](raylib.js) · **Overrides:** set `BOX2D_LIB` / `RAYLIB_LIB` or place custom builds under `vendor/<platform>-<arch>/`
+**Platforms:** Prebuilt portable binaries included (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64`, `win32-arm64` — zero system installs required) under `../vendor/box2d/` and `../vendor/raylib/`: Box2D ([darwin-arm64](../vendor/box2d/darwin-arm64/BUILD.md), [darwin-x64](../vendor/box2d/darwin-x64/BUILD.md), [linux-x64](../vendor/box2d/linux-x64/BUILD.md), [linux-arm64](../vendor/box2d/linux-arm64/BUILD.md), [win32-x64](../vendor/box2d/win32-x64/BUILD.md), [win32-arm64](../vendor/box2d/win32-arm64/BUILD.md)) & raylib ([darwin-arm64](../vendor/raylib/darwin-arm64/BUILD.md), [darwin-x64](../vendor/raylib/darwin-x64/BUILD.md), [linux-x64](../vendor/raylib/linux-x64/BUILD.md), [linux-arm64](../vendor/raylib/linux-arm64/BUILD.md), [win32-x64](../vendor/raylib/win32-x64/BUILD.md), [win32-arm64](../vendor/raylib/win32-arm64/BUILD.md)) · **Libraries:** [box2d.js](box2d.js), [raylib.js](raylib.js) · **Overrides:** set `BOX2D_LIB` / `RAYLIB_LIB` or place custom builds under `../vendor/{box2d,raylib}/<platform>-<arch>/`
 
 ## Run
 
@@ -32,7 +32,7 @@ node examples/cross-platform/box2d/demo_box2d_web.js
 Dual-library FFI showcase: Box2D's `b2World_Draw()` C callbacks call directly into **raylib** (`libraylib`) C drawing functions (`DrawTriangle`, `DrawCircleV`, `DrawLineEx`, `DrawRectangleLinesEx`, `DrawText`) at 60fps in one Node.js process:
 
 ```bash
-# Runs out of the box with bundled vendor/<platform>-<arch>/ binaries
+# Runs out of the box with bundled ../vendor/{box2d,raylib}/<platform>-<arch>/ binaries
 node examples/cross-platform/box2d/demo_box2d_raylib.js
 ```
 

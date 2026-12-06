@@ -19,6 +19,7 @@
 #endif
 
     .text
+    HIDDEN(aotffi_cb_dispatch)
 
 // ----------------------------------------------------------------------------
 // void aotffi_call(CallFrame* frame /* rdi */, void* fn /* rsi */)
@@ -179,6 +180,8 @@ aotffi_cb_entry:
     je      .Lcb_ret_fp64
     cmpl    $5, %eax
     je      .Lcb_ret_x87
+    xorl    %eax, %eax
+    xorps   %xmm0, %xmm0
     jmp     .Lcb_done
 
 .Lcb_ret_gp64:

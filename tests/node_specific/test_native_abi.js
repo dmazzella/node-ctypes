@@ -13,7 +13,7 @@ describe("native ABI across Node callback and async modes", { skip: !existsSync(
   });
   after(() => lib.close());
 
-  it("mixed and homogeneous exact signatures agree with asynchronous libffi calls", async function () {
+  it("mixed and homogeneous exact signatures agree across sync and async calls", async function () {
     const mixed = lib.func("fixture_exact_mixed", c.c_double, [c.c_int32, c.c_double, c.c_float, c.c_int32]);
     assert.equal(mixed(-7, 1.5, 2.25, 8), 10.75);
     assert.equal(await mixed.callAsync(-7, 1.5, 2.25, 8), 10.75);
@@ -24,7 +24,7 @@ describe("native ABI across Node callback and async modes", { skip: !existsSync(
     assert.equal(await wide.callAsync(...values), expected);
   });
 
-  it("non-whitelisted mixed integer signatures use the safe libffi path", async function () {
+  it("handles mixed integer signatures without a fixed invoker", async function () {
     const fn = lib.func("fixture_exact_fallback", c.c_int32, [c.c_int16, c.c_int32, c.c_uint64]);
     assert.equal(fn(-7, 8, 9n), 10);
     assert.equal(await fn.callAsync(-7, 8, 9n), 10);

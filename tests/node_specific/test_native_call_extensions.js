@@ -14,6 +14,7 @@
  */
 
 import assert from "node:assert";
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { before, after, describe, it } from "node:test";
@@ -133,6 +134,261 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
   });
 
   describe("plain-object structure arguments", function () {
+    function rawNumericRecord(library, position = "position") {
+      const { StructType, CType } = ctypes;
+      const pair = new StructType().addField("first", CType.DOUBLE).addField("second", CType.DOUBLE);
+      const record = new StructType().addField("weight", CType.FLOAT).addField(position, pair);
+      return { record, echo: library.func("fixture_numeric_record_echo", record, [record]) };
+    }
+
+    it("raw numeric records read getters once in order and isolate reentrant writes", function () {
+      const raw = new ctypes.Library(FIXTURE);
+      try {
+        const { echo } = rawNumericRecord(raw);
+        const trace = [];
+        const result = echo.call({
+          get _buffer() {
+            trace.push("_buffer");
+          },
+          get weight() {
+            trace.push("weight");
+            return -0;
+          },
+          get position() {
+            trace.push("position");
+            return {
+              get first() {
+                trace.push("first");
+                return 17n;
+              },
+              get second() {
+                trace.push("second");
+                assert.deepStrictEqual(echo.call({ weight: 99, position: { first: 7, second: 5 } }), { weight: 99, position: { first: 7, second: 5 } });
+                return true;
+              },
+            };
+          },
+        });
+        assert.deepStrictEqual(trace, ["_buffer", "weight", "position", "first", "second"]);
+        assert.deepStrictEqual(result, { weight: -0, position: { first: 17, second: 1 } });
+        const memory = new Float64Array([321, Infinity, NaN, 123]);
+        const view = new DataView(memory.buffer, 8, 16);
+        assert.deepStrictEqual(echo.call({ position: view }), { weight: 0, position: { first: Infinity, second: NaN } });
+        const whole = Buffer.alloc(24);
+        whole.writeFloatLE(7, 0);
+        whole.writeDoubleLE(-4, 8);
+        let accesses = 0;
+        const fromView = echo.call({
+          get _buffer() {
+            accesses++;
+            return new DataView(whole.buffer, whole.byteOffset, whole.length);
+          },
+          get weight() {
+            throw new Error("packed input must not read fields");
+          },
+        });
+        assert.strictEqual(accesses, 1);
+        assert.deepStrictEqual(fromView, { weight: 7, position: { first: -4, second: 0 } });
+        assert.throws(() => echo.call({ position: new Uint8Array(15) }), /argument 1: TypeError: Field position requires exactly 16 bytes, got 15/);
+        memory.buffer.transfer();
+        assert.throws(() => echo.call({ position: view }), /detached|bounds/i);
+        assert.throws(
+          () =>
+            echo.call({
+              weight: 1n << 2048n,
+              get position() {
+                throw new Error("read out of order");
+              },
+            }),
+          /int too large to convert to float/,
+        );
+        assert.deepStrictEqual(echo.call({}), { weight: 0, position: { first: 0, second: 0 } });
+        assert.deepStrictEqual(result, { weight: -0, position: { first: 17, second: 1 } });
+      } finally {
+        raw.close();
+      }
+    });
+
+    it("raw numeric results materialize NaN payloads like StructType.read", function () {
+      const raw = new ctypes.Library(FIXTURE);
+      try {
+        const { record, echo } = rawNumericRecord(raw);
+        const bytes = Buffer.alloc(record.getSize());
+        for (const [weight, first] of [
+          [0xffc12345, 0n],
+          [0, 0xfff8000012345678n],
+        ]) {
+          bytes.writeUInt32LE(weight);
+          bytes.writeBigUInt64LE(first, 8);
+          assert.deepStrictEqual(record.create(echo.call(bytes))._buffer, record.create(record.read(bytes))._buffer);
+        }
+      } finally {
+        raw.close();
+      }
+    });
+
+    it("snapshots multiple by-value records in order, including reentry and partial conversion", function () {
+      const raw = new ctypes.Library(FIXTURE);
+      try {
+        const { record } = rawNumericRecord(raw);
+        const { CType, StructType } = ctypes;
+        const pair = new StructType().addField("first", CType.DOUBLE).addField("second", CType.DOUBLE);
+        const blend = raw.func("fixture_record_blend", CType.DOUBLE, [CType.DOUBLE, record, CType.DOUBLE, pair]);
+        const left = { weight: 1, position: { first: 2, second: 3 } };
+        let reads = 0;
+        const right = {
+          get first() {
+            ++reads;
+            left.weight = 99;
+            assert.strictEqual(blend.call(1, { weight: 10 }, 3, { first: 5 }), 26);
+            return 4;
+          },
+          second: 5,
+        };
+        assert.strictEqual(blend.call(7, left, 2, right), 49);
+        assert.strictEqual(reads, 1);
+        const bytes = pair.create({ first: 4, second: 5 })._buffer;
+        const log = [];
+        const late = {};
+        const changing = {
+          weight: 1,
+          get position() {
+            log.push("left");
+            Object.defineProperty(late, "_buffer", {
+              get() {
+                log.push("right");
+                return bytes;
+              },
+            });
+            return { first: 2, second: 3 };
+          },
+        };
+        assert.strictEqual(blend.call(7, changing, 2, late), 49);
+        assert.deepStrictEqual(log, ["left", "right"]);
+        const opaque = new Proxy(
+          { first: 4, second: 5 },
+          {
+            has() {
+              throw new Error("unexpected has");
+            },
+            getPrototypeOf() {
+              throw new Error("unexpected prototype probe");
+            },
+          },
+        );
+        for (const scale of [2, 2n]) assert.strictEqual(blend.call(7, { weight: 1, position: { first: 2, second: 3 } }, scale, opaque), 49);
+        assert.strictEqual(blend.call(5, {}, 1, {}), 5);
+        const cause = new TypeError("last record");
+        let failures = 0;
+        assert.throws(
+          () =>
+            blend.call(7, left, 2, {
+              get first() {
+                ++failures;
+                throw cause;
+              },
+            }),
+          (e) => e instanceof ArgumentError && e.cause === cause && e.message === "argument 4: TypeError: last record",
+        );
+        assert.strictEqual(failures, 1);
+        assert.throws(
+          () =>
+            blend.call(7, left, Symbol(), {
+              get first() {
+                throw new Error("read too early");
+              },
+            }),
+          /argument 3:/,
+        );
+      } finally {
+        raw.close();
+      }
+    });
+
+    it("round-trips literal field names and does not retry a throwing getter", function () {
+      const raw = new ctypes.Library(FIXTURE);
+      try {
+        const key = 'axes["01"]\\\n',
+          { echo } = rawNumericRecord(raw, key);
+        const arg = { weight: 1, [key]: { first: 3, second: 5 } };
+        assert.deepStrictEqual(echo.call(arg), arg);
+        let reads = 0;
+        Object.defineProperty(arg, key, {
+          get() {
+            ++reads;
+            throw new Error("record getter failed");
+          },
+        });
+        assert.throws(() => echo.call(arg), /record getter failed/);
+        assert.strictEqual(reads, 1);
+      } finally {
+        raw.close();
+      }
+    });
+
+    it("calls numeric records when the host forbids compiling strings", function () {
+      execFileSync(
+        process.execPath,
+        [
+          "--disallow-code-generation-from-strings",
+          "--input-type=module",
+          "-e",
+          `
+        import assert from "node:assert/strict";
+        import { Library, StructType, CType } from "node-ctypes";
+        const raw = new Library(process.argv[1]);
+        try {
+          const pair = new StructType().addField("x", CType.DOUBLE).addField("y", CType.DOUBLE);
+          const rec = new StructType().addField("w", CType.FLOAT).addField("p", pair);
+          const echo = raw.func("fixture_numeric_record_echo", rec, [rec]);
+          const arg = { w: 1.5, p: { x: 2, y: -3 } };
+          assert.deepEqual(echo.call(arg), arg);
+          const blend = raw.func("fixture_record_blend", CType.DOUBLE, [CType.DOUBLE, rec, CType.DOUBLE, pair]);
+          assert.equal(blend.call(1, arg, 2, { x: 3, y: 1 }), 7.5);
+        } finally { raw.close(); }
+      `,
+          FIXTURE,
+        ],
+        { cwd: import.meta.dirname },
+      );
+    });
+
+    it("raw numeric record returns preserve inherited setters and independent async objects", async function () {
+      const raw = new ctypes.Library(FIXTURE);
+      const name = "fixtureNumericPair";
+      try {
+        const { echo } = rawNumericRecord(raw, name);
+        const a = { weight: 1, [name]: { first: 2, second: 3 } },
+          b = { weight: 4, [name]: { first: 5, second: 6 } };
+        const callbacks = [];
+        const old = echo.call(a);
+        Object.defineProperty(Object.prototype, name, {
+          configurable: true,
+          set(pair) {
+            callbacks.push(pair);
+            Object.defineProperty(this, name, { value: pair, writable: true, configurable: true, enumerable: true });
+          },
+        });
+        let current;
+        try {
+          current = echo.call(b);
+        } finally {
+          delete Object.prototype[name];
+        }
+        assert.deepStrictEqual(callbacks, [b[name]]);
+        assert.deepStrictEqual(current, b);
+        const [left, right] = await Promise.all([echo.callAsync(a), echo.callAsync(b)]);
+        assert.deepStrictEqual(left, a);
+        assert.deepStrictEqual(right, b);
+        assert.strictEqual(Object.getPrototypeOf(left[name]), Object.prototype);
+        left[name].first = 88;
+        assert.deepStrictEqual(old, a);
+        assert.deepStrictEqual(current, b);
+      } finally {
+        raw.close();
+      }
+    });
+
     for (const [name, bind] of [
       ["CDLL.func", (Point) => lib.func("fixture_point_sum", c_int32, [Point])],
       [

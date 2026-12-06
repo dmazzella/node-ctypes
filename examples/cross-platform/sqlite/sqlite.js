@@ -59,7 +59,7 @@ function loadSqlite() {
   if (process.env.SQLITE3_LIB) candidates.push(process.env.SQLITE3_LIB);
 
   const bundledName = process.platform === "win32" ? "sqlite3.dll" : process.platform === "darwin" ? "libsqlite3.dylib" : "libsqlite3.so";
-  const bundledPath = fileURLToPath(new URL(`./vendor/${process.platform}-${process.arch}/${bundledName}`, import.meta.url));
+  const bundledPath = fileURLToPath(new URL(`../vendor/sqlite/${process.platform}-${process.arch}/${bundledName}`, import.meta.url));
   if (existsSync(bundledPath)) candidates.push(bundledPath);
 
   const found = util.find_library("sqlite3");
@@ -464,7 +464,7 @@ export class Database {
 
     const rc = lib.sqlite3_create_function_v2(db, name, nargs, flags, null, xFunc, NULL_XFUNC, NULL_XFINAL, null);
     this.#check(rc);
-    // Retain the callback wrapper so V8 does not collect the libffi closure while registered.
+    // Keep the callback wrapper alive while SQLite holds its address.
     this.#callbacks.set(`fn:${name}:${nargs}`, xFunc);
   }
 

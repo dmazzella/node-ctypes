@@ -5,7 +5,7 @@ import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import v8 from "node:v8";
 import vm from "node:vm";
 import * as c from "node-ctypes";
-import { activeArgumentOwners, activeOwnerStack } from "../../lib/core/parameters.js";
+import { activeArgumentOwners, activeOwnerStack } from "../../lib/protocol/parameters.js";
 import { FIXTURE, LIBC } from "../cpython_parity/_support.js";
 
 v8.setFlagsFromString("--expose-gc");

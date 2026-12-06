@@ -401,9 +401,21 @@ describe("Native callback ABI", { skip: !existsSync(fixture) && "native fixture 
         const Aligned16Int = c.struct({ x: c.c_int32 }, { align: 16 });
         const Aligned16Union = c.union({ a: c.c_double, b: c.c_double }, { align: 16 });
 
-        const cbD = make((tag, v) => tag * 100 + v.d, c.c_double, [c.c_int32, Aligned16Double]);
+        let doubleSnapshot;
+        const cbD = make(
+          (tag, v) => {
+            doubleSnapshot = v;
+            return tag * 100 + v.d;
+          },
+          c.c_double,
+          [c.c_int32, Aligned16Double],
+        );
         const callD = caller("fixture_aligned16_double_callback", c.c_double, [c.c_int32, c.c_double]);
         assert.equal(safe ? await callD.callAsync(cbD, 37, 2.5) : callD(cbD, 37, 2.5), 3702.5);
+        if (process.arch === "x64" && process.platform !== "win32") {
+          // The trailing NO_CLASS eightbyte was never passed in a register.
+          assert.deepEqual([...doubleSnapshot._buffer.subarray(8)], Array(8).fill(0));
+        }
 
         const cbI = make((tag, v) => BigInt(tag) * 1000n + BigInt(v.x), c.c_int64, [c.c_int32, Aligned16Int]);
         const callI = caller("fixture_aligned16_int_callback", c.c_int64, [c.c_int32, c.c_int32]);

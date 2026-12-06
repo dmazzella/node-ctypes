@@ -646,7 +646,8 @@ void TestPlans() {
 void TestLifetime() {
   test::BeginCase("weak-owner-expires");
   CallbackSignature sig;
-  AOTFFI_CHECK(ClassifyCallback(K::kDouble, {}, sig));
+  const TypeDesc fp_input{K::kDouble};
+  AOTFFI_CHECK(ClassifyCallback(K::kDouble, {&fp_input, 1}, sig));
   SlotHandle h;
   void* code = nullptr;
   AOTFFI_CHECK(AllocateCallbackSlot(h, code));
@@ -661,10 +662,10 @@ void TestLifetime() {
                                         .context = &calls,
                                         .weak_owner = owner,
                                         .require_weak_lock = true}));
-  auto fp = reinterpret_cast<double (*)()>(code);
-  AOTFFI_CHECK(fp() == 3.25 && calls == 1);
+  auto fp = reinterpret_cast<double (*)(double)>(code);
+  AOTFFI_CHECK(fp(19.75) == 3.25 && calls == 1);
   owner.reset();
-  AOTFFI_CHECK(fp() == 0.0 && calls == 1);
+  AOTFFI_CHECK(fp(19.75) == 0.0 && calls == 1);
   h.reset();
 
   test::BeginCase("reentrant-caller");

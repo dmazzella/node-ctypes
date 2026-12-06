@@ -15,7 +15,7 @@ import v8 from "node:v8";
 import vm from "node:vm";
 import { Worker } from "node:worker_threads";
 import * as c from "node-ctypes";
-import { findNativeModule } from "../../lib/core/native-module.js";
+import { findNativeModule } from "../../lib/native/loader.js";
 
 const ROOT = path.resolve(import.meta.dirname, "..", "..");
 const FIXTURE = path.join(ROOT, "build", "fixture", `ctypes_test_fixture${process.platform === "win32" ? ".dll" : process.platform === "darwin" ? ".dylib" : ".so"}`);

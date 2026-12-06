@@ -6,14 +6,14 @@
 #include <delayimp.h>
 #endif
 
-#include "array.h"
-#include "callback.h"
-#include "executor.h"
-#include "foreign_fault.h"
-#include "function.h"
+#include "call/executor.h"
+#include "call/function.h"
+#include "callback/callback.h"
 #include "library.h"
-#include "struct.h"
-#include "types.h"
+#include "runtime/foreign_fault.h"
+#include "types/array.h"
+#include "types/struct.h"
+#include "types/types.h"
 #include "version.h"
 
 namespace ctypes {
@@ -178,6 +178,7 @@ CTypesAddon::CTypesAddon(Napi::Env env, Napi::Object exports) {
       InstanceMethod("getCapturedErrno", &CTypesAddon::GetCapturedErrno),
       InstanceMethod("setCapturedErrno", &CTypesAddon::SetCapturedErrno),
       InstanceMethod("setArgumentError", &CTypesAddon::SetArgumentError),
+      InstanceMethod("setNumericRecordFactory", &CTypesAddon::SetNumericRecordFactory),
       InstanceMethod("setEntryExtrasConverter", &CTypesAddon::SetEntryExtrasConverter),
       InstanceMethod("checkArgument", &CTypesAddon::CheckArgument),
 
@@ -903,6 +904,14 @@ Napi::Value CTypesAddon::SetArgumentError(const Napi::CallbackInfo& info) {
   if (info.Length() >= 1 && info[0].IsFunction()) {
     argument_error_ctor = Napi::Persistent(info[0].As<Napi::Function>());
   }
+  return info.Env().Undefined();
+}
+
+Napi::Value CTypesAddon::SetNumericRecordFactory(const Napi::CallbackInfo& info) {
+  if (info.Length() != 1 || !info[0].IsFunction()) {
+    throw Napi::TypeError::New(info.Env(), "setNumericRecordFactory requires a function");
+  }
+  numeric_record_factory = Napi::Persistent(info[0].As<Napi::Function>());
   return info.Env().Undefined();
 }
 

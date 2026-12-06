@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import * as c from "node-ctypes";
-import { _toNativeType } from "../../lib/core/types.js";
+import { _toNativeType } from "../../lib/call/native-types.js";
 
 const fixture = path.join(import.meta.dirname, "../../build/fixture", `ctypes_test_fixture${process.platform === "win32" ? ".dll" : process.platform === "darwin" ? ".dylib" : ".so"}`);
 const finalized = /finalized|finalised|frozen/i;
@@ -220,7 +220,7 @@ describe("finalized ABI descriptors in prepared calls", { skip: !existsSync(fixt
   });
   after(() => lib.close());
 
-  it("function arguments keep a stable CIF and call plan after rejected mutations", async function () {
+  it("function arguments keep a stable call plan after rejected mutations", async function () {
     const type = point();
     const fn = lib._lib.func("fixture_point_sum", c.CType.INT32, [type]);
     cannotGrow(type);
@@ -277,7 +277,7 @@ describe("finalized ABI descriptors in prepared calls", { skip: !existsSync(fixt
     });
   }
 
-  it("variadic CIF cache entries retain immutable aggregate descriptors", function () {
+  it("variadic call plan cache entries retain immutable aggregate descriptors", function () {
     const type = point();
     const fn = lib._lib.func("fixture_point_sum_extra", c.CType.INT32, [type, c.CType.INT32]);
     cannotGrow(type);

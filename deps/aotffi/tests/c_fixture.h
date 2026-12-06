@@ -67,6 +67,15 @@ struct AotTestPoint {
   int32_t y;
 };
 
+#if defined(_MSC_VER)
+typedef __declspec(align(64)) struct {
+#else
+typedef struct __attribute__((aligned(64))) {
+#endif
+  uint64_t words[256];
+} AotTestAlignedResult;
+AotTestAlignedResult aot_c_aligned_result(uint32_t observed[2]);
+
 struct AotTestMixed16 {
   int32_t tag;
   double value;

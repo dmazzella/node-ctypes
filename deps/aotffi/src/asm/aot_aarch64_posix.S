@@ -19,6 +19,7 @@
 #endif
 
     .text
+    HIDDEN(aotffi_cb_dispatch)
 
 // ----------------------------------------------------------------------------
 // void aotffi_call(CallFrame* frame /* x0 */, void* fn /* x1 */)
@@ -153,6 +154,8 @@ aotffi_cb_entry:
     b.eq    .Lcb_ret_fp64
     cmp     w0, #4
     b.eq    .Lcb_ret_fp128
+    mov     x0, xzr
+    movi    v0.2d, #0
     b       .Lcb_done
 
 .Lcb_ret_gp64:
@@ -205,6 +208,10 @@ SYM(aotffi_cb_table):
     .asciz  "GNU"
     .word   0xc0000000              // GNU_PROPERTY_AARCH64_FEATURE_1_AND
     .word   4
+#if defined(__ARM_FEATURE_GCS_DEFAULT) && __ARM_FEATURE_GCS_DEFAULT == 1
+    .word   5                       // BTI | GCS
+#else
     .word   1                       // BTI
+#endif
     .p2align 3
 #endif

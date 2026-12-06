@@ -331,6 +331,7 @@ bool ClassifyReturn(const TypeDesc& result, AbiKind abi, ReturnPlacement& out, s
     return true;
   }
 
+  out.alignment_shift = static_cast<uint8_t>(std::countr_zero(DescAlignment(result, abi)));
   if (!IsAggregateDesc(result)) {
     out.scalar_type = result.type;
     out.size = TypeSize(result.type, abi);
@@ -823,6 +824,15 @@ bool ClassifyCall(TypeDesc result,
   }
   if (is_variadic ? (named_args > args.size()) : (named_args != args.size())) {
     return false;
+  }
+  if (is_variadic) {
+    for (const auto& arg : args.subspan(named_args)) {
+      // Il chiamante fornisce i byte già promossi; i campi degli aggregati non subiscono promozioni.
+      if (arg.type == TypeKind::kFloat ||
+          (IsIntegralType(arg.type) && TypeSize(arg.type, abi) < TypeSize(TypeKind::kInt32, abi))) {
+        return false;
+      }
+    }
   }
   out.abi = abi;
   size_t total_arg_bytes = 0;

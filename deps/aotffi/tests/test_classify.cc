@@ -206,7 +206,7 @@ void TestArm64Variants() {
   s_hfa->AddArrayField(arr_f4);
   s_hfa->Finalize();
 
-  TypeDesc apple_args[11];
+  std::array<TypeDesc, 11> apple_args;
   for (int i = 0; i < 8; ++i) {
     apple_args[i] = {.type = TypeKind::kDouble};
   }
@@ -220,7 +220,10 @@ void TestArm64Variants() {
   AOTFFI_CHECK(sig_apple_fixed.args[9].stack_offset == 4);
 
   CallSignature sig_apple_var;
-  AOTFFI_CHECK(ClassifyCall({.type = TypeKind::kVoid}, apple_args, 8, true, sig_apple_var, AbiKind::kAppleArm64));
+  auto promoted = apple_args;
+  promoted[8] = {TypeKind::kDouble};
+  promoted[10] = {TypeKind::kInt32};
+  AOTFFI_CHECK(ClassifyCall({.type = TypeKind::kVoid}, promoted, 8, true, sig_apple_var, AbiKind::kAppleArm64));
   AOTFFI_CHECK(sig_apple_var.args[8].stack_offset == 0);
   AOTFFI_CHECK(sig_apple_var.args[9].stack_offset == 8);
   AOTFFI_CHECK(sig_apple_var.args[10].stack_offset == 24);
@@ -547,6 +550,24 @@ void TestTargetIntegerWords() {
   }
 }
 
+void TestVariadicPromotions() {
+  using K = TypeKind;
+  for (const auto abi :
+       {AbiKind::kWin64, AbiKind::kSysV, AbiKind::kLinuxArm64, AbiKind::kAppleArm64, AbiKind::kWinArm64}) {
+    CallSignature sig;
+    for (const auto type : {K::kFloat, K::kInt8, K::kUint8, K::kInt16, K::kUint16, K::kBool, K::kChar, K::kWChar}) {
+      const TypeDesc args[]{{K::kInt32}, {type}};
+      AOTFFI_CHECK(ClassifyCall({K::kVoid}, args, 2, true, sig, abi));
+      const bool already_promoted = type == K::kWChar && !IsWindowsAbi(abi);
+      AOTFFI_CHECK(ClassifyCall({K::kVoid}, args, 1, true, sig, abi) == already_promoted);
+      AOTFFI_CHECK(sig.prepared == already_promoted);
+      AOTFFI_CHECK(ClassifyCall({K::kVoid}, args, 2, false, sig, abi));
+    }
+    const TypeDesc valid[]{{K::kFloat}, {K::kInt32}, {K::kUint32}, {K::kDouble}, {K::kLongDouble}};
+    AOTFFI_CHECK(ClassifyCall({K::kInt16}, valid, 1, true, sig, abi));
+  }
+}
+
 void TestLayoutRejectionAndReuse() {
   using K = TypeKind;
   constexpr auto invalid_abi = static_cast<AbiKind>(255);
@@ -745,6 +766,7 @@ constexpr test::Group groups[] = {
   {"arm64", TestArm64Variants},
   {"data-model-and-layout", TestCrossAbiDataModelAndLayoutFreeze},
   {"validation", TestValidationGuards},
+  {"variadic-promotions", TestVariadicPromotions},
   {"integer-words", TestTargetIntegerWords},
   {"layout-rejection", TestLayoutRejectionAndReuse},
   {"signature-limits", TestSignatureLimits},

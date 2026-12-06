@@ -137,21 +137,20 @@ export type FFIType = AnyType | StructureClass | PointerTypeDef | ArrayTypeDef |
  * ```javascript
  * import { Version } from 'node-ctypes';
  * console.log(Version.toString());  // node-ctypes package version
- * console.log(Version.aotffi);      // linked aotffi library version
+ * console.log(Version.aotffi);      // linked aotffi version
  * ```
  *
  * @category Library Loading
  */
-export class Version {
-  static get major(): number;
-  static get minor(): number;
-  static get patch(): number;
-  /** Native FFI backend identifier (`"aot"`). */
-  static get backend(): string;
-  /** Version of the linked aotffi library, in `major.minor.patch` format. */
-  static get aotffi(): string;
-  static toString(): string;
-}
+export type Version = {
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+  readonly backend: "aot";
+  readonly aotffi: string;
+  toString(): string;
+};
+export const Version: Version;
 
 /**
  * Low-level native library handle.
@@ -534,7 +533,7 @@ export interface LibraryOptions {
 
   /**
    * If true, each call through this library snapshots `GetLastError()`
-   * immediately after `ffi_call` returns, so subsequent JS code cannot
+   * immediately after the native call returns, so subsequent JS code cannot
    * clobber it before the user reads it via {@link CDLL.get_last_error}.
    *
    * Python ctypes parity: `use_last_error=True` on CDLL/WinDLL.
@@ -543,7 +542,7 @@ export interface LibraryOptions {
 
   /**
    * If true, each call through this library snapshots `errno` immediately
-   * after `ffi_call` returns. Read back via {@link CDLL.get_errno}.
+   * after the native call returns. Read back via {@link CDLL.get_errno}.
    *
    * Python ctypes parity: `use_errno=True` on CDLL.
    */

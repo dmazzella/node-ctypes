@@ -3,6 +3,9 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
@@ -30,6 +33,22 @@ double aot_c_mixed_scalars(int32_t a, float b, int64_t c, double d, const char* 
 
 long double aot_c_longdouble_mad(long double a, long double b, int32_t c) {
   return a * b + (long double)c;
+}
+
+AotTestAlignedResult aot_c_aligned_result(uint32_t observed[2]) {
+  AotTestAlignedResult out;
+#ifdef _WIN32
+  observed[1] = GetLastError();
+#endif
+  observed[0] = (uint32_t)errno;
+  for (size_t i = 0; i < sizeof(out.words) / sizeof(out.words[0]); ++i) {
+    out.words[i] = i + observed[0];
+  }
+  errno = ERANGE;
+#ifdef _WIN32
+  SetLastError(73);
+#endif
+  return out;
 }
 
 struct AotLocalAlign16 {

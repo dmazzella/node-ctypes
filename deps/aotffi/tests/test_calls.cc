@@ -635,11 +635,38 @@ void CheckAliasedValueCopies(const char* name, T (*fn)(T, T, uint8_t*, AotVisitC
   T out{};
   ExecuteCall(sig, reinterpret_cast<void*>(fn), &out, args);
   AOTFFI_CHECK(std::ranges::equal(source.b, reference.b) && std::ranges::equal(out.b, expected.b));
+  (void)fn(reference, reference, reference.b, visit);
+  ExecuteCall(sig, reinterpret_cast<void*>(fn), nullptr, args);
+  AOTFFI_CHECK(std::ranges::equal(source.b, reference.b));
 }
 
 void TestAliasedValueCopies() {
   CheckAliasedValueCopies("33-bytes", &aot_c_visit_pair33);
   CheckAliasedValueCopies("4097-bytes", &aot_c_visit_pair4097);
+}
+
+void TestDiscardedAlignedResult() {
+  using K = TypeKind;
+  StructLayout layout;
+  layout.AddArrayField(std::make_shared<ArrayLayout>(K::kUint64, 256));
+  layout.SetMinimumAlignment(alignof(AotTestAlignedResult));
+  CallSignature sig;
+  const TypeDesc arg{K::kPointer};
+  AOTFFI_CHECK(ClassifyCall({K::kStruct, &layout}, {&arg, 1}, 1, false, sig));
+  AOTFFI_CHECK(sig.ret.IsIndirect() && sig.ret.Alignment() == alignof(AotTestAlignedResult));
+  std::array<uint32_t, 2> observed{};
+  auto* p = observed.data();
+  void* args[]{&p};
+  errno = EDOM;
+#ifdef _WIN32
+  SetLastError(29);
+#endif
+  ExecuteCall(sig, reinterpret_cast<void*>(&aot_c_aligned_result), nullptr, args);
+#ifdef _WIN32
+  const auto last = GetLastError();
+  AOTFFI_CHECK(last == 73 && observed[1] == 29);
+#endif
+  AOTFFI_CHECK(errno == ERANGE && observed[0] == EDOM);
 }
 
 template <size_t... I>
@@ -682,6 +709,7 @@ constexpr test::Group groups[] = {
   {"aggregate-regressions", TestAggregatesAndRegressionFixtures},
   {"variadic-float-prefix", TestVariadicFloatPrefix},
   {"aliased-value-copies", TestAliasedValueCopies},
+  {"discarded-aligned-result", TestDiscardedAlignedResult},
   {"variadic-long-double", TestVariadicLongDouble},
 };
 

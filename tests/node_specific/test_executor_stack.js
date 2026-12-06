@@ -1,6 +1,6 @@
 /**
- * A large structure passed by value is copied by libffi onto the stack of the
- * thread that makes the call: Executor threads have an explicit 8 MiB stack
+ * A large structure passed by value may need space on the calling thread's
+ * stack. Executor threads have an explicit 8 MiB stack
  * (the default std::thread stack is 128 KiB on musl), as do the libuv pool
  * threads used by callAsync.
  */

@@ -45,12 +45,22 @@ convention.
 
 Requires Node.js >= 24, CMake >= 3.15 (>= 3.26 on Windows ARM64), and a C++20 compiler, standard library
 and platform assembler (MSVC `ml64`/`armasm64` on Windows, Clang or GCC on macOS
-and Linux). There are no external C/FFI submodules. From the source checkout:
+and Linux). The bundled aotffi library needs no submodules or external FFI library:
 
 ```bash
 npm install
 npm run build
 ```
+
+With the Node headers and toolchain already configured, plain CMake works too:
+
+```bash
+cmake -S . -B build
+cmake --build build --config Release --target ctypes
+```
+
+`Version.backend` is always `"aot"`; `Version.aotffi` reports the linked library's
+version. There is no backend selector.
 
 [Building, testing and internals](contributing.md) covers the tests, the
 benchmarks and the native code.

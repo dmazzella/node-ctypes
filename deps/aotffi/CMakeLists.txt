@@ -27,6 +27,10 @@ endif()
 # Target architecture detection (64-bit x86-64 / ARM64)
 # ============================================================================
 
+if(CMAKE_CXX_BYTE_ORDER STREQUAL "BIG_ENDIAN")
+    message(FATAL_ERROR "[aotffi] Call and callback frames require a little-endian target")
+endif()
+
 unset(_AOTFFI_ARCH)
 set(_AOTFFI_ARCH_HINT "${AOTFFI_ARCHITECTURE}")
 if(NOT _AOTFFI_ARCH_HINT AND DEFINED FFI_ARCHITECTURE)
@@ -46,6 +50,8 @@ if(_AOTFFI_ARCH_HINT)
         else()
             set(_AOTFFI_ARCH "x86_64")
         endif()
+    else()
+        message(FATAL_ERROR "[aotffi] Unsupported architecture override '${_AOTFFI_ARCH_HINT}' (expected little-endian x64 or ARM64)")
     endif()
 endif()
 
@@ -109,15 +115,12 @@ if(WIN32 AND MSVC)
     else()
         message(FATAL_ERROR "[aotffi] Unsupported Windows AOT architecture: ${_AOTFFI_ARCH}")
     endif()
+elseif(WIN32)
+    message(FATAL_ERROR "[aotffi] Windows requires an MSVC-compatible toolchain; MinGW is not supported")
 else()
     enable_language(ASM)
     if(_AOTFFI_ARCH STREQUAL "amd64" OR _AOTFFI_ARCH STREQUAL "x86_64")
-        if(WIN32)
-            enable_language(ASM_MASM)
-            list(APPEND AOTFFI_ASM_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/aot_win64.asm")
-        else()
-            list(APPEND AOTFFI_ASM_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/aot_sysv_x64.S")
-        endif()
+        list(APPEND AOTFFI_ASM_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/aot_sysv_x64.S")
     elseif(_AOTFFI_ARCH STREQUAL "arm64" OR _AOTFFI_ARCH STREQUAL "aarch64")
         list(APPEND AOTFFI_ASM_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/aot_aarch64_posix.S")
     else()
@@ -193,6 +196,8 @@ set_target_properties(
     aotffi
     PROPERTIES VERSION "${PROJECT_VERSION}"
                POSITION_INDEPENDENT_CODE ON
+               CXX_VISIBILITY_PRESET hidden
+               VISIBILITY_INLINES_HIDDEN ON
                CXX_STANDARD 20
                CXX_STANDARD_REQUIRED ON
                CXX_EXTENSIONS OFF)
@@ -226,7 +231,8 @@ else()
         elseif(_AOTFFI_ARCH STREQUAL "aarch64" OR _AOTFFI_ARCH STREQUAL "arm64")
             check_cxx_compiler_flag("-mbranch-protection=bti" AOTFFI_HAS_BTI)
             if(AOTFFI_HAS_BTI)
-                target_compile_options(aotffi PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-mbranch-protection=bti>)
+                # Default only: an explicit toolchain/configuration policy (e.g. bti+gcs) wins.
+                string(PREPEND CMAKE_CXX_FLAGS "-mbranch-protection=bti ")
             endif()
         endif()
     endif()

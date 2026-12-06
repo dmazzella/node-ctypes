@@ -5,6 +5,11 @@ export LC_ALL=C
 for addon do
   segments=$(readelf --wide --program-headers "$addon")
   dynamic=$(readelf --wide --dynamic "$addon")
+  symbols=$(readelf --wide --dyn-syms --demangle "$addon")
+  if printf '%s\n' "$symbols" | grep -Eq '[[:space:]](aotffi_(call|cb_dispatch|cb_table)(@[^ ]*)?$|aotffi::(AllocateCallbackSlot|ActivateCallbackSlot|ClassifyCall|ClassifyCallback|SlotHandle::(adopt|reset|code_ptr))\()'; then
+    echo "$addon: an internal aotffi symbol is dynamically visible" >&2
+    exit 1
+  fi
   notes=$(readelf --wide --notes "$addon")
   printf '%s\n' "$segments" | grep -Eq 'GNU_STACK .* RW ' &&
     printf '%s\n' "$segments" | grep -q 'GNU_RELRO' &&

@@ -5,9 +5,10 @@
 [![Build](https://github.com/dmazzella/node-ctypes/actions/workflows/build.yml/badge.svg)](https://github.com/dmazzella/node-ctypes/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-**Python ctypes for Node.js.** A foreign function interface built with C++20,
-[node-addon-api](https://github.com/nodejs/node-addon-api) and [`aotffi`](deps/aotffi/README.md)
-(zero-JIT AOT C++20 + assembly backend).
+**Python ctypes for Node.js.** A foreign function interface built with C++20 and
+[node-addon-api](https://github.com/nodejs/node-addon-api). Both release and
+source builds use the bundled [`aotffi`](deps/aotffi/README.md) library for
+native calls and callbacks.
 If you know Python ctypes, you already know node-ctypes.
 
 ## Support
@@ -91,7 +92,7 @@ Node.js 24 or later. Details, testing and building from source are in
 - [Python ctypes parity](guides/python.md) — supported behavior, differences, migrating from 1.x
 - [Coming from Koffi](guides/from-koffi.md) — the Koffi API mapped to node-ctypes
 - [Performance](guides/performance.md) — comparisons with Koffi and how to run them
-- [Building, testing and internals](guides/contributing.md) — tests, native backends, release validation
+- [Building, testing and internals](guides/contributing.md) — tests, the native backend, release validation
 
 ---
 
@@ -99,6 +100,9 @@ Node.js 24 or later. Details, testing and building from source are in
 
 Each example in `examples/` has its own README; see the [index](examples/README.md).
 
+[![CHROME / 01: a chrome sphere reflecting a neon checkerboard](examples/cross-platform/raytracer/preview.png)](examples/cross-platform/raytracer/README.md)
+
+- [CHROME / 01 — software ray tracer](examples/cross-platform/raytracer/README.md) — a chrome sphere over a neon checkerboard with one real by-value raylib intersection per pixel, live frame times, PNG export and headless benchmark mode
 - [Electron + React](examples/cross-platform/electron-app/README.md) — a native system clock through a sandboxed preload bridge, synchronized C-memory views and a packaged ASAR application
 - [Embedded Python](examples/cross-platform/python/README.md) — CPython through its C API: code, modules, callbacks, JavaScript objects by reference, shared memory, threads, asyncio and cancellation (Windows, macOS, Linux)
 - [Smart card (PC/SC)](examples/cross-platform/smartcard/README.md) — `winscard` on Windows, `PCSC.framework` on macOS, `libpcsclite` on Linux

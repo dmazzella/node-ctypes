@@ -6,7 +6,7 @@ title: SQLite UDFs
 
 A lightweight SQLite3 wrapper built directly on `node-ctypes` that loads the system's SQLite shared library (`libsqlite3`) and exposes custom scalar UDFs, multi-argument aggregates, and custom collations written in JavaScript — with zero native SQLite packages or `node-gyp` builds.
 
-**Platforms:** Windows x64 & ARM64 (`sqlite3.dll` bundled in [win32-x64/BUILD.md](vendor/win32-x64/BUILD.md) and [win32-arm64/BUILD.md](vendor/win32-arm64/BUILD.md), or preinstalled `winsqlite3.dll`), macOS (preinstalled `libsqlite3.dylib`), Linux (`libsqlite3.so.0`) · **Library:** [sqlite.js](sqlite.js) · **Requires:** on Linux `libsqlite3-0` (or `sqlite3`); macOS and Windows ship ready out of the box (override via `SQLITE3_LIB`)
+**Platforms:** Windows x64 & ARM64 (`sqlite3.dll` bundled in [win32-x64](../vendor/sqlite/win32-x64/BUILD.md) and [win32-arm64](../vendor/sqlite/win32-arm64/BUILD.md), or preinstalled `winsqlite3.dll`), Linux x64 & ARM64 (`libsqlite3.so` bundled in [linux-x64](../vendor/sqlite/linux-x64/BUILD.md) and [linux-arm64](../vendor/sqlite/linux-arm64/BUILD.md), or system `libsqlite3.so.0`), macOS ARM64 & Intel (preinstalled `/usr/lib/libsqlite3.dylib`) · **Library:** [sqlite.js](sqlite.js) · **Requires:** zero system installs on Windows, macOS, and glibc Linux (override via `SQLITE3_LIB`)
 
 ## Run
 

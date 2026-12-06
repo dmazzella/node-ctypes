@@ -7,20 +7,9 @@
  * Requires raylib shared library (macOS: `brew install raylib`, or set RAYLIB_LIB).
  */
 
-import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import {
-  CDLL,
-  Structure,
-  c_bool,
-  c_char_p,
-  c_float,
-  c_int,
-  c_uint,
-  c_uint8,
-  c_void,
-  util,
-} from "node-ctypes";
+import { openRaylibLibrary } from "../vendor/raylib/raylib-common.js";
+export { FLAG_WINDOW_HIDDEN, KEY_SPACE, MOUSE_BUTTON_LEFT } from "../vendor/raylib/raylib-common.js";
+import { CDLL, Structure, c_bool, c_char_p, c_float, c_int, c_uint, c_uint8, c_void, util } from "node-ctypes";
 
 // ============================================================================
 // Constants & Enums (raylib.h)
@@ -37,14 +26,11 @@ export const LOG_NONE = 7;
 
 export const FLAG_VSYNC_HINT = 0x00000040;
 export const FLAG_WINDOW_RESIZABLE = 0x00000004;
-export const FLAG_WINDOW_HIDDEN = 0x00000080;
 export const FLAG_MSAA_4X_HINT = 0x00000020;
 
-export const MOUSE_BUTTON_LEFT = 0;
 export const MOUSE_BUTTON_RIGHT = 1;
 export const MOUSE_BUTTON_MIDDLE = 2;
 
-export const KEY_SPACE = 32;
 export const KEY_ONE = 49;
 export const KEY_TWO = 50;
 export const KEY_THREE = 51;
@@ -103,48 +89,8 @@ export function colorFromHex(hex24, alpha = 255) {
 // Shared Library Loader & Function Bindings
 // ============================================================================
 
-function findRaylibLibrary(explicitPath) {
-  const candidates = [];
-  if (explicitPath) candidates.push(explicitPath);
-  if (process.env.RAYLIB_LIB) candidates.push(process.env.RAYLIB_LIB);
-
-  const bundledName = process.platform === "win32" ? "raylib.dll" : process.platform === "darwin" ? "libraylib.dylib" : "libraylib.so";
-  const bundledPath = fileURLToPath(new URL(`./vendor/${process.platform}-${process.arch}/${bundledName}`, import.meta.url));
-  if (existsSync(bundledPath)) candidates.push(bundledPath);
-
-  const discovered = util.find_library("raylib");
-  if (discovered) candidates.push(discovered);
-
-  if (process.platform === "darwin") {
-    candidates.push(
-      "/opt/homebrew/lib/libraylib.dylib",
-      "/opt/homebrew/lib/libraylib.5.dylib",
-      "/usr/local/lib/libraylib.dylib",
-      "libraylib.5.dylib",
-      "libraylib.dylib",
-    );
-  } else if (process.platform === "linux") {
-    candidates.push("libraylib.so.5", "libraylib.so");
-  } else if (process.platform === "win32") {
-    candidates.push("raylib.dll", "libraylib.dll");
-  }
-
-  const seen = new Set();
-  const errors = [];
-  for (const candidate of candidates) {
-    if (!candidate || seen.has(candidate)) continue;
-    seen.add(candidate);
-    try {
-      const lib = new CDLL(candidate);
-      return { lib, path: candidate };
-    } catch (err) {
-      errors.push(`${candidate}: ${err.message}`);
-    }
-  }
-
-  throw new Error(
-    `Could not load raylib shared library (install raylib, e.g. \`brew install raylib\`, or set RAYLIB_LIB). Tried: ${errors.join("; ")}`,
-  );
+export function findRaylibLibrary(explicitPath, open = (file) => new CDLL(file)) {
+  return openRaylibLibrary(explicitPath, open, () => util.find_library("raylib"));
 }
 
 /**

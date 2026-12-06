@@ -258,6 +258,23 @@ FIXTURE_SCALAR(bool, bool)
 
 #undef FIXTURE_SCALAR
 
+#define FIXTURE_CALLBACK_RESULT(name, type)                                                                      \
+  FIXTURE_API int32_t fixture_callback_result_##name(type (*callback)(int32_t), int32_t input, uint32_t count) { \
+    int32_t last = 0;                                                                                            \
+    for (uint32_t i = 0; i < count; ++i) {                                                                       \
+      last = callback(input);                                                                                    \
+    }                                                                                                            \
+    return last;                                                                                                 \
+  }
+
+FIXTURE_CALLBACK_RESULT(i8, int8_t)
+FIXTURE_CALLBACK_RESULT(u8, uint8_t)
+FIXTURE_CALLBACK_RESULT(i16, int16_t)
+FIXTURE_CALLBACK_RESULT(u16, uint16_t)
+FIXTURE_CALLBACK_RESULT(i32, int32_t)
+
+#undef FIXTURE_CALLBACK_RESULT
+
 FIXTURE_API int32_t fixture_callback_zero(int32_t (*callback)(void)) {
   return callback();
 }
@@ -642,8 +659,8 @@ FIXTURE_API uint32_t fixture_variadic_wchar(int32_t unused, ...) {
 }
 
 /* Variadic callee that Python code commonly declares with fixed argtypes
-   (argtypes = [c_int, c_double, ...]). libffi still sets up the variadic ABI
-   on x86-64: floats mirrored into integer registers on Win64, AL on SysV. */
+   (argtypes = [c_int, c_double, ...]). On x86-64 the call still needs floats
+   mirrored into integer registers on Win64, or the SSE register count in AL on SysV. */
 FIXTURE_API double fixture_variadic_double_sum(int32_t count, ...) {
   va_list arguments;
   va_start(arguments, count);
@@ -762,7 +779,7 @@ FIXTURE_API int32_t fixture_point_sum(struct FixturePoint value) {
   return value.x + value.y;
 }
 
-/* A 1 MiB structure by value: libffi copies it onto the stack of the calling thread. */
+/* A 1 MiB structure by value: exercise the calling thread's stack requirements. */
 struct FixtureMegabyte {
   uint8_t data[1 << 20];
 };
@@ -1145,6 +1162,23 @@ struct FixtureHFAPair {
   double first;
   double second;
 };
+
+struct FixtureNumericRecord {
+  float weight;
+  struct FixtureHFAPair position;
+};
+
+FIXTURE_API struct FixtureNumericRecord fixture_numeric_record_echo(struct FixtureNumericRecord value) {
+  return value;
+}
+
+FIXTURE_API double fixture_record_blend(double bias,
+                                        struct FixtureNumericRecord left,
+                                        double scale,
+                                        struct FixtureHFAPair right) {
+  return bias + left.weight + 2 * left.position.first + 3 * left.position.second +
+         scale * (right.first + 2 * right.second);
+}
 
 struct FixtureNestedHFA {
   struct FixtureHFAPair pairs[2];

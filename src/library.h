@@ -1,6 +1,6 @@
 #pragma once
 
-#include "shared.h"
+#include "runtime/shared.h"
 
 namespace ctypes {
 

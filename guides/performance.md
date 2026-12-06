@@ -9,6 +9,10 @@ Node's experimental `node:ffi`, calling the same C functions with matching
 native signatures. The results depend on the machine: run the comparisons on
 yours with the commands in [Running the comparisons](#running-the-comparisons).
 
+Record `Version.aotffi` when comparing builds. Eligible signatures can call C
+directly; others use the AOT trampoline. The historical results below apply
+to the stated release, not necessarily to the current build.
+
 For a hot synchronous `paramflags` binding with only scalar inputs, pass all
 arguments as positional numbers when that fits the call. With finite numbers
 and no argument adapter, result conversion, or `errcheck` hook, the wrapper can
@@ -23,6 +27,22 @@ creating a second view. Both elements still come from the same callback
 argument. Take the view from the current argument on each call.
 Run `npm run bench:koffi -- --filter "C -> JS callback (indirect bytes33"`
 to compare no field read, one view and two views on the same C fixture.
+
+For low-level `Library.func()` calls with small numeric `StructType` layouts,
+the binding can compile a converter with fixed property names and byte offsets.
+Synchronous float/double record inputs are still read once in declaration
+order; numeric record results are fresh ordinary objects. The generated
+program can be reused across bindings without sharing their argument scratch.
+For short, exact synchronous signatures with multiple floating-point records,
+one generated writer can pack them together, including intervening float or
+double arguments. If a later value needs ordinary conversion, packing stops
+before observing it: earlier getters are not repeated. Asynchronous and
+variadic calls retain their original conversion paths.
+Packed input views take the regular byte-copy path. If the host forbids
+compilation from strings, or the layout is not supported (for example it
+contains a pointer or a union), the native conversion remains available.
+Use `npm run bench:js-paths -- --filter call_native_record` to compare plain
+object and prepacked inputs without changing the native signature.
 
 ## Results
 
