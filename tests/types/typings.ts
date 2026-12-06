@@ -1135,4 +1135,10 @@ check(expectType<number>()(alignment(IntTriple)));
 void callback(() => new Point(1, 2), Point, []);
 void callback(() => ({ x: 1, y: 2 }), Point, []);
 void threadSafeCallback(() => new Point(1, 2), Point, []);
+const nativeCallbackResult = new StructType().addField("x", CType.INT32);
+void callback(() => nativeCallbackResult.create({ x: 7 }), nativeCallbackResult);
+void threadSafeCallback(() => new DataView(new ArrayBuffer(4)), nativeCallbackResult);
+void CFUNCTYPE(nativeCallbackResult)(0n);
+// @ts-expect-error raw descriptors are not Python-compatible JS callback results either
+CFUNCTYPE(nativeCallbackResult)(() => Buffer.alloc(4));
 check(expectType<number>()(getCallbackPoolStats().capacity));

@@ -132,6 +132,8 @@ void example_threadsafe_callback() {
 
 ## Exception, OOM and system-error isolation
 
+Register-returned aggregates use aligned local storage (up to four 16-byte SIMD registers), not a per-invocation heap allocation. Indirect results are written to the caller's return buffer.
+
 C++ exceptions must never unwind across a C ABI frame:
 - `handler` executes inside a `try { ... } catch (...)` barrier inside `aotffi_cb_dispatch`.
 - Uncaught exceptions or internal scratch allocation failures (`std::bad_alloc` for callbacks with `> 16` arguments) zero the return buffer, invoke `config.on_error(context, message)` (`noexcept`), and return cleanly to C.

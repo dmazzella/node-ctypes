@@ -519,6 +519,30 @@ describe("Native callback ABI", { skip: !existsSync(fixture) && "native fixture 
         const u = await invoke(UnionProto, cbUnion.pointer, 3.5);
         assert.equal(u.f64, 3.5);
 
+        // A real field can have the same name as the historical layout getter.
+        const Named = c.struct({ _structDef: c.c_uint64, b: c.c_uint64 });
+        const cbId = make(
+          (x) => {
+            assert.equal(x._structDef, 42n);
+            assert.equal(c.sizeof(x), 16);
+            assert.equal(c.alignment(x), 8);
+            return x;
+          },
+          Named,
+          [Named],
+        );
+        const PairIdProto = c.CFUNCTYPE(PairDef, PairDef);
+        const idOut = await invoke(PairIdProto, cbId.pointer, { a: 42n, b: 99n });
+        assert.equal(idOut.a, 42n);
+        assert.equal(idOut.b, 99n);
+
+        const nativePair = new c.StructType().addField("a", c.CType.UINT64).addField("b", c.CType.UINT64);
+        for (const prototype of [c.CFUNCTYPE, c.WINFUNCTYPE]) {
+          assert.throws(() => prototype(nativePair)(() => Buffer.alloc(16)), { name: "TypeError", message: "invalid result type for callback function" });
+        }
+        const cbNative = make(() => nativePair.create({ a: 42n, b: 99n }), nativePair, []);
+        assert.deepEqual(await invoke(c.CFUNCTYPE(PairDef), cbNative.pointer), { a: 42n, b: 99n });
+
         // 6. Error isolation: wrong return type or thrown exception zeroes all 48 sret bytes
         let capturedError = null;
         const cbBad = make(() => "not a struct", Big48, [c.c_uint8, c.c_int32]);
@@ -528,6 +552,27 @@ describe("Native callback ABI", { skip: !existsSync(fixture) && "native fixture 
         const zeroed = await invoke(BigProto, cbBad.pointer, 1, 2);
         assert.match(capturedError, /expected Big48 instance/);
         assert.deepEqual([...zeroed.b], Array(48).fill(0));
+      });
+
+      it("refreshes the exact byte range of a DataView returned from native memory", async () => {
+        class Source extends c.Structure {
+          static _fields_ = [
+            ["prefix", c.c_uint32],
+            ["x", c.c_uint32],
+            ["y", c.c_uint32],
+          ];
+        }
+        const pair = c.struct({ x: c.c_uint32, y: c.c_uint32 });
+        const source = new Source(100, 11, 12);
+        const alias = Source.from_address(c.addressof(source));
+        const bytes = alias._buffer;
+        const view = new DataView(bytes.buffer, bytes.byteOffset + 4, 8);
+        source.x = 21;
+        source.y = 22;
+        const cb = make(() => view, pair, []);
+        const call = c.CFUNCTYPE(pair)(cb.pointer);
+        assert.deepEqual(safe ? await call.callAsync() : call(), { x: 21, y: 22 });
+        assert.equal(source.prefix, 100);
       });
     });
   }

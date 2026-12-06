@@ -5,9 +5,11 @@
 #include <latch>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "aotffi/aotffi.h"
@@ -26,6 +28,15 @@ extern "C" void* __wrap__Znwm(size_t size) {
     throw std::bad_alloc{};
   }
   return __real__Znwm(size);
+}
+extern "C" void* __real__ZnwmSt11align_val_tRKSt9nothrow_t(size_t, std::align_val_t, const std::nothrow_t&) noexcept;
+extern "C" void* __wrap__ZnwmSt11align_val_tRKSt9nothrow_t(size_t size,
+                                                           std::align_val_t align,
+                                                           const std::nothrow_t& tag) noexcept {
+  if (allocations_until_failure != 0 && --allocations_until_failure == 0) {
+    return nullptr;
+  }
+  return __real__ZnwmSt11align_val_tRKSt9nothrow_t(size, align, tag);
 }
 #endif
 
@@ -774,7 +785,13 @@ void TestCallbackAggregateReturns() {
                                                std::memcpy(ret, &h, sizeof(h));
                                              }}));
     auto* fn = reinterpret_cast<AotTestHfaF32x4 (*)(float)>(code);
+#ifdef AOTFFI_TEST_WRAP_NEW
+    allocations_until_failure = 1;
+#endif
     const auto out = aot_c_invoke_cb_ret_hfa_f32x4(fn, 2.25f);
+#ifdef AOTFFI_TEST_WRAP_NEW
+    AOTFFI_CHECK(std::exchange(allocations_until_failure, 0u) == 1);
+#endif
     AOTFFI_CHECK(out.v[0] == 2.25f && out.v[1] == 3.75f && out.v[2] == 5.25f && out.v[3] == 6.75f);
   }
 
@@ -932,15 +949,49 @@ void TestCallbackAggregateReturns() {
     AOTFFI_CHECK(out.v[0] == 1.5f && out.v[1] == 3.5f && out.v[2] == 5.5f && out.v[3] == 7.5f);
 
     // Failed CreateCallbackSlot (invalid config) must not leak a reserved slot
-    slot.reset();
-    const auto before = GetCallbackPoolStats();
-    SlotHandle bad_slot;
-    void* bad_code = reinterpret_cast<void*>(0x1);
-    AOTFFI_CHECK(!CreateCallbackSlot({}, bad_slot, bad_code));
-    AOTFFI_CHECK(!bad_slot && bad_code == nullptr);
-    const auto after = GetCallbackPoolStats();
-    AOTFFI_CHECK(after.reserved == before.reserved && after.free == before.free);
+    // and must preserve any already-live handle/code_ptr passed as output.
+    const auto before_fail = GetCallbackPoolStats();
+    const uint32_t live_slot_id = slot.get();
+    void* const live_code = code;
+    AOTFFI_CHECK(!CreateCallbackSlot({}, slot, code));
+    AOTFFI_CHECK(slot.get() == live_slot_id && code == live_code);
+    const auto still_works = aot_c_invoke_cb_ret_hfa_f32x4(fn, 2.5f);
+    AOTFFI_CHECK(still_works.v[0] == 2.5f && still_works.v[3] == 8.5f);
+    const auto after_fail = GetCallbackPoolStats();
+    AOTFFI_CHECK(after_fail.reserved == before_fail.reserved && after_fail.free == before_fail.free);
   }
+
+#ifndef _MSC_VER
+  // 11. Over-aligned 32-byte HFA return must provide a 32-byte aligned buffer to handler
+  {
+    StructLayout ov32_hfa;
+    ov32_hfa.SetMinimumAlignment(32);
+    ov32_hfa.AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kDouble, 4));
+    ov32_hfa.Finalize();
+
+    const TypeDesc args[] = {TypeDesc::From<double>()};
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback(TypeDesc::Struct(ov32_hfa), args, sig));
+
+    SlotHandle slot;
+    void* code = nullptr;
+    AOTFFI_CHECK(CreateCallbackSlot({.sig = std::move(sig),
+                                     .handler =
+                                       [](void* ret, void** argv, void*) {
+                                         AOTFFI_CHECK((reinterpret_cast<uintptr_t>(ret) & 31u) == 0);
+                                         const double seed = LoadAs<double>(argv[0]);
+                                         auto* out = static_cast<AotTestOverAligned32Hfa*>(ret);
+                                         out->v[0] = seed;
+                                         out->v[1] = seed + 1.0;
+                                         out->v[2] = seed + 2.0;
+                                         out->v[3] = seed + 3.0;
+                                       }},
+                                    slot, code));
+    auto* fn = reinterpret_cast<AotTestOverAligned32Hfa (*)(double)>(code);
+    const auto out = aot_c_invoke_cb_ret_overaligned32_hfa(fn, 4.25);
+    AOTFFI_CHECK(out.v[0] == 4.25 && out.v[1] == 5.25 && out.v[2] == 6.25 && out.v[3] == 7.25);
+  }
+#endif
 }
 
 constexpr test::Group groups[] = {

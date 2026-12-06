@@ -287,28 +287,31 @@ struct TypedSignatureTraits<R(Args...)> {
 
 }  // namespace detail
 
+// Compile-time typed overloads for the host C++ data model (`kHostAbi`).
+// For cross-ABI offline classification, pass explicit `TypeDesc` descriptors
+// (e.g. `TypeKind::kLong`, `kWChar`) so LP64/LLP64 aliases stay unambiguous.
 template <typename Fn>
   requires detail::TypedSignatureTraits<Fn>::kValid
-[[nodiscard]] inline ClassifyStatus ClassifyCallStatus(CallSignature& out, AbiKind abi = kHostAbi) {
-  return detail::TypedSignatureTraits<Fn>::ClassifyCallImpl(out, abi);
+[[nodiscard]] inline ClassifyStatus ClassifyCallStatus(CallSignature& out) {
+  return detail::TypedSignatureTraits<Fn>::ClassifyCallImpl(out, kHostAbi);
 }
 
 template <typename Fn>
   requires detail::TypedSignatureTraits<Fn>::kValid
-[[nodiscard]] inline bool ClassifyCall(CallSignature& out, AbiKind abi = kHostAbi) {
-  return ClassifyCallStatus<Fn>(out, abi) == ClassifyStatus::kOk;
+[[nodiscard]] inline bool ClassifyCall(CallSignature& out) {
+  return ClassifyCallStatus<Fn>(out) == ClassifyStatus::kOk;
 }
 
 template <typename Fn>
   requires detail::TypedSignatureTraits<Fn>::kValid
-[[nodiscard]] inline ClassifyStatus ClassifyCallbackStatus(CallbackSignature& out, AbiKind abi = kHostAbi) {
-  return detail::TypedSignatureTraits<Fn>::ClassifyCallbackImpl(out, abi);
+[[nodiscard]] inline ClassifyStatus ClassifyCallbackStatus(CallbackSignature& out) {
+  return detail::TypedSignatureTraits<Fn>::ClassifyCallbackImpl(out, kHostAbi);
 }
 
 template <typename Fn>
   requires detail::TypedSignatureTraits<Fn>::kValid
-[[nodiscard]] inline bool ClassifyCallback(CallbackSignature& out, AbiKind abi = kHostAbi) {
-  return ClassifyCallbackStatus<Fn>(out, abi) == ClassifyStatus::kOk;
+[[nodiscard]] inline bool ClassifyCallback(CallbackSignature& out) {
+  return ClassifyCallbackStatus<Fn>(out) == ClassifyStatus::kOk;
 }
 
 #if defined(__GNUC__) && !defined(_WIN32)

@@ -9,7 +9,7 @@
 #include "aotffi/types.h"
 
 #define AOTFFI_VERSION_MAJOR 0
-#define AOTFFI_VERSION_MINOR 1
+#define AOTFFI_VERSION_MINOR 2
 #define AOTFFI_VERSION_PATCH 0
 
 namespace aotffi {

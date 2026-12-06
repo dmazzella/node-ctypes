@@ -9,6 +9,13 @@
 
 namespace ctypes {
 
+[[nodiscard]] constexpr bool IsPointerStorage(CType type) noexcept {
+  return type == CType::CTYPES_POINTER || type == CType::CTYPES_STRING || type == CType::CTYPES_WSTRING;
+}
+
+// Solo per i buffer persistenti di StructType/ArrayType: trasferisce gli owner insieme ai byte scritti.
+void RecordRawWrite(Napi::Buffer<uint8_t> storage, std::span<uint8_t> field, Napi::Value source, bool by_value);
+
 // StructInfo - layout di una struct/union (come CPython StgInfo).
 // I campi di una struct possono essere array e gli elementi di un array
 // possono essere struct: ArrayInfo e FieldInfo sono definiti dentro
@@ -26,6 +33,7 @@ class StructInfo {
     size_t GetCount() const { return count_; }
     size_t GetSize() const { return size_; }
     size_t GetAlignment() const { return alignment_; }
+    bool HasAddressFields() const noexcept;
     std::shared_ptr<StructInfo> GetElementStruct() const { return element_struct_; }
     const std::shared_ptr<aotffi::ArrayLayout>& GetLayoutPtr() const noexcept { return layout_; }
     const aotffi::ArrayLayout& GetLayout() const noexcept { return *layout_; }
@@ -36,7 +44,8 @@ class StructInfo {
     [[nodiscard]] bool JSToArray(Napi::Env env,
                                  Napi::Value val,
                                  std::span<uint8_t> buffer,
-                                 std::vector<Napi::ObjectReference>* owners = nullptr);
+                                 std::vector<Napi::ObjectReference>* owners = nullptr,
+                                 Napi::Buffer<uint8_t> storage = {});
 
     // Converte C array buffer → JS array
     Napi::Array ArrayToJS(Napi::Env env, const void* buffer);
@@ -121,7 +130,8 @@ class StructInfo {
   [[nodiscard]] bool JSToStruct(Napi::Env env,
                                 Napi::Object obj,
                                 std::span<uint8_t> buffer,
-                                std::vector<Napi::ObjectReference>* owners = nullptr);
+                                std::vector<Napi::ObjectReference>* owners = nullptr,
+                                Napi::Buffer<uint8_t> storage = {});
 
   // Converte C struct buffer -> JS object
   [[nodiscard]] Napi::Object StructToJS(Napi::Env env, const void* buffer);

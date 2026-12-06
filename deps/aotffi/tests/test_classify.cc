@@ -837,17 +837,29 @@ void TestTypeDescAndFormat() {
   AOTFFI_CHECK(cb_str.find("kAppleArm64") != std::string::npos);
   AOTFFI_CHECK(cb_str.find("fp[0](f64)") != std::string::npos);
 
-  // Compile-time typed ClassifyCall<R(Args...)> and ClassifyCallback<R(Args...)>
+  // Null shared_ptr factories must produce invalid descriptors (NOT kVoid)
+  const std::shared_ptr<StructLayout> null_struct;
+  const std::shared_ptr<ArrayLayout> null_array;
+  AOTFFI_CHECK(TypeDesc::Struct(null_struct).type == TypeKind::kStruct &&
+               TypeDesc::Struct(null_struct).struct_info == nullptr);
+  AOTFFI_CHECK(TypeDesc::Array(null_array).type == TypeKind::kArray &&
+               TypeDesc::Array(null_array).array_info == nullptr);
+  CallSignature null_sig;
+  AOTFFI_CHECK(ClassifyCallStatus(TypeDesc::Struct(null_struct), {}, 0, false, null_sig) ==
+               ClassifyStatus::kInvalidReturnType);
+  AOTFFI_CHECK(ClassifyCallStatus(TypeDesc::Array(null_array), {}, 0, false, null_sig) ==
+               ClassifyStatus::kInvalidReturnType);
+
+  // Compile-time typed ClassifyCall<R(Args...)> and ClassifyCallback<R(Args...)> (host ABI)
   CallSignature typed_call;
-  AOTFFI_CHECK(ClassifyCallStatus<double(int32_t, double, const char*)>(typed_call, AbiKind::kSysV) ==
-               ClassifyStatus::kOk);
+  AOTFFI_CHECK(ClassifyCallStatus<double(int32_t, double, const char*)>(typed_call) == ClassifyStatus::kOk);
   AOTFFI_CHECK(typed_call.args.size() == 3 && typed_call.ret.kind == ReturnKind::kScalarFp64);
-  AOTFFI_CHECK(ClassifyCall<void()>(typed_call, AbiKind::kWin64) && typed_call.args.empty());
+  AOTFFI_CHECK(ClassifyCall<void()>(typed_call) && typed_call.args.empty());
 
   CallbackSignature typed_cb;
-  AOTFFI_CHECK(ClassifyCallbackStatus<int32_t(int32_t, double)>(typed_cb, AbiKind::kLinuxArm64) == ClassifyStatus::kOk);
+  AOTFFI_CHECK(ClassifyCallbackStatus<int32_t(int32_t, double)>(typed_cb) == ClassifyStatus::kOk);
   AOTFFI_CHECK(typed_cb.args.size() == 2 && typed_cb.return_kind == CbReturnKind::kGp64);
-  AOTFFI_CHECK(ClassifyCallback<void()>(typed_cb, AbiKind::kWinArm64) && typed_cb.args.empty());
+  AOTFFI_CHECK(ClassifyCallback<void()>(typed_cb) && typed_cb.args.empty());
 }
 
 void TestCallbackAggregateClassification() {

@@ -53,7 +53,9 @@ Constraints enforced at CMake configure time:
 
 `aotffi` is versioned independently of its embedding project (`project(aotffi VERSION ...)` in [CMakeLists.txt](../CMakeLists.txt)):
 
-- **Runtime (C++)**: `aotffi::GetVersion()` returns a static `std::string_view` (`"0.1.0"`).
+- **Runtime (C++)**: `aotffi::GetVersion()` returns a static `std::string_view` (`"0.2.0"`). Recompile consumers built with 0.1.x: the callback ABI changed in 0.2.0.
 - **Configure time (CMake)**: `get_target_property(ver aotffi::aotffi VERSION)`.
 
 Each shared library that embeds `aotffi` statically gets its own private callback pool and hidden trampoline symbols, so multiple consumers in one process do not collide.
+
+With `AOTFFI_INSTALL=ON`, consumers can use `find_package(aotffi 0.2 CONFIG REQUIRED)` or `pkg-config --cflags --libs aotffi`. Relative GNU install directories remain relocatable, including multiarch library directories; explicitly absolute install destinations stay fixed.

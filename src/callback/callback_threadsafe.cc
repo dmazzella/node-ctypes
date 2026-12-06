@@ -254,14 +254,11 @@ ThreadSafeCallback::ThreadSafeCallback(const Napi::CallbackInfo& info) : Napi::O
     return;
   }
 
-  Napi::Function js_func = info[0].As<Napi::Function>();
-
   data_ = std::make_shared<ThreadSafeCallbackState>();
   data_->thread_id = std::this_thread::get_id();
   data_->addon = env.GetInstanceData<CTypesAddon>();
+  const Napi::Function js_func = PrepareCallbackFunction(info, *data_);
   data_->js_function_ref = Napi::Persistent(js_func);
-
-  ParseCallbackTypes(info, *data_);
   data_->buffer_allocator_ref = CallbackBufferAllocator(info, data_->use_native_snapshot_pool);
 
   if (info.Length() > 5 && !info[5].IsUndefined()) {

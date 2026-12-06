@@ -12,10 +12,67 @@ import v8 from "node:v8";
 import vm from "node:vm";
 import * as ctypes from "node-ctypes";
 import { FIXTURE } from "../cpython_parity/_support.js";
+import { keptObject } from "../../lib/memory/ownership.js";
 
 v8.setFlagsFromString("--expose-gc");
 const gc = vm.runInNewContext("gc");
 const platform = os.platform();
+
+it("aggregate callback results retain the pointees actually returned, including through raw native callbacks", async () => {
+  class Holder extends ctypes.Structure {
+    static _fields_ = [["text", ctypes.c_wchar_p]];
+  }
+  const raw = new ctypes.StructType().addField("text", ctypes.CType.WSTRING);
+  const word = ctypes.struct({ bits: ctypes.c_uint64 });
+  const library = new ctypes.Library(FIXTURE);
+  const live = [];
+  const refs = [];
+  try {
+    for (const make of [(fn) => ctypes.callback(fn, raw, []), (fn) => new ctypes.Callback(fn, raw, []), (fn) => new ctypes.ThreadSafeCallback(fn, raw, []), (fn) => library.callback(raw, [], fn)]) {
+      const holder = new Holder();
+      const cb = make(() => {
+        holder.text = "owned ".repeat(8192);
+        const bytes = holder._buffer;
+        refs.push(new WeakRef(keptObject(bytes, 0).buffer));
+        return bytes;
+      });
+      live.push(cb);
+      const call = ctypes.CFUNCTYPE(word)(cb.pointer);
+      for (let i = 0; i < 2; ++i) {
+        const result = call().bits;
+        assert.equal(cb.getLastError(), null);
+        assert.notEqual(result, 0n);
+        assert.equal(result, holder._buffer.readBigUInt64LE());
+      }
+      holder.text = null;
+    }
+    // Native builders can acquire the pointee themselves, including through
+    // nested array initialization and a subsequent by-value field assignment.
+    const row = new ctypes.StructType().addField("p", new ctypes.ArrayType(ctypes.CType.POINTER, 1));
+    const outer = new ctypes.StructType().addField("row", row);
+    const stored = outer.create();
+    const rawCallback = new ctypes.Callback(() => stored, outer, []);
+    live.push(rawCallback);
+    const call = ctypes.CFUNCTYPE(word)(rawCallback.pointer);
+    for (let i = 0; i < 2; ++i) {
+      const owner = Buffer.allocUnsafeSlow(65536);
+      refs.push(new WeakRef(owner.buffer));
+      stored.row = row.create({ p: [owner] })._buffer;
+      assert.equal(call().bits, ctypes.addressof(owner));
+    }
+    stored.row = row.create({ p: [null] })._buffer;
+  } finally {
+    for (const cb of live) cb.release();
+    library.close();
+  }
+  const control = new WeakRef(new ArrayBuffer(65536));
+  for (let i = 0; i < 4; ++i) {
+    await new Promise((resolve) => setImmediate(resolve));
+    await gc({ type: "major", execution: "async" });
+  }
+  assert.equal(control.deref(), undefined);
+  assert.ok(refs.every((ref) => ref.deref() !== undefined));
+});
 
 describe("Callbacks", function () {
   let libc;

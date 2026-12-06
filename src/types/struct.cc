@@ -129,7 +129,8 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
   Napi::Buffer<uint8_t> buffer = Napi::Buffer<uint8_t>::New(env, size);
 
   if (info.Length() > 0 && info[0].IsObject()) {
-    if (!struct_info_->JSToStruct(env, info[0].As<Napi::Object>(), std::span(buffer.Data(), size))) {
+    if (!struct_info_->JSToStruct(env, info[0].As<Napi::Object>(), std::span(buffer.Data(), size), nullptr,
+                                  struct_info_->HasAddressFields() ? buffer : Napi::Buffer<uint8_t>{})) {
       return env.Undefined();
     }
   } else {
@@ -181,9 +182,10 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
     // Setter: il valore è convertito in una copia del campo e scritto dopo. La
     // conversione può eseguire JS (getter, valueOf) che stacca il Buffer: il
     // puntatore al campo si rilegge dal Buffer solo a conversione finita.
-    auto setter = [field_data, field_bytes, offset = field.offset, size = field.size, type = field.type,
-                   struct_type = field.struct_type, array_type = field.array_type,
-                   name = field.name](const Napi::CallbackInfo& info) -> Napi::Value {
+    auto setter = [field_bytes, offset = field.offset, size = field.size, type = field.type,
+                   struct_type = field.struct_type, array_type = field.array_type, name = field.name,
+                   overlaps =
+                     is_union_ && struct_info_->HasAddressFields()](const Napi::CallbackInfo& info) -> Napi::Value {
       Napi::Env env = info.Env();
       if (info.Length() == 0) {
         return env.Undefined();
@@ -191,8 +193,13 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
       const Napi::Value value = info[0];
       // Un primitivo per un campo scalare si converte senza eseguire JS.
       if (!struct_type && !array_type && !value.IsObject()) {
-        if (JSToC(value, type, std::span(field_data(info, offset, size), size)) < 0) {
+        const auto buffer = info.This().As<Napi::Object>().Get("_buffer");
+        const std::span dest(field_bytes(env, buffer, offset, size), size);
+        if (JSToC(value, type, dest) < 0) {
           throw Napi::TypeError::New(env, std::format("Cannot assign field '{}'", name));
+        }
+        if (overlaps || IsPointerStorage(type)) {
+          RecordRawWrite(buffer.As<Napi::Buffer<uint8_t>>(), dest, env.Null(), false);
         }
         return env.Undefined();
       }
@@ -201,10 +208,16 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
       constexpr size_t kInlineStage = 64;
       std::array<uint8_t, kInlineStage> inline_stage;
       std::vector<uint8_t> heap_stage;
-      if (size > kInlineStage) {
+      Napi::Buffer<uint8_t> owned_stage;
+      if ((struct_type && struct_type->HasAddressFields()) || (array_type && array_type->HasAddressFields())) {
+        owned_stage = Napi::Buffer<uint8_t>::New(env, size);
+      } else if (size > kInlineStage) {
         heap_stage.resize(size);
       }
-      const std::span<uint8_t> target(size > kInlineStage ? heap_stage.data() : inline_stage.data(), size);
+      const std::span<uint8_t> target(!owned_stage.IsEmpty() ? owned_stage.Data()
+                                      : size > kInlineStage  ? heap_stage.data()
+                                                             : inline_stage.data(),
+                                      size);
       const Napi::Value buffer = info.This().As<Napi::Object>().Get("_buffer");
       std::memcpy(target.data(), field_bytes(env, buffer, offset, size), size);
       if (struct_type) {
@@ -214,15 +227,18 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
             throw Napi::RangeError::New(env, std::format("Buffer too small for field '{}'", name));
           }
           std::memcpy(target.data(), src.Data(), size);
+          if (!owned_stage.IsEmpty()) {
+            RecordRawWrite(owned_stage, target, value, true);
+          }
         } else if (value.IsObject()) {
-          if (!struct_type->JSToStruct(env, value.As<Napi::Object>(), target)) {
+          if (!struct_type->JSToStruct(env, value.As<Napi::Object>(), target, nullptr, owned_stage)) {
             return env.Undefined();
           }
         } else {
           throw Napi::TypeError::New(env, std::format("Cannot assign field '{}'", name));
         }
       } else if (array_type) {
-        if (!array_type->JSToArray(env, value, target)) {
+        if (!array_type->JSToArray(env, value, target, nullptr, owned_stage)) {
           return env.Undefined();
         }
       } else if (JSToC(value, type, target) < 0) {
@@ -233,7 +249,15 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
       if (after.Length() < offset + size) {
         throw Napi::TypeError::New(env, "Invalid struct buffer");
       }
-      std::memcpy(after.Data() + offset, target.data(), size);
+      const std::span dest(after.Data() + offset, size);
+      std::memcpy(dest.data(), target.data(), size);
+      if (!owned_stage.IsEmpty()) {
+        RecordRawWrite(after, dest, owned_stage, true);
+      } else if (IsPointerStorage(type)) {
+        RecordRawWrite(after, dest, value, false);
+      } else if (overlaps) {
+        RecordRawWrite(after, dest, env.Null(), false);
+      }
       return env.Undefined();
     };
 

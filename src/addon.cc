@@ -179,6 +179,7 @@ CTypesAddon::CTypesAddon(Napi::Env env, Napi::Object exports) {
       InstanceMethod("setCapturedErrno", &CTypesAddon::SetCapturedErrno),
       InstanceMethod("setArgumentError", &CTypesAddon::SetArgumentError),
       InstanceMethod("setNumericRecordFactory", &CTypesAddon::SetNumericRecordFactory),
+      InstanceMethod("setAggregateOwnershipHooks", &CTypesAddon::SetAggregateOwnershipHooks),
       InstanceMethod("setEntryExtrasConverter", &CTypesAddon::SetEntryExtrasConverter),
       InstanceMethod("checkArgument", &CTypesAddon::CheckArgument),
       InstanceMethod("getCallbackPoolStats", &CTypesAddon::GetCallbackPoolStats),
@@ -913,6 +914,15 @@ Napi::Value CTypesAddon::SetNumericRecordFactory(const Napi::CallbackInfo& info)
     throw Napi::TypeError::New(info.Env(), "setNumericRecordFactory requires a function");
   }
   numeric_record_factory = Napi::Persistent(info[0].As<Napi::Function>());
+  return info.Env().Undefined();
+}
+
+Napi::Value CTypesAddon::SetAggregateOwnershipHooks(const Napi::CallbackInfo& info) {
+  if (info.Length() != 2 || !info[0].IsFunction() || !info[1].IsFunction()) {
+    throw Napi::TypeError::New(info.Env(), "setAggregateOwnershipHooks requires a callback factory and a write hook");
+  }
+  aggregate_callback_factory = Napi::Persistent(info[0].As<Napi::Function>());
+  record_aggregate_write = Napi::Persistent(info[1].As<Napi::Function>());
   return info.Env().Undefined();
 }
 

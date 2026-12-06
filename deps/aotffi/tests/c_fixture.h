@@ -291,6 +291,8 @@ double aot_c_overaligned32_hfa_spilled(double d0,
 double aot_c_invoke_cb_overaligned32_hfa(double (*cb)(int32_t, struct AotTestOverAligned32Hfa),
                                          int32_t tag,
                                          double seed);
+struct AotTestOverAligned32Hfa aot_c_invoke_cb_ret_overaligned32_hfa(struct AotTestOverAligned32Hfa (*cb)(double),
+                                                                     double seed);
 #endif
 
 // Variadic C functions

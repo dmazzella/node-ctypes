@@ -393,6 +393,11 @@ double aot_c_invoke_cb_overaligned32_hfa(double (*cb)(int32_t, struct AotTestOve
   h.v[3] = seed + 3.0;
   return cb(tag, h);
 }
+
+struct AotTestOverAligned32Hfa aot_c_invoke_cb_ret_overaligned32_hfa(struct AotTestOverAligned32Hfa (*cb)(double),
+                                                                     double seed) {
+  return cb(seed);
+}
 #endif
 
 double aot_c_variadic_mix(int32_t count, ...) {

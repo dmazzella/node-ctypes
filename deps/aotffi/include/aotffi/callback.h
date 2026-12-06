@@ -64,13 +64,9 @@ struct CallbackPoolStats {
   SlotHandle slot;
   void* code = nullptr;
   if (!AllocateCallbackSlot(slot, code)) {
-    out_handle.reset();
-    out_code_ptr = nullptr;
     return false;
   }
   if (!ActivateCallbackSlot(slot, std::move(config))) {
-    out_handle.reset();
-    out_code_ptr = nullptr;
     return false;
   }
   out_handle = std::move(slot);

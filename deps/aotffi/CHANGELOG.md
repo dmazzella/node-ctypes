@@ -5,6 +5,45 @@ All notable changes to `aotffi` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-06
+
+ABI-breaking pre-1.0 minor bump (`CallbackFrame` expanded from `224 B` to `288 B` and
+`CallbackSignature` extended with `ReturnPlacement ret`; CMake package compatibility set to
+`SameMinorVersion`).
+
+### Added
+
+- **By-value aggregate returns in callbacks**:
+  - `ClassifyCallback(TypeDesc, ...)` and `ClassifyCallbackStatus(TypeDesc, ...)` supporting
+    `Struct`, `Union`, `Array`, HFA (with full `sig.ret.Alignment()` alignment honoring, including
+    over-aligned `>= 32 B` HFAs), SysV mixed GP/SSE, and hidden `sret` (`gp[0]` on x64, `x8` on
+    ARM64) across all five 64-bit ABIs and all four assembly trampolines.
+- **Diagnostic status, C++20 ergonomics, pool observability & standalone packaging**
+  ([`include/aotffi/aotffi.h`](./include/aotffi/aotffi.h),
+  [`include/aotffi/types.h`](./include/aotffi/types.h),
+  [`include/aotffi/classify.h`](./include/aotffi/classify.h),
+  [`include/aotffi/callback.h`](./include/aotffi/callback.h),
+  [`include/aotffi/format.h`](./include/aotffi/format.h),
+  [`cmake/aotffiConfig.cmake.in`](./cmake/aotffiConfig.cmake.in),
+  [`cmake/aotffi.pc.in`](./cmake/aotffi.pc.in),
+  [`CMakeLists.txt`](./CMakeLists.txt)):
+  - Added `AOTFFI_VERSION_MAJOR` / `MINOR` / `PATCH` compile-time macros.
+  - Added the `constexpr` scalar factories `TypeDesc::From<T>()` and `TypeDesc::Scalar()`, and the
+    borrowing `TypeDesc::Struct()`, `TypeDesc::Union()` and `TypeDesc::Array()` factories (deleting rvalue overloads to prevent dangling
+    borrows and mapping null `shared_ptr` to invalid descriptors instead of `kVoid`).
+  - Added host-ABI compile-time typed overloads `ClassifyCall<R(Args...)>()`,
+    `ClassifyCallStatus<R(Args...)>()`, `ClassifyCallback<R(Args...)>()`, and
+    `ClassifyCallbackStatus<R(Args...)>()`.
+  - Added one-shot `CreateCallbackSlot(config, out_handle, out_code_ptr)` with strong failure
+    guarantee (preserves any existing handle in `out_handle` on allocation/activation failure).
+  - Added `ClassifyStatus`, `ClassifyStatusMessage()`, `ClassifyCallStatus()`, and
+    `ClassifyCallbackStatus()`.
+  - Added optional `<aotffi/format.h>` header with `FormatSignature()`.
+  - Added `CallbackPoolStats`, `GetCallbackPoolStats()`, cache-line-aligned `SlotRecord`, and
+    `std::unique_ptr<SlotEntry>` ownership.
+  - Added optional `AOTFFI_INSTALL` CMake rules exporting `aotffi::aotffi` (using
+    `${CMAKE_INSTALL_INCLUDEDIR}` and `SameMinorVersion`) and relocatable `aotffi.pc`.
+
 ## [0.1.0] - 2026-12-06
 
 Initial standalone C++20 + static assembly release of `aotffi` (`project(aotffi VERSION 0.1.0)`),
@@ -58,35 +97,7 @@ shipped as an embeddable CMake static library (`aotffi::aotffi`) with zero runti
     embedding `aotffi` in one process never collide on `aotffi_call` or `aotffi_cb_dispatch`.
 - **Versioning API**
   ([`include/aotffi/aotffi.h`](./include/aotffi/aotffi.h), [`src/version.cc`](./src/version.cc)):
-  - Added compile-time macros `AOTFFI_VERSION_MAJOR`, `AOTFFI_VERSION_MINOR`,
-    `AOTFFI_VERSION_PATCH` and runtime `aotffi::GetVersion()` returning a static
-    `std::string_view` synchronized with the CMake target `VERSION` property.
-- **Diagnostic status, C++20 ergonomics, pool observability & CMake package install**
-  ([`include/aotffi/types.h`](./include/aotffi/types.h),
-  [`include/aotffi/classify.h`](./include/aotffi/classify.h),
-  [`include/aotffi/callback.h`](./include/aotffi/callback.h),
-  [`include/aotffi/format.h`](./include/aotffi/format.h),
-  [`cmake/aotffiConfig.cmake.in`](./cmake/aotffiConfig.cmake.in),
-  [`cmake/aotffi.pc.in`](./cmake/aotffi.pc.in),
-  [`CMakeLists.txt`](./CMakeLists.txt)):
-  - Added `TypeDesc::From<T>()`, `TypeDesc::Scalar()`, `TypeDesc::Struct()`, `TypeDesc::Union()`,
-    and `TypeDesc::Array()` `constexpr` factories, plus compile-time typed overloads
-    `ClassifyCall<R(Args...)>()`, `ClassifyCallStatus<R(Args...)>()`,
-    `ClassifyCallback<R(Args...)>()`, and `ClassifyCallbackStatus<R(Args...)>()`.
-  - Added one-shot `CreateCallbackSlot(config, out_handle, out_code_ptr)` with automatic slot
-    rollback on activation failure.
-  - Added `ClassifyStatus`, `ClassifyStatusMessage()`, `ClassifyCallStatus()`, and
-    `ClassifyCallbackStatus()` alongside the existing `bool` overloads.
-  - Added by-value aggregate returns (`Struct`, `Union`, `Array`, HFA, SysV mixed GP/SSE, and
-    hidden `sret`) in callbacks via `ClassifyCallback(TypeDesc, ...)` and
-    `ClassifyCallbackStatus(TypeDesc, ...)` across all five 64-bit ABIs and all four assembly
-    trampolines (`CallbackFrame` expanded to `288 B` with `indirect_ret` and `ret_fp[4][16]`).
-  - Added optional `<aotffi/format.h>` header with `FormatSignature(const CallSignature&)` and
-    `FormatSignature(const CallbackSignature&)`.
-  - Added `CallbackPoolStats` and `GetCallbackPoolStats()` plus cache-line-aligned
-    `SlotRecord` storage with exclusive `std::unique_ptr<SlotEntry>` ownership.
-  - Added optional `AOTFFI_INSTALL` CMake rules exporting `aotffi::aotffi` for
-    `find_package(aotffi CONFIG)` and installing `aotffi.pc` for `pkg-config`.
+  - Added `aotffi::GetVersion()` returning a static `std::string_view` synchronized with the CMake target `VERSION` property.
 - **Standalone CTest ABI verification suite**
   ([`tests/`](./tests/)):
   - Five self-contained test executables (`aotffi_test_classify`, `aotffi_test_calls`,

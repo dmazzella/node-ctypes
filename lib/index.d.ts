@@ -124,7 +124,7 @@ export type StructureClass = abstract new (...args: any[]) => CDataAggregate<any
  * (function pointer).
  * @category Types
  */
-export type FFIType = AnyType | StructureClass | PointerTypeDef | ArrayTypeDef | FuncPtrFactory;
+export type FFIType = AnyType | StructureClass | StructType | PointerTypeDef | ArrayTypeDef | FuncPtrFactory;
 
 // =============================================================================
 // Library & Function
@@ -169,7 +169,7 @@ export class Library {
    * Create a native callback. Note the argument order (return type, argument
    * types, function), which differs from {@link callback} and {@link CDLL.callback}.
    */
-  callback(returnType: AnyType, argTypes: AnyType[], fn: Function): Callback;
+  callback(returnType: AnyType | StructType, argTypes: (AnyType | StructType)[], fn: Function): Callback;
 
   /**
    * Get the address of a symbol in the library.
@@ -983,7 +983,7 @@ export type CallableCallback<TArgs extends readonly FFIType[], TRet extends FFIT
  * @category Callbacks
  */
 export class Callback {
-  constructor(fn: Function, returnType: AnyType, argTypes?: AnyType[]);
+  constructor(fn: Function, returnType: AnyType | StructType, argTypes?: (AnyType | StructType)[]);
   /** The callback function pointer, passable to native functions. Throws after `release()`. */
   readonly pointer: bigint;
   /** Return the function pointer, throwing if the callback has been released. */
@@ -2288,7 +2288,7 @@ export function load(path: string | null): Library;
  * @category Callbacks
  */
 type CallbackRestype = SimpleCDataConstructor | number | null;
-type NodeCallbackRestype = CallbackRestype | StructureClass | StructDef;
+type NodeCallbackRestype = CallbackRestype | StructureClass | StructDef | StructType;
 type CallbackArgs<T extends readonly FFIType[]> = { -readonly [K in keyof T]: JsFromCType<T[K]> };
 /** Results a `c_char_p` / `c_wchar_p` / `c_void_p` callback may return (CPython setfunc): no ctypes instances or memory views. */
 type PointerCallbackResult<Tag extends string> = Tag extends "string" ? string | Buffer | bigint | number | boolean | null : Tag extends "wstring" ? string | bigint | number | boolean | null : bigint | number | boolean | null;
@@ -2297,7 +2297,7 @@ type CallbackResult<T> = T extends null | SimpleCDataConstructor<"void">
   : // Pointer targets first: checking a pointer type against StructureClass would recurse.
     T extends PointerTypeDef | FuncPtrFactory
     ? never
-    : T extends StructureClass | StructDef | ArrayTypeDef
+    : T extends StructureClass | StructDef | StructType | ArrayTypeDef
       ? never
       : T extends SimpleCDataConstructor<infer Tag>
         ? Tag extends "string" | "wstring" | "pointer"
@@ -2307,11 +2307,13 @@ type CallbackResult<T> = T extends null | SimpleCDataConstructor<"void">
 
 type NodeCallbackResult<T> = T extends PointerTypeDef | FuncPtrFactory | ArrayTypeDef
   ? never
-  : T extends StructureClass
-    ? InstanceType<T> | Record<string, any>
-    : T extends StructDef
-      ? JsArgFromCType<T> | Buffer | Uint8Array | Record<string, any>
-      : CallbackResult<T>;
+  : T extends StructType
+    ? ArrayBuffer | ArrayBufferView | ReturnType<StructType["create"]>
+    : T extends StructureClass
+      ? InstanceType<T> | AggregateFieldsInput<InstanceType<T>>
+      : T extends StructDef<infer F>
+        ? StructBuffer<F> | FieldsInput<F> | ArrayBuffer | ArrayBufferView
+        : CallbackResult<T>;
 
 export function callback<TRet extends NodeCallbackRestype, const TArgs extends readonly FFIType[] = readonly []>(
   fn: (...args: CallbackArgs<TArgs>) => NodeCallbackResult<TRet>,

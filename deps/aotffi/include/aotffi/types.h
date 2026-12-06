@@ -644,22 +644,27 @@ struct TypeDesc {
   [[nodiscard]] static TypeDesc Struct(const StructLayout& layout) noexcept {
     return {.type = layout.IsUnion() ? TypeKind::kUnion : TypeKind::kStruct, .struct_info = &layout};
   }
+  static TypeDesc Struct(const StructLayout&&) = delete;
 
   [[nodiscard]] static TypeDesc Struct(const std::shared_ptr<StructLayout>& layout) noexcept {
-    return layout ? Struct(*layout) : TypeDesc{};
+    return layout ? Struct(*layout) : TypeDesc{.type = TypeKind::kStruct, .struct_info = nullptr};
   }
+  static TypeDesc Struct(const std::shared_ptr<StructLayout>&&) = delete;
 
   [[nodiscard]] static TypeDesc Union(const StructLayout& layout) noexcept {
     return {.type = TypeKind::kUnion, .struct_info = &layout};
   }
+  static TypeDesc Union(const StructLayout&&) = delete;
 
   [[nodiscard]] static TypeDesc Array(const ArrayLayout& layout) noexcept {
     return {.type = TypeKind::kArray, .array_info = &layout};
   }
+  static TypeDesc Array(const ArrayLayout&&) = delete;
 
   [[nodiscard]] static TypeDesc Array(const std::shared_ptr<ArrayLayout>& layout) noexcept {
-    return layout ? Array(*layout) : TypeDesc{};
+    return layout ? Array(*layout) : TypeDesc{.type = TypeKind::kArray, .array_info = nullptr};
   }
+  static TypeDesc Array(const std::shared_ptr<ArrayLayout>&&) = delete;
 
   template <typename T>
   [[nodiscard]] static constexpr TypeDesc From() noexcept {

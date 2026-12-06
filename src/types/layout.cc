@@ -1,5 +1,7 @@
 #include "types/layout.h"
 
+#include "addon.h"
+
 namespace ctypes {
 
 namespace {
@@ -67,6 +69,24 @@ static_assert(static_cast<int32_t>(CType::CTYPES_COUNT) == static_cast<int32_t>(
 
 }  // namespace
 
+void RecordRawWrite(Napi::Buffer<uint8_t> storage, std::span<uint8_t> field, Napi::Value source, bool by_value) {
+  if (storage.IsEmpty() || field.empty()) {
+    return;
+  }
+  const auto env = storage.Env();
+  const auto* addon = env.GetInstanceData<CTypesAddon>();
+  if (addon == nullptr || addon->record_aggregate_write.IsEmpty()) {
+    if (source.IsObject()) {
+      throw Napi::TypeError::New(env, "Storing managed aggregate memory requires the node-ctypes JS runtime");
+    }
+    return;
+  }
+  const auto offset = static_cast<size_t>(field.data() - storage.Data());
+  addon->record_aggregate_write.Call({storage, Napi::Number::New(env, static_cast<double>(offset)),
+                                      Napi::Number::New(env, static_cast<double>(field.size())), source,
+                                      Napi::Boolean::New(env, by_value)});
+}
+
 // ============================================================================
 // StructInfo - Logica principale (come CPython StgInfo)
 // ============================================================================
@@ -94,9 +114,7 @@ void StructInfo::Finalize() noexcept {
       has_address = has_address || field.struct_type->HasAddressFields();
     } else if (field.array_type) {
       field.array_type->Finalize();
-      const auto elem = field.array_type->GetElementStruct();
-      has_address =
-        has_address || (elem ? elem->HasAddressFields() : IsAddressCType(field.array_type->GetElementType()));
+      has_address = has_address || field.array_type->HasAddressFields();
     } else if (IsAddressCType(field.type)) {
       has_address = true;
     }
@@ -149,7 +167,8 @@ void StructInfo::AddArrayField(const std::string& name, std::shared_ptr<ArrayInf
 bool StructInfo::JSToStruct(Napi::Env env,
                             Napi::Object obj,
                             std::span<uint8_t> buffer,
-                            std::vector<Napi::ObjectReference>* owners) {
+                            std::vector<Napi::ObjectReference>* owners,
+                            Napi::Buffer<uint8_t> storage) {
   const size_t total_size = GetSize();
   if (buffer.size() < total_size) {
     Napi::TypeError::New(env, "Buffer too small for struct").ThrowAsJavaScriptException();
@@ -173,14 +192,14 @@ bool StructInfo::JSToStruct(Napi::Env env,
       if (owners && value.IsObject()) {
         owners->push_back(Napi::Persistent(value.As<Napi::Object>()));
       }
-      if (!field.array_type->JSToArray(env, value, field_bytes, owners)) {
+      if (!field.array_type->JSToArray(env, value, field_bytes, owners, storage)) {
         return false;
       }
     } else if (field.struct_type) {
       // Struttura annidata
       if (field.is_anonymous) {
         // Anonymous field: leggi i suoi campi direttamente dall'oggetto
-        if (!field.struct_type->JSToStruct(env, obj, field_bytes, owners)) {
+        if (!field.struct_type->JSToStruct(env, obj, field_bytes, owners, storage)) {
           return false;
         }
       } else {
@@ -194,6 +213,9 @@ bool StructInfo::JSToStruct(Napi::Env env,
           if (!CopyAggregateBytes(env, *bytes, field_bytes, std::format("Field {}", field.name))) {
             return false;
           }
+          if (!storage.IsEmpty() && field.struct_type->HasAddressFields()) {
+            RecordRawWrite(storage, field_bytes, value, true);
+          }
           continue;
         }
         if (!value.IsObject()) {
@@ -203,7 +225,7 @@ bool StructInfo::JSToStruct(Napi::Env env,
         if (owners) {
           owners->push_back(Napi::Persistent(value.As<Napi::Object>()));
         }
-        if (!field.struct_type->JSToStruct(env, value.As<Napi::Object>(), field_bytes, owners)) {
+        if (!field.struct_type->JSToStruct(env, value.As<Napi::Object>(), field_bytes, owners, storage)) {
           return false;
         }
       }
@@ -222,6 +244,11 @@ bool StructInfo::JSToStruct(Napi::Env env,
             .ThrowAsJavaScriptException();
         }
         return false;
+      }
+      if (!storage.IsEmpty() && IsPointerStorage(field.type)) {
+        RecordRawWrite(storage, field_bytes, value, false);
+      } else if (!storage.IsEmpty() && IsUnion()) {
+        RecordRawWrite(storage, field_bytes, env.Null(), false);
       }
     }
   }
@@ -282,6 +309,10 @@ ArrayInfo::ArrayInfo(CType element_type, size_t count, std::shared_ptr<StructInf
 
 ArrayInfo::~ArrayInfo() = default;
 
+bool ArrayInfo::HasAddressFields() const noexcept {
+  return element_struct_ ? element_struct_->HasAddressFields() : IsAddressCType(element_type_);
+}
+
 void ArrayInfo::Finalize() noexcept {
   if (element_struct_) {
     element_struct_->Finalize();
@@ -291,7 +322,8 @@ void ArrayInfo::Finalize() noexcept {
 bool ArrayInfo::JSToArray(Napi::Env env,
                           Napi::Value val,
                           std::span<uint8_t> buffer,
-                          std::vector<Napi::ObjectReference>* owners) {
+                          std::vector<Napi::ObjectReference>* owners,
+                          Napi::Buffer<uint8_t> storage) {
   if (buffer.size() < size_) {
     Napi::TypeError::New(env, "Buffer too small for array").ThrowAsJavaScriptException();
     return false;
@@ -322,8 +354,11 @@ bool ArrayInfo::JSToArray(Napi::Env env,
           if (!CopyAggregateBytes(env, *view, elem_bytes, std::format("Array element {}", i))) {
             return false;
           }
+          if (!storage.IsEmpty() && element_struct_->HasAddressFields()) {
+            RecordRawWrite(storage, elem_bytes, elem, true);
+          }
         } else if (elem.IsObject()) {
-          if (!element_struct_->JSToStruct(env, elem.As<Napi::Object>(), elem_bytes, owners)) {
+          if (!element_struct_->JSToStruct(env, elem.As<Napi::Object>(), elem_bytes, owners, storage)) {
             return false;
           }
         } else {
@@ -339,6 +374,9 @@ bool ArrayInfo::JSToArray(Napi::Env env,
           }
           return false;
         }
+        if (!storage.IsEmpty() && IsPointerStorage(element_type_)) {
+          RecordRawWrite(storage, elem_bytes, elem, false);
+        }
       }
     }
   } else if (const std::optional<std::span<uint8_t>> view =
@@ -346,6 +384,9 @@ bool ArrayInfo::JSToArray(Napi::Env env,
     // Byte già pronti (Buffer, TypedArray, DataView), della lunghezza esatta.
     if (!CopyAggregateBytes(env, *view, bytes, "Array")) {
       return false;
+    }
+    if (!storage.IsEmpty() && HasAddressFields()) {
+      RecordRawWrite(storage, bytes, val, true);
     }
   } else if (val.IsString() && (element_type_ == CType::CTYPES_INT8 || element_type_ == CType::CTYPES_UINT8 ||
                                 element_type_ == CType::CTYPES_CHAR)) {

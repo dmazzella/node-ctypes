@@ -91,7 +91,8 @@ Napi::Value ArrayType::Create(const Napi::CallbackInfo& info) {
   Napi::Buffer<uint8_t> buffer = Napi::Buffer<uint8_t>::New(env, size);
 
   if (info.Length() > 0) {
-    if (!array_info_->JSToArray(env, info[0], std::span(buffer.Data(), size))) {
+    if (!array_info_->JSToArray(env, info[0], std::span(buffer.Data(), size), nullptr,
+                                array_info_->HasAddressFields() ? buffer : Napi::Buffer<uint8_t>{})) {
       return env.Undefined();
     }
   } else {

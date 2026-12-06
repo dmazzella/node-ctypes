@@ -54,6 +54,10 @@ and those views see the C values, not the constructor's field writes. This
 differs from a function returning a class by value, which skips the constructor.
 Pointer fields copy the address, not the pointed-to memory.
 
+`callback()`, `threadSafeCallback()` and `CDLL.callback()` can also return a struct or union **by value**. Return a matching instance or an object of named fields. Functional `struct()`/`union()` definitions and native `StructType` descriptors also accept bytes (`Buffer`, an ArrayBuffer view, or `ArrayBuffer`); a native descriptor accepts its own `create()` result. The byte range must cover the declared layout. Mirrored views are refreshed before the copy. `CFUNCTYPE`/`WINFUNCTYPE` may call a C function that returns an aggregate, but, as in CPython, cannot construct a JS-backed callback with that restype.
+
+When a returned field points to JS storage managed by node-ctypes, the owners of the addresses **actually copied** stay alive until the environment exits, even if the source is mutated or the callback is released. Such returns emit `RuntimeWarning`, just like managed string results. This also applies to `new Callback`, `new ThreadSafeCallback` and `Library.callback`. Raw pointer bits supplied by the caller carry no ownership: the caller must keep that memory valid for as long as C uses it.
+
 An argument declared as a `CFUNCTYPE` prototype is received as a callable
 instance of that prototype (`arg instanceof Proto`), not as an address.
 

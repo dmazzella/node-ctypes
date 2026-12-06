@@ -3,8 +3,14 @@
 Diagrammi Mermaid dei percorsi nel livello JavaScript e nell'addon C++.
 L'addon usa esclusivamente `aotffi`. I diagrammi descrivono i registri,
 `DirectCallFrame` e gli stub statici. Vedi la [guida di build](./guides/getting-started.md#building-from-source).
-Riferimento: versione 2.17.3 (`2026-12-06`, sezione
-[2.17.3](./CHANGELOG.md#2173---2026-12-06) del CHANGELOG: riorganizzazione
+Riferimento: versione 2.18.0 (`2026-12-06`, sezione
+[2.18.0](./CHANGELOG.md#2180---2026-12-06) del CHANGELOG: `aotffi 0.2.0` con
+ritorno di aggregati by-value nei callback su tutte e 5 le ABI — `CallbackFrame`
+da `288 B`, `alignas(64)` HFA scratch, `ClassifyStatus`, `CreateCallbackSlot`,
+`getCallbackPoolStats()` — integrati nei callback Node-specific con retention
+degli owner puntatore `setAggregateOwnershipHooks`/`retainCallbackResultBytes`,
+simbolo privato `structLayout` e parità CPython invariata su `CFUNCTYPE`; oltre
+a [2.17.3](./CHANGELOG.md#2173---2026-12-06): riorganizzazione
 modulare di `src/` e `lib/` con verifica statica del grafo moduli
 ([check_modules.mjs](./tests/check_modules.mjs)), codec `DataView` compilati per
 record numerici ([record-codec.js](./lib/call/record-codec.js) /

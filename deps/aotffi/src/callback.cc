@@ -495,7 +495,9 @@ extern "C" uint32_t aotffi_cb_dispatch(uint32_t slot_index, aotffi::CallbackFram
   const CbReturnKind ret_kind = sig.return_kind;
   void* ret_ptr = frame->ret_bytes;
   size_t zero_bytes = sizeof(frame->ret_bytes);
-  alignas(16) uint8_t agg_buf[64];
+  // Un risultato in registri occupa al massimo quattro registri SIMD; il suo allineamento non supera la dimensione.
+  constexpr size_t kRegisterBytes = sizeof(CallbackFrame::ret_fp);
+  alignas(kRegisterBytes) uint8_t agg_buf[kRegisterBytes];
   const uint8_t* agg_ret_src = nullptr;
 
   if (sig.ret.IsIndirect() || sig.ret.kind == ReturnKind::kSysvMixed || sig.ret.kind == ReturnKind::kAArch64Hfa)

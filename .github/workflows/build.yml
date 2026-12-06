@@ -75,9 +75,18 @@ jobs:
           CC: clang
           CXX: clang++
         run: |
-          cmake -S deps/aotffi -B build-aotffi-clang -DCMAKE_BUILD_TYPE=Release
+          libdir="lib/$(gcc -dumpmachine)"
+          prefix="$RUNNER_TEMP/aotffi install"
+          cmake -S deps/aotffi -B build-aotffi-clang -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_LIBDIR="$libdir" -DCMAKE_INSTALL_INCLUDEDIR="sdk headers"
           cmake --build build-aotffi-clang --parallel 2
           ctest --test-dir build-aotffi-clang --output-on-failure
+          cmake --install build-aotffi-clang --prefix "$prefix"
+          export PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$prefix/$libdir/pkgconfig"
+          pkg-config --cflags --libs aotffi > "$RUNNER_TEMP/aotffi.rsp"
+          printf '%s\n' '#include <aotffi/aotffi.h>' 'int main() { return aotffi::GetVersion().empty(); }' |
+            "$CXX" -std=c++20 -x c++ - @"$RUNNER_TEMP/aotffi.rsp" -o "$RUNNER_TEMP/aotffi-consumer"
+          "$RUNNER_TEMP/aotffi-consumer"
 
       - name: Install dependencies
         run: |

@@ -307,7 +307,7 @@ CTYPES_NOINLINE void HandleCallbackCallFailure(Napi::Env env,
 // Tipi di un callback (info[1] ritorno, info[2] argomenti): CType primitivi
 // (convertiti con CToJS / JSToC) e struct/union per valore (argomenti e, per
 // callback()/threadSafeCallback(), anche ritorno). Gli array non sono ammessi.
-void ParseCallbackTypes(const Napi::CallbackInfo& info, CallbackBaseData& data) {
+Napi::Function PrepareCallbackFunction(const Napi::CallbackInfo& info, CallbackBaseData& data) {
   CType& return_type = data.return_type;
   std::vector<TypeSpec>& arg_types = data.arg_types;
   Napi::Env env = info.Env();
@@ -371,6 +371,24 @@ void ParseCallbackTypes(const Napi::CallbackInfo& info, CallbackBaseData& data) 
   data.simple_args =
     arg_types.size() <= kMaxInlineCallbackArgs &&
     std::ranges::all_of(arg_types, [](const TypeSpec& s) { return !s.struct_info && !s.scalar_buffer; });
+  const auto fn = info[0].As<Napi::Function>();
+  if (data.return_struct) {
+    const bool has_addresses = data.return_struct->HasAddressFields();
+    if (data.addon != nullptr && !data.addon->aggregate_callback_factory.IsEmpty()) {
+      const auto wrapped = data.addon->aggregate_callback_factory.Call(
+        {fn, Napi::Number::New(env, static_cast<double>(data.return_struct->GetSize())),
+         Napi::Boolean::New(env, has_addresses)});
+      if (!wrapped.IsFunction()) {
+        throw Napi::TypeError::New(env, "Aggregate callback factory must return a function");
+      }
+      return wrapped.As<Napi::Function>();
+    }
+    if (has_addresses) {
+      throw Napi::TypeError::New(
+        env, "Aggregate callback results that may contain pointers require the node-ctypes JS runtime");
+    }
+  }
+  return fn;
 }
 
 Napi::FunctionReference CallbackBufferAllocator(const Napi::CallbackInfo& info, bool& use_native_pool) {
@@ -557,9 +575,7 @@ Callback::Callback(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Callback>(
   data_ = std::make_shared<CallbackData>();
   data_->thread_id = std::this_thread::get_id();
   data_->addon = env.GetInstanceData<CTypesAddon>();
-  data_->js_function_ref = Napi::Persistent(info[0].As<Napi::Function>());
-
-  ParseCallbackTypes(info, *data_);
+  data_->js_function_ref = Napi::Persistent(PrepareCallbackFunction(info, *data_));
   data_->buffer_allocator_ref = CallbackBufferAllocator(info, data_->use_native_snapshot_pool);
   // info[7]: { use_errno, use_last_error } di un prototipo CFUNCTYPE / WINFUNCTYPE.
   if (info.Length() > 7 && info[7].IsObject()) {

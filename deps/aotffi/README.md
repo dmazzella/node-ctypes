@@ -42,7 +42,8 @@ int main() {
   };
 
   aotffi::CallSignature sig;
-  assert(aotffi::ClassifyCall({.type = aotffi::TypeKind::kInt32}, args, 2, false, sig));
+  const bool ok = aotffi::ClassifyCall({.type = aotffi::TypeKind::kInt32}, args, 2, false, sig);
+  assert(ok);
 
   int32_t a = 10;
   double b = 2.5;

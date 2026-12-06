@@ -139,6 +139,8 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
 
  public:
   Napi::FunctionReference numeric_record_factory;
+  Napi::FunctionReference aggregate_callback_factory;
+  Napi::FunctionReference record_aggregate_write;
 
   // Thread JS: registra un oggetto da avvisare alla chiusura dell'environment
   // (subito, se è già iniziata).
@@ -209,6 +211,7 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   Napi::Value SetCapturedErrno(const Napi::CallbackInfo& info);
   Napi::Value SetArgumentError(const Napi::CallbackInfo& info);
   Napi::Value SetNumericRecordFactory(const Napi::CallbackInfo& info);
+  Napi::Value SetAggregateOwnershipHooks(const Napi::CallbackInfo& info);
   Napi::Value SetEntryExtrasConverter(const Napi::CallbackInfo& info);
   // checkArgument(index, type, value): FFIFunction::CheckArgument.
   Napi::Value CheckArgument(const Napi::CallbackInfo& info);

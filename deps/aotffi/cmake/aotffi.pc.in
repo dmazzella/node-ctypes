@@ -1,7 +1,7 @@
-prefix=@CMAKE_INSTALL_PREFIX@
+prefix=@AOTFFI_PC_PREFIX@
 exec_prefix=${prefix}
-libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
-includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+libdir=${pcfiledir}/..
+includedir=@AOTFFI_PC_INCLUDEDIR@
 
 Name: aotffi
 Description: Standalone C++20 AOT Foreign Function Interface library with zero JIT

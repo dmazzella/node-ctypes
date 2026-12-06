@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.15 FATAL_ERROR)
 
-project(aotffi VERSION 0.1.0 LANGUAGES CXX)
+project(aotffi VERSION 0.2.0 LANGUAGES CXX)
 
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     set(AOTFFI_IS_TOP_LEVEL TRUE)
@@ -202,10 +202,12 @@ set_target_properties(
                CXX_STANDARD_REQUIRED ON
                CXX_EXTENSIONS OFF)
 
+include(GNUInstallDirs)
+
 target_include_directories(
     aotffi
     PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
-           "$<INSTALL_INTERFACE:include>")
+           "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 
 if(WIN32 AND MSVC)
     target_include_directories(aotffi PRIVATE "${_AOTFFI_GEN_DIR}")
@@ -244,7 +246,6 @@ endif()
 
 option(AOTFFI_INSTALL "Generate CMake install rules for aotffi" ${AOTFFI_IS_TOP_LEVEL})
 if(AOTFFI_INSTALL)
-    include(GNUInstallDirs)
     include(CMakePackageConfigHelpers)
 
     install(TARGETS aotffi
@@ -266,17 +267,37 @@ if(AOTFFI_INSTALL)
     write_basic_package_version_file(
         "${CMAKE_CURRENT_BINARY_DIR}/aotffiConfigVersion.cmake"
         VERSION "${PROJECT_VERSION}"
-        COMPATIBILITY SameMajorVersion)
+        COMPATIBILITY SameMinorVersion)
     install(FILES
             "${CMAKE_CURRENT_BINARY_DIR}/aotffiConfig.cmake"
             "${CMAKE_CURRENT_BINARY_DIR}/aotffiConfigVersion.cmake"
             DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/aotffi")
 
+    set(_aotffi_pc "${CMAKE_CURRENT_BINARY_DIR}/aotffi.pc")
+    set(_aotffi_pc_output "${_aotffi_pc}")
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        # A fixed libdir cannot locate headers moved by cmake --install --prefix.
+        set(AOTFFI_PC_PREFIX "@AOTFFI_PC_INSTALL_PREFIX@")
+        set(_aotffi_pc_output "${_aotffi_pc}.in")
+        install(CODE [[string(REPLACE " " "\\ " AOTFFI_PC_INSTALL_PREFIX "${CMAKE_INSTALL_PREFIX}")]])
+        install(CODE "configure_file([[${_aotffi_pc_output}]] [[${_aotffi_pc}]] @ONLY)")
+    else()
+        file(RELATIVE_PATH _aotffi_pc_to_prefix "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+                           "${CMAKE_INSTALL_PREFIX}")
+        string(REGEX REPLACE "/$" "" _aotffi_pc_to_prefix "${_aotffi_pc_to_prefix}")
+        set(AOTFFI_PC_PREFIX "\${pcfiledir}/${_aotffi_pc_to_prefix}")
+    endif()
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+        set(AOTFFI_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+    else()
+        set(AOTFFI_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+    endif()
+    string(REPLACE " " "\\ " AOTFFI_PC_INCLUDEDIR "${AOTFFI_PC_INCLUDEDIR}")
     configure_file(
         "${CMAKE_CURRENT_SOURCE_DIR}/cmake/aotffi.pc.in"
-        "${CMAKE_CURRENT_BINARY_DIR}/aotffi.pc"
+        "${_aotffi_pc_output}"
         @ONLY)
-    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/aotffi.pc"
+    install(FILES "${_aotffi_pc}"
             DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
 endif()
 

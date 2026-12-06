@@ -5,6 +5,44 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.18.0] - 2026-12-06
+
+By-value struct/union callback returns on Node-specific callbacks, `getCallbackPoolStats()`,
+and standalone `aotffi 0.2.0` C++20 & ABI parity release.
+
+### Added
+
+- **By-value struct and union callback returns (Node-specific APIs)**
+  ([`src/callback/`](./src/callback/), [`src/types/`](./src/types/),
+  [`lib/call/callback/conversions.js`](./lib/call/callback/conversions.js),
+  [`lib/memory/ownership.js`](./lib/memory/ownership.js),
+  [`guides/callbacks.md`](./guides/callbacks.md)):
+  - `callback()`, `threadSafeCallback()`, and `lib.callback()` now support by-value
+    `Structure`, `Union`, functional `struct()`/`union()`, and native `StructType` return
+    types across all five 64-bit ABIs (small GP registers, GP pairs, SysV mixed GP/SSE,
+    ARM64 HFAs, and hidden `sret`).
+  - Managed pointer and string fields inside returned aggregates (`c_char_p`, `c_wchar_p`,
+    `POINTER(T)`, callbacks, and raw `StructType` leases) are snapshotted before emitting
+    `RuntimeWarning` and retained so C never receives dangling pointers after GC.
+  - Identity callbacks (`callback(x => x, T, [T])`) on functional `struct()` definitions work
+    identically in both default and mirror (`NODE_CTYPES_NO_EXTERNAL_BUFFERS=1`) modes via the
+    private `structLayout` symbol.
+  - `CFUNCTYPE` and `WINFUNCTYPE` keep rejecting aggregate return types (including native
+    `StructType` descriptors) for full CPython `ctypes` parity.
+- **Callback pool observability**
+  ([`src/addon.cc`](./src/addon.cc), [`lib/bootstrap.js`](./lib/bootstrap.js),
+  [`lib/index.d.ts`](./lib/index.d.ts)):
+  - Exported `getCallbackPoolStats()` returning `{ capacity, active, reserved, retiring, inFlight, free }`.
+- **Standalone `aotffi 0.2.0`** ([`deps/aotffi/CHANGELOG.md`](./deps/aotffi/CHANGELOG.md),
+  [`deps/aotffi/guides/`](./deps/aotffi/guides/)):
+  - Added by-value aggregate callback returns across all four assembly trampolines
+    (`CallbackFrame` `288 B`, `alignas(64)` HFA register scratch), `ClassifyStatus` /
+    `ClassifyCallStatus` / `ClassifyCallbackStatus`, `TypeDesc::From<T>()` / `Struct()` /
+    `Union()` / `Array()`, host-ABI typed `ClassifyCall<R(Args...)>()` /
+    `ClassifyCallback<R(Args...)>()`, `CreateCallbackSlot()`, optional `<aotffi/format.h>`,
+    `AOTFFI_VERSION_*` macros, relocatable `CMake` + `pkg-config` (`aotffi.pc`) install rules,
+    and standalone `deps/aotffi/guides/`.
+
 ## [2.17.3] - 2026-12-06
 
 Modular `src/` and `lib/` architecture reorganization, `aotffi` correctness &
@@ -3589,7 +3627,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.17.3...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.18.0...HEAD
+[2.18.0]: https://github.com/dmazzella/node-ctypes/compare/v2.17.3...v2.18.0
 [2.17.3]: https://github.com/dmazzella/node-ctypes/compare/v2.17.2...v2.17.3
 [2.17.2]: https://github.com/dmazzella/node-ctypes/compare/v2.17.1...v2.17.2
 [2.17.1]: https://github.com/dmazzella/node-ctypes/compare/v2.17.0...v2.17.1

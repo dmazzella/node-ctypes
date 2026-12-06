@@ -55,7 +55,7 @@ inline void ZeroCallbackReturn(const CallbackBaseData& data, void* ret) noexcept
 }
 
 // Helper condivisi tra callback.cc e callback_threadsafe.cc.
-void ParseCallbackTypes(const Napi::CallbackInfo& info, CallbackBaseData& data);
+Napi::Function PrepareCallbackFunction(const Napi::CallbackInfo& info, CallbackBaseData& data);
 Napi::FunctionReference CallbackBufferAllocator(const Napi::CallbackInfo& info, bool& use_native_pool);
 void RecordCallbackError(CallbackBaseData* data, std::string message);
 void InvokeCallbackOnJsThread(Napi::Env env,
