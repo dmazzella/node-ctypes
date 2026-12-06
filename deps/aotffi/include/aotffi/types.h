@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -637,6 +638,81 @@ struct TypeDesc {
   TypeKind type = TypeKind::kVoid;
   const StructLayout* struct_info = nullptr;
   const ArrayLayout* array_info = nullptr;
+
+  [[nodiscard]] static constexpr TypeDesc Scalar(TypeKind kind) noexcept { return {.type = kind}; }
+
+  [[nodiscard]] static TypeDesc Struct(const StructLayout& layout) noexcept {
+    return {.type = layout.IsUnion() ? TypeKind::kUnion : TypeKind::kStruct, .struct_info = &layout};
+  }
+
+  [[nodiscard]] static TypeDesc Struct(const std::shared_ptr<StructLayout>& layout) noexcept {
+    return layout ? Struct(*layout) : TypeDesc{};
+  }
+
+  [[nodiscard]] static TypeDesc Union(const StructLayout& layout) noexcept {
+    return {.type = TypeKind::kUnion, .struct_info = &layout};
+  }
+
+  [[nodiscard]] static TypeDesc Array(const ArrayLayout& layout) noexcept {
+    return {.type = TypeKind::kArray, .array_info = &layout};
+  }
+
+  [[nodiscard]] static TypeDesc Array(const std::shared_ptr<ArrayLayout>& layout) noexcept {
+    return layout ? Array(*layout) : TypeDesc{};
+  }
+
+  template <typename T>
+  [[nodiscard]] static constexpr TypeDesc From() noexcept {
+    using U = std::remove_cv_t<T>;
+    if constexpr (std::same_as<U, void>) {
+      return Scalar(TypeKind::kVoid);
+    } else if constexpr (std::same_as<U, bool>) {
+      return Scalar(TypeKind::kBool);
+    } else if constexpr (std::same_as<U, char>) {
+      return Scalar(TypeKind::kChar);
+    } else if constexpr (std::same_as<U, wchar_t>) {
+      return Scalar(TypeKind::kWChar);
+    } else if constexpr (std::same_as<U, int8_t>) {
+      return Scalar(TypeKind::kInt8);
+    } else if constexpr (std::same_as<U, uint8_t>) {
+      return Scalar(TypeKind::kUint8);
+    } else if constexpr (std::same_as<U, int16_t>) {
+      return Scalar(TypeKind::kInt16);
+    } else if constexpr (std::same_as<U, uint16_t>) {
+      return Scalar(TypeKind::kUint16);
+    } else if constexpr (std::same_as<U, int32_t>) {
+      return Scalar(TypeKind::kInt32);
+    } else if constexpr (std::same_as<U, uint32_t>) {
+      return Scalar(TypeKind::kUint32);
+    } else if constexpr (std::same_as<U, int64_t>) {
+      return Scalar(TypeKind::kInt64);
+    } else if constexpr (std::same_as<U, uint64_t>) {
+      return Scalar(TypeKind::kUint64);
+    } else if constexpr (std::same_as<U, long>) {
+      return Scalar(TypeKind::kLong);
+    } else if constexpr (std::same_as<U, unsigned long>) {
+      return Scalar(TypeKind::kULong);
+    } else if constexpr (std::same_as<U, long long>) {
+      return Scalar(TypeKind::kInt64);
+    } else if constexpr (std::same_as<U, unsigned long long>) {
+      return Scalar(TypeKind::kUint64);
+    } else if constexpr (std::same_as<U, float>) {
+      return Scalar(TypeKind::kFloat);
+    } else if constexpr (std::same_as<U, double>) {
+      return Scalar(TypeKind::kDouble);
+    } else if constexpr (std::same_as<U, long double>) {
+      return Scalar(TypeKind::kLongDouble);
+    } else if constexpr (std::same_as<U, const char*> || std::same_as<U, char*>) {
+      return Scalar(TypeKind::kString);
+    } else if constexpr (std::same_as<U, const wchar_t*> || std::same_as<U, wchar_t*>) {
+      return Scalar(TypeKind::kWString);
+    } else if constexpr (std::is_pointer_v<U>) {
+      return Scalar(TypeKind::kPointer);
+    } else {
+      static_assert(std::is_void_v<U>,
+                    "Unsupported type for TypeDesc::From<T>(); use Struct/Union/Array for composites");
+    }
+  }
 };
 
 }  // namespace aotffi

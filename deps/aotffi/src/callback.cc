@@ -46,10 +46,17 @@ struct SlotEntry {
 // - kSlotReservedBit: allocated by AllocateCallbackSlot, not yet activated
 // - kSlotActiveBit | in_flight: published once by ActivateCallbackSlot; accepting C entries
 // - in_flight (> 0, top bits clear): retired by SlotHandle::reset(), waiting for last C caller to exit
-struct SlotRecord {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+struct alignas(64) SlotRecord {
   std::atomic<uint64_t> state{0};
-  std::shared_ptr<SlotEntry> entry;
+  std::unique_ptr<SlotEntry> entry;
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 std::array<SlotRecord, kMaxCallbacks> g_slots{};
 std::mutex g_slot_mutex;
@@ -216,15 +223,47 @@ void FillCallbackArgPointers(const CallbackSignature& sig,
   }
 }
 
-void InvokeHandlerNoexcept(const SlotEntry* entry, CallbackFrame* frame, void** arg_ptrs) noexcept {
+void ZeroReturnStorage(void* ret_ptr, size_t zero_bytes) noexcept {
+  if (ret_ptr != nullptr && zero_bytes > 0) {
+    std::memset(ret_ptr, 0, zero_bytes);
+  }
+}
+
+void FinalizeCompositeReturn(const ReturnPlacement& ret, CallbackFrame* frame, const uint8_t* agg_buf) noexcept {
+  if (ret.kind == ReturnKind::kSysvMixed) {
+    std::memset(frame->ret_bytes, 0, sizeof(frame->ret_bytes));
+    std::memset(frame->ret_fp[0], 0, 32);
+    const size_t len0 = std::min<size_t>(ret.size, 8);
+    if (ret.eb0 == EightbyteMode::kSse) {
+      std::memcpy(frame->ret_fp[ret.reg0], agg_buf, len0);
+    } else if (ret.eb0 == EightbyteMode::kGp) {
+      std::memcpy(frame->ret_bytes + static_cast<size_t>(ret.reg0) * 8, agg_buf, len0);
+    }
+    if (ret.size > 8 && ret.eb1 != EightbyteMode::kNone) {
+      const size_t len1 = ret.size - 8;
+      if (ret.eb1 == EightbyteMode::kSse) {
+        std::memcpy(frame->ret_fp[ret.reg1], agg_buf + 8, len1);
+      } else {
+        std::memcpy(frame->ret_bytes + static_cast<size_t>(ret.reg1) * 8, agg_buf + 8, len1);
+      }
+    }
+  } else if (ret.kind == ReturnKind::kAArch64Hfa) {
+    std::memset(frame->ret_fp, 0, sizeof(frame->ret_fp));
+    for (uint8_t e = 0; e < ret.hfa_count; ++e) {
+      std::memcpy(frame->ret_fp[e], agg_buf + static_cast<size_t>(e) * ret.hfa_elem_size, ret.hfa_elem_size);
+    }
+  }
+}
+
+void InvokeHandlerNoexcept(const SlotEntry* entry, void* ret_ptr, size_t zero_bytes, void** arg_ptrs) noexcept {
   const int saved_errno = errno;
 #ifdef _WIN32
   const DWORD saved_gle = ::GetLastError();
 #endif
   try {
-    entry->handler(frame->ret_bytes, arg_ptrs, entry->context);
+    entry->handler(ret_ptr, arg_ptrs, entry->context);
   } catch (const std::bad_alloc&) {
-    std::memset(frame->ret_bytes, 0, sizeof(frame->ret_bytes));
+    ZeroReturnStorage(ret_ptr, zero_bytes);
     if (entry->on_error != nullptr) {
       entry->on_error(entry->context, "out of memory");
     }
@@ -233,7 +272,7 @@ void InvokeHandlerNoexcept(const SlotEntry* entry, CallbackFrame* frame, void** 
 #endif
     errno = saved_errno;
   } catch (const std::exception& e) {
-    std::memset(frame->ret_bytes, 0, sizeof(frame->ret_bytes));
+    ZeroReturnStorage(ret_ptr, zero_bytes);
     if (entry->on_error != nullptr) {
       entry->on_error(entry->context, e.what());
     }
@@ -242,7 +281,7 @@ void InvokeHandlerNoexcept(const SlotEntry* entry, CallbackFrame* frame, void** 
 #endif
     errno = saved_errno;
   } catch (...) {
-    std::memset(frame->ret_bytes, 0, sizeof(frame->ret_bytes));
+    ZeroReturnStorage(ret_ptr, zero_bytes);
     if (entry->on_error != nullptr) {
       entry->on_error(entry->context, "unhandled callback exception");
     }
@@ -253,7 +292,11 @@ void InvokeHandlerNoexcept(const SlotEntry* entry, CallbackFrame* frame, void** 
   }
 }
 
-AOTFFI_NOINLINE uint32_t DispatchCallbackHeap(const SlotEntry* entry, CallbackFrame* frame) noexcept {
+AOTFFI_NOINLINE uint32_t DispatchCallbackHeap(const SlotEntry* entry,
+                                              CallbackFrame* frame,
+                                              void* ret_ptr,
+                                              size_t zero_bytes,
+                                              const uint8_t* agg_buf) noexcept {
   const CallbackSignature& sig = entry->sig;
   const int saved_errno_on_err = errno;
 #ifdef _WIN32
@@ -273,22 +316,21 @@ AOTFFI_NOINLINE uint32_t DispatchCallbackHeap(const SlotEntry* entry, CallbackFr
     }
     alignas(16) uint64_t dummy_zero = 0;
     FillCallbackArgPointers(sig, frame, heap_ptrs.data(), scratch_cursor, scratch_rem, dummy_zero);
-    InvokeHandlerNoexcept(entry, frame, heap_ptrs.data());
+    InvokeHandlerNoexcept(entry, ret_ptr, zero_bytes, heap_ptrs.data());
+    if (agg_buf != nullptr) [[unlikely]] {
+      FinalizeCompositeReturn(sig.ret, frame, agg_buf);
+    }
 
-    const int saved_errno = errno;
-#ifdef _WIN32
-    const DWORD saved_gle = ::GetLastError();
-#endif
     {
+      const PreserveSystemErrors saved;
       auto release_ptrs = std::move(heap_ptrs);
       auto release_scratch = std::move(heap_scratch);
     }
-#ifdef _WIN32
-    ::SetLastError(saved_gle);
-#endif
-    errno = saved_errno;
   } catch (...) {
-    std::memset(frame->ret_bytes, 0, sizeof(frame->ret_bytes));
+    ZeroReturnStorage(ret_ptr, zero_bytes);
+    if (agg_buf != nullptr) [[unlikely]] {
+      FinalizeCompositeReturn(sig.ret, frame, agg_buf);
+    }
     if (entry->on_error != nullptr) {
       entry->on_error(entry->context, "out of memory");
     }
@@ -358,7 +400,7 @@ bool ActivateCallbackSlot(const SlotHandle& handle, CallbackSlotConfig config) {
   if (g_slots[slot].state.load(std::memory_order_acquire) != kSlotReservedBit) {
     return false;
   }
-  auto entry = std::make_shared<SlotEntry>();
+  auto entry = std::make_unique<SlotEntry>();
   entry->sig = std::move(config.sig);
   entry->handler = config.handler;
   entry->context = config.context;
@@ -381,6 +423,26 @@ bool ActivateCallbackSlot(const SlotHandle& handle, CallbackSlotConfig config) {
     return false;
   }
   return true;
+}
+
+CallbackPoolStats GetCallbackPoolStats() noexcept {
+  CallbackPoolStats stats;
+  stats.capacity = kMaxCallbacks;
+  for (const SlotRecord& rec : g_slots) {
+    const uint64_t s = rec.state.load(std::memory_order_acquire);
+    if (s == 0) {
+      ++stats.free;
+    } else if (s == kSlotReservedBit) {
+      ++stats.reserved;
+    } else if ((s & kSlotActiveBit) != 0) {
+      ++stats.active;
+      stats.in_flight += static_cast<size_t>(s & kSlotInFlightMask);
+    } else {
+      ++stats.retiring;
+      stats.in_flight += static_cast<size_t>(s & kSlotInFlightMask);
+    }
+  }
+  return stats;
 }
 
 }  // namespace aotffi
@@ -431,11 +493,36 @@ extern "C" uint32_t aotffi_cb_dispatch(uint32_t slot_index, aotffi::CallbackFram
 
   const CallbackSignature& sig = entry->sig;
   const CbReturnKind ret_kind = sig.return_kind;
+  void* ret_ptr = frame->ret_bytes;
+  size_t zero_bytes = sizeof(frame->ret_bytes);
+  alignas(16) uint8_t agg_buf[64];
+  const uint8_t* agg_ret_src = nullptr;
+
+  if (sig.ret.IsIndirect() || sig.ret.kind == ReturnKind::kSysvMixed || sig.ret.kind == ReturnKind::kAArch64Hfa)
+    [[unlikely]] {
+    if (sig.ret.IsIndirect()) {
+      void* sret = (sig.ret.kind == ReturnKind::kSretGp0) ? reinterpret_cast<void*>(frame->gp[0])
+                                                          : reinterpret_cast<void*>(frame->indirect_ret);
+      if (sig.ret.kind == ReturnKind::kSretGp0) {
+        std::memcpy(frame->ret_bytes, &sret, sizeof(sret));
+      }
+      ret_ptr = sret;
+      zero_bytes = sig.ret.size;
+    } else {
+      std::memset(agg_buf, 0, sig.ret.size);
+      ret_ptr = agg_buf;
+      zero_bytes = sig.ret.size;
+      agg_ret_src = agg_buf;
+    }
+  }
 
   if (entry->require_weak_lock) {
     flight_guard.pinned = entry->weak_owner.lock();
     if (!flight_guard.pinned) [[unlikely]] {
-      std::memset(frame->ret_bytes, 0, sizeof(frame->ret_bytes));
+      ZeroReturnStorage(ret_ptr, zero_bytes);
+      if (agg_ret_src != nullptr) {
+        FinalizeCompositeReturn(sig.ret, frame, agg_ret_src);
+      }
       return static_cast<uint32_t>(ret_kind);
     }
   }
@@ -447,20 +534,26 @@ extern "C" uint32_t aotffi_cb_dispatch(uint32_t slot_index, aotffi::CallbackFram
     for (size_t i = 0; i < argc; ++i) {
       inline_ptrs[i] = &frame->gp[i];
     }
-    InvokeHandlerNoexcept(entry, frame, inline_ptrs);
+    InvokeHandlerNoexcept(entry, ret_ptr, zero_bytes, inline_ptrs);
+    if (agg_ret_src != nullptr) [[unlikely]] {
+      FinalizeCompositeReturn(sig.ret, frame, agg_ret_src);
+    }
     return static_cast<uint32_t>(ret_kind);
   }
 
   static constexpr size_t kInlineArgPtrs = 16;
   static constexpr size_t kInlineScratchBytes = 256;
   if (argc > kInlineArgPtrs || sig.scratch_bytes > kInlineScratchBytes || sig.max_scratch_align > 16) [[unlikely]] {
-    return DispatchCallbackHeap(entry, frame);
+    return DispatchCallbackHeap(entry, frame, ret_ptr, zero_bytes, agg_ret_src);
   }
 
   void* inline_ptrs[kInlineArgPtrs];
   alignas(16) uint8_t inline_scratch[kInlineScratchBytes];
   alignas(16) uint64_t dummy_zero = 0;
   FillCallbackArgPointers(sig, frame, inline_ptrs, inline_scratch, kInlineScratchBytes, dummy_zero);
-  InvokeHandlerNoexcept(entry, frame, inline_ptrs);
+  InvokeHandlerNoexcept(entry, ret_ptr, zero_bytes, inline_ptrs);
+  if (agg_ret_src != nullptr) [[unlikely]] {
+    FinalizeCompositeReturn(sig.ret, frame, agg_ret_src);
+  }
   return static_cast<uint32_t>(ret_kind);
 }

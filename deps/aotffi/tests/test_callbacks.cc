@@ -607,6 +607,340 @@ void TestDispatchAllocationFailure() {
 }
 #endif
 
+void TestCallbackPoolStats() {
+  const auto before = GetCallbackPoolStats();
+  AOTFFI_CHECK(before.capacity == kMaxCallbacks);
+  AOTFFI_CHECK(before.active + before.reserved + before.retiring + before.free == before.capacity);
+
+  SlotHandle slot;
+  void* code = nullptr;
+  AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
+  const auto reserved = GetCallbackPoolStats();
+  AOTFFI_CHECK(reserved.reserved == before.reserved + 1 && reserved.free == before.free - 1);
+
+  CallbackSignature sig;
+  AOTFFI_CHECK(ClassifyCallback(TypeKind::kVoid, {}, sig));
+  struct SyncCtx {
+    std::latch entered{1};
+    std::latch release{1};
+  } ctx;
+  AOTFFI_CHECK(ActivateCallbackSlot(slot, {.sig = std::move(sig),
+                                           .handler =
+                                             [](void*, void**, void* raw) {
+                                               auto* s = static_cast<SyncCtx*>(raw);
+                                               s->entered.count_down();
+                                               s->release.wait();
+                                             },
+                                           .context = &ctx}));
+  const auto active = GetCallbackPoolStats();
+  AOTFFI_CHECK(active.active == before.active + 1 && active.reserved == before.reserved);
+
+  auto* fn = reinterpret_cast<void (*)()>(code);
+  std::thread worker([fn] { fn(); });
+  ctx.entered.wait();
+  const auto inflight = GetCallbackPoolStats();
+  AOTFFI_CHECK(inflight.active == before.active + 1 && inflight.in_flight >= before.in_flight + 1);
+
+  slot.reset();
+  const auto retiring = GetCallbackPoolStats();
+  AOTFFI_CHECK(retiring.retiring == before.retiring + 1 && retiring.in_flight >= before.in_flight + 1);
+
+  ctx.release.count_down();
+  worker.join();
+  const auto after = GetCallbackPoolStats();
+  AOTFFI_CHECK(after.active == before.active && after.reserved == before.reserved &&
+               after.retiring == before.retiring && after.free == before.free);
+}
+
+void TestCallbackAggregateReturns() {
+  // 1. 8B struct (AotTestPoint) -> kSmallStructGp on all ABIs
+  {
+    StructLayout point_layout;
+    point_layout.AddField(TypeKind::kInt32);
+    point_layout.AddField(TypeKind::kInt32);
+    point_layout.Finalize();
+
+    const TypeDesc args[] = {TypeDesc::From<int32_t>(), TypeDesc::From<int32_t>()};
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback(TypeDesc::Struct(point_layout), args, sig));
+
+    SlotHandle slot;
+    void* code = nullptr;
+    AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
+    AOTFFI_CHECK(ActivateCallbackSlot(slot, {.sig = std::move(sig), .handler = [](void* ret, void** argv, void*) {
+                                               AotTestPoint p{LoadAs<int32_t>(argv[0]) * 3,
+                                                              LoadAs<int32_t>(argv[1]) - 7};
+                                               std::memcpy(ret, &p, sizeof(p));
+                                             }}));
+    auto* fn = reinterpret_cast<AotTestPoint (*)(int32_t, int32_t)>(code);
+    const auto out = aot_c_invoke_cb_ret_point(fn, 11, 25);
+    AOTFFI_CHECK(out.x == 33 && out.y == 18);
+  }
+
+  // 2. 5B non-power-of-two struct (AotTestBytes5) -> kSretGp0 on Win64, kSmallStructGp on SysV/ARM64
+  {
+    StructLayout b5_layout;
+    b5_layout.AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kUint8, 5));
+    b5_layout.Finalize();
+
+    const TypeDesc args[] = {TypeDesc::From<uint8_t>()};
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback(TypeDesc::Struct(b5_layout), args, sig));
+
+    SlotHandle slot;
+    void* code = nullptr;
+    AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
+    AOTFFI_CHECK(ActivateCallbackSlot(slot, {.sig = std::move(sig), .handler = [](void* ret, void** argv, void*) {
+                                               const uint8_t seed = LoadAs<uint8_t>(argv[0]);
+                                               AotTestBytes5 out{};
+                                               for (uint8_t i = 0; i < 5; ++i) {
+                                                 out.b[i] = static_cast<uint8_t>(seed + i * 3);
+                                               }
+                                               std::memcpy(ret, &out, sizeof(out));
+                                             }}));
+    auto* fn = reinterpret_cast<AotTestBytes5 (*)(uint8_t)>(code);
+    const auto out = aot_c_invoke_cb_ret_bytes5(fn, 10);
+    for (uint8_t i = 0; i < 5; ++i) {
+      AOTFFI_CHECK(out.b[i] == static_cast<uint8_t>(10 + i * 3));
+    }
+  }
+
+  // 3. 16B two-GP struct (AotTestWords) -> kGpPair on SysV/ARM64, kSretGp0 on Win64
+  {
+    StructLayout words_layout;
+    words_layout.AddField(TypeKind::kUint64);
+    words_layout.AddField(TypeKind::kUint64);
+    words_layout.Finalize();
+
+    const TypeDesc args[] = {TypeDesc::From<uint64_t>(), TypeDesc::From<uint64_t>()};
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback(TypeDesc::Struct(words_layout), args, sig));
+
+    SlotHandle slot;
+    void* code = nullptr;
+    AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
+    AOTFFI_CHECK(ActivateCallbackSlot(slot, {.sig = std::move(sig), .handler = [](void* ret, void** argv, void*) {
+                                               AotTestWords w{LoadAs<uint64_t>(argv[0]) ^ 0x1122334455667788ULL,
+                                                              LoadAs<uint64_t>(argv[1]) + 0xABCDEFULL};
+                                               std::memcpy(ret, &w, sizeof(w));
+                                             }}));
+    auto* fn = reinterpret_cast<AotTestWords (*)(uint64_t, uint64_t)>(code);
+    const auto out = aot_c_invoke_cb_ret_words(fn, 0x0F0F0F0F0F0F0F0FULL, 100);
+    AOTFFI_CHECK(out.a == (0x0F0F0F0F0F0F0F0FULL ^ 0x1122334455667788ULL));
+    AOTFFI_CHECK(out.b == 100 + 0xABCDEFULL);
+  }
+
+  // 4. 16B mixed GP+SSE struct (AotTestMixed16) -> kSysvMixed on SysV, kGpPair on ARM64, kSretGp0 on Win64
+  {
+    StructLayout mixed_layout;
+    mixed_layout.AddField(TypeKind::kInt32);
+    mixed_layout.AddField(TypeKind::kDouble);
+    mixed_layout.Finalize();
+
+    const TypeDesc args[] = {TypeDesc::From<int32_t>(), TypeDesc::From<double>()};
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback(TypeDesc::Struct(mixed_layout), args, sig));
+
+    SlotHandle slot;
+    void* code = nullptr;
+    AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
+    AOTFFI_CHECK(ActivateCallbackSlot(slot, {.sig = std::move(sig), .handler = [](void* ret, void** argv, void*) {
+                                               AotTestMixed16 m{};
+                                               m.tag = LoadAs<int32_t>(argv[0]) + 42;
+                                               m.value = LoadAs<double>(argv[1]) * -2.5;
+                                               std::memcpy(ret, &m, sizeof(m));
+                                             }}));
+    auto* fn = reinterpret_cast<AotTestMixed16 (*)(int32_t, double)>(code);
+    const auto out = aot_c_invoke_cb_ret_mixed16(fn, 7, 3.25);
+    AOTFFI_CHECK(out.tag == 49 && out.value == -8.125);
+  }
+
+  // 5. HFA float[4] (AotTestHfaF32x4) -> kAArch64Hfa on ARM64, kSysvMixed (xmm0+xmm1) on SysV, kSretGp0 on Win64
+  {
+    StructLayout hfa4_layout;
+    hfa4_layout.AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kFloat, 4));
+    hfa4_layout.Finalize();
+
+    const TypeDesc args[] = {TypeDesc::From<float>()};
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback(TypeDesc::Struct(hfa4_layout), args, sig));
+
+    SlotHandle slot;
+    void* code = nullptr;
+    AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
+    AOTFFI_CHECK(ActivateCallbackSlot(slot, {.sig = std::move(sig), .handler = [](void* ret, void** argv, void*) {
+                                               const float base = LoadAs<float>(argv[0]);
+                                               AotTestHfaF32x4 h{{base, base + 1.5f, base + 3.0f, base + 4.5f}};
+                                               std::memcpy(ret, &h, sizeof(h));
+                                             }}));
+    auto* fn = reinterpret_cast<AotTestHfaF32x4 (*)(float)>(code);
+    const auto out = aot_c_invoke_cb_ret_hfa_f32x4(fn, 2.25f);
+    AOTFFI_CHECK(out.v[0] == 2.25f && out.v[1] == 3.75f && out.v[2] == 5.25f && out.v[3] == 6.75f);
+  }
+
+  // 6. HFA double[3] (AotTestHfaF64x3) -> kAArch64Hfa on ARM64, kSretGp0 on SysV & Win64
+  {
+    StructLayout hfa3_layout;
+    hfa3_layout.AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kDouble, 3));
+    hfa3_layout.Finalize();
+
+    const TypeDesc args[] = {TypeDesc::From<double>(), TypeDesc::From<double>()};
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback(TypeDesc::Struct(hfa3_layout), args, sig));
+
+    SlotHandle slot;
+    void* code = nullptr;
+    AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
+    AOTFFI_CHECK(ActivateCallbackSlot(slot, {.sig = std::move(sig), .handler = [](void* ret, void** argv, void*) {
+                                               const double a = LoadAs<double>(argv[0]);
+                                               const double b = LoadAs<double>(argv[1]);
+                                               AotTestHfaF64x3 h{{a, b, a + b}};
+                                               std::memcpy(ret, &h, sizeof(h));
+                                             }}));
+    auto* fn = reinterpret_cast<AotTestHfaF64x3 (*)(double, double)>(code);
+    const auto out = aot_c_invoke_cb_ret_hfa_f64x3(fn, 1.25, -4.5);
+    AOTFFI_CHECK(out.v[0] == 1.25 && out.v[1] == -4.5 && out.v[2] == -3.25);
+  }
+
+  // 7. 33B indirect sret struct with 3 arguments (AotTestBytes33) + exception zeroing verification
+  {
+    StructLayout b33_layout;
+    b33_layout.AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kUint8, 33));
+    b33_layout.Finalize();
+
+    const TypeDesc args[] = {TypeDesc::From<uint8_t>(), TypeDesc::From<int32_t>(), TypeDesc::From<double>()};
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback(TypeDesc::Struct(b33_layout), args, sig));
+
+    SlotHandle slot;
+    void* code = nullptr;
+    AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
+    AOTFFI_CHECK(ActivateCallbackSlot(slot, {.sig = sig, .handler = [](void* ret, void** argv, void*) {
+                                               const uint8_t seed = LoadAs<uint8_t>(argv[0]);
+                                               const int32_t bonus = LoadAs<int32_t>(argv[1]);
+                                               const double extra = LoadAs<double>(argv[2]);
+                                               AotTestBytes33 out{};
+                                               for (int i = 0; i < 33; ++i) {
+                                                 out.b[i] = static_cast<uint8_t>(
+                                                   (seed + i + bonus + static_cast<int>(extra)) & 0xFF);
+                                               }
+                                               std::memcpy(ret, &out, sizeof(out));
+                                             }}));
+    auto* fn = reinterpret_cast<AotTestBytes33 (*)(uint8_t, int32_t, double)>(code);
+    const auto out = aot_c_invoke_cb_ret_bytes33(fn, 5, 10, 3.0);
+    for (int i = 0; i < 33; ++i) {
+      AOTFFI_CHECK(out.b[i] == static_cast<uint8_t>((5 + i + 10 + 3) & 0xFF));
+    }
+
+    // Throwing handler must zero all 33 bytes of sret storage even after partial writes
+    SlotHandle throw_slot;
+    void* throw_code = nullptr;
+    AOTFFI_CHECK(AllocateCallbackSlot(throw_slot, throw_code));
+    ErrorRecorder rec;
+    AOTFFI_CHECK(ActivateCallbackSlot(throw_slot, {.sig = std::move(sig),
+                                                   .handler =
+                                                     [](void* ret, void**, void*) {
+                                                       std::memset(ret, 0xAB, sizeof(AotTestBytes33));
+                                                       throw std::runtime_error("boom sret");
+                                                     },
+                                                   .context = &rec,
+                                                   .on_error = &RecordErrorHook}));
+    auto* throw_fn = reinterpret_cast<AotTestBytes33 (*)(uint8_t, int32_t, double)>(throw_code);
+    const auto zeroed = aot_c_invoke_cb_ret_bytes33(throw_fn, 1, 2, 3.0);
+    AOTFFI_CHECK(rec.last_error == "boom sret");
+    for (int i = 0; i < 33; ++i) {
+      AOTFFI_CHECK(zeroed.b[i] == 0);
+    }
+  }
+
+  // 8. long double callback return (x87 on SysV x64, fp128 on Linux ARM64, fp64 on Apple/Windows)
+  {
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback<long double(long double, int32_t)>(sig));
+
+    SlotHandle slot;
+    void* code = nullptr;
+    AOTFFI_CHECK(CreateCallbackSlot({.sig = std::move(sig),
+                                     .handler =
+                                       [](void* ret, void** argv, void*) {
+                                         const auto a = LoadAs<long double>(argv[0]);
+                                         const auto b = LoadAs<int32_t>(argv[1]);
+                                         const long double res = a * 2.0L + static_cast<long double>(b);
+                                         std::memcpy(ret, &res, sizeof(res));
+                                       }},
+                                    slot, code));
+    auto* fn = reinterpret_cast<long double (*)(long double, int32_t)>(code);
+    const long double out = aot_c_invoke_cb_ret_long_double(fn, 3.25L, 5);
+    AOTFFI_CHECK(out == 11.5L);
+  }
+
+  // 9. Union by-value callback return (AotTestWordsFirst)
+  {
+    auto words = std::make_shared<StructLayout>();
+    words->AddField(TypeKind::kUint64);
+    words->AddField(TypeKind::kUint64);
+    words->Finalize();
+    auto choice = std::make_shared<StructLayout>(true);
+    choice->AddField(TypeKind::kLongDouble);
+    choice->AddField(TypeKind::kDouble);
+    choice->Finalize();
+    StructLayout u_layout(true);
+    u_layout.AddField(TypeKind::kStruct, words);
+    u_layout.AddField(TypeKind::kUnion, choice);
+    u_layout.Finalize();
+
+    const TypeDesc args[] = {TypeDesc::From<uint64_t>(), TypeDesc::From<uint64_t>()};
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback(TypeDesc::Union(u_layout), args, sig));
+
+    SlotHandle slot;
+    void* code = nullptr;
+    AOTFFI_CHECK(CreateCallbackSlot({.sig = std::move(sig),
+                                     .handler =
+                                       [](void* ret, void** argv, void*) {
+                                         AotTestWordsFirst u{};
+                                         u.words.a = LoadAs<uint64_t>(argv[0]) + 7;
+                                         u.words.b = LoadAs<uint64_t>(argv[1]) ^ 0x55AAULL;
+                                         std::memcpy(ret, &u, sizeof(u));
+                                       }},
+                                    slot, code));
+    auto* fn = reinterpret_cast<AotTestWordsFirst (*)(uint64_t, uint64_t)>(code);
+    const auto out = aot_c_invoke_cb_ret_union(fn, 100, 0x1234ULL);
+    AOTFFI_CHECK(out.words.a == 107 && out.words.b == (0x1234ULL ^ 0x55AAULL));
+  }
+
+  // 10. Array by-value callback return (TypeDesc::Array) + CreateCallbackSlot failure rollback
+  {
+    ArrayLayout arr_f4(TypeKind::kFloat, 4);
+    const TypeDesc args[] = {TypeDesc::From<float>()};
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback(TypeDesc::Array(arr_f4), args, sig));
+
+    SlotHandle slot;
+    void* code = nullptr;
+    AOTFFI_CHECK(CreateCallbackSlot({.sig = std::move(sig),
+                                     .handler =
+                                       [](void* ret, void** argv, void*) {
+                                         const float base = LoadAs<float>(argv[0]);
+                                         float vals[4] = {base, base + 2.0f, base + 4.0f, base + 6.0f};
+                                         std::memcpy(ret, vals, sizeof(vals));
+                                       }},
+                                    slot, code));
+    auto* fn = reinterpret_cast<AotTestHfaF32x4 (*)(float)>(code);
+    const auto out = aot_c_invoke_cb_ret_hfa_f32x4(fn, 1.5f);
+    AOTFFI_CHECK(out.v[0] == 1.5f && out.v[1] == 3.5f && out.v[2] == 5.5f && out.v[3] == 7.5f);
+
+    // Failed CreateCallbackSlot (invalid config) must not leak a reserved slot
+    const auto before = GetCallbackPoolStats();
+    SlotHandle bad_slot;
+    void* bad_code = reinterpret_cast<void*>(0x1);
+    AOTFFI_CHECK(!CreateCallbackSlot({}, bad_slot, bad_code));
+    AOTFFI_CHECK(!bad_slot && bad_code == nullptr);
+    const auto after = GetCallbackPoolStats();
+    AOTFFI_CHECK(after.reserved == before.reserved && after.free == before.free);
+  }
+}
+
 constexpr test::Group groups[] = {
   {"retirement-error-state", TestRetirementErrorState},
   {"abi-dispatch", TestCallbackAbiAndDispatch},
@@ -615,6 +949,8 @@ constexpr test::Group groups[] = {
   {"reserved-slot-and-errors", TestReservedSlotAndErrors},
   {"contested-activation", TestContestedActivation},
   {"spilled-indirect-argument", TestSpilledIndirectArgument},
+  {"pool-stats", TestCallbackPoolStats},
+  {"struct-returns", TestCallbackAggregateReturns},
 #ifdef AOTFFI_TEST_WRAP_NEW
   {"dispatch-allocation-failure", TestDispatchAllocationFailure},
 #endif

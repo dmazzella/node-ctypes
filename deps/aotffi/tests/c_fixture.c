@@ -484,3 +484,46 @@ int64_t aot_c_invoke_cb_bytes33(int64_t (*cb)(struct AotTestBytes33, int32_t), u
   }
   return out;
 }
+
+struct AotTestPoint aot_c_invoke_cb_ret_point(struct AotTestPoint (*cb)(int32_t, int32_t), int32_t x, int32_t y) {
+  return cb(x, y);
+}
+
+struct AotTestBytes5 aot_c_invoke_cb_ret_bytes5(struct AotTestBytes5 (*cb)(uint8_t), uint8_t seed) {
+  return cb(seed);
+}
+
+struct AotTestWords aot_c_invoke_cb_ret_words(struct AotTestWords (*cb)(uint64_t, uint64_t), uint64_t a, uint64_t b) {
+  return cb(a, b);
+}
+
+struct AotTestMixed16 aot_c_invoke_cb_ret_mixed16(struct AotTestMixed16 (*cb)(int32_t, double),
+                                                  int32_t tag,
+                                                  double val) {
+  return cb(tag, val);
+}
+
+struct AotTestHfaF32x4 aot_c_invoke_cb_ret_hfa_f32x4(struct AotTestHfaF32x4 (*cb)(float), float base) {
+  return cb(base);
+}
+
+struct AotTestHfaF64x3 aot_c_invoke_cb_ret_hfa_f64x3(struct AotTestHfaF64x3 (*cb)(double, double), double a, double b) {
+  return cb(a, b);
+}
+
+struct AotTestBytes33 aot_c_invoke_cb_ret_bytes33(struct AotTestBytes33 (*cb)(uint8_t, int32_t, double),
+                                                  uint8_t seed,
+                                                  int32_t bonus,
+                                                  double extra) {
+  return cb(seed, bonus, extra);
+}
+
+long double aot_c_invoke_cb_ret_long_double(long double (*cb)(long double, int32_t), long double a, int32_t b) {
+  return cb(a, b);
+}
+
+union AotTestWordsFirst aot_c_invoke_cb_ret_union(union AotTestWordsFirst (*cb)(uint64_t, uint64_t),
+                                                  uint64_t a,
+                                                  uint64_t b) {
+  return cb(a, b);
+}

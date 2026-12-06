@@ -121,10 +121,10 @@ SYM(aotffi_call):
 aotffi_cb_entry:
     .cfi_startproc
     hint    #34                     // bti c
-    stp     x29, x30, [sp, #-240]!
-    .cfi_def_cfa_offset 240
-    .cfi_offset x29, -240
-    .cfi_offset x30, -232
+    stp     x29, x30, [sp, #-304]!
+    .cfi_def_cfa_offset 304
+    .cfi_offset x29, -304
+    .cfi_offset x30, -296
     mov     x29, sp
     .cfi_def_cfa_register x29
 
@@ -138,8 +138,9 @@ aotffi_cb_entry:
     stp     q4, q5, [sp, #16 + 128]
     stp     q6, q7, [sp, #16 + 160]
 
-    add     x9, sp, #240
+    add     x9, sp, #304
     str     x9, [sp, #16 + 192]
+    str     x8, [sp, #16 + 200]
     stp     xzr, xzr, [sp, #16 + 208]
 
     mov     w0, w16
@@ -154,6 +155,10 @@ aotffi_cb_entry:
     b.eq    .Lcb_ret_fp64
     cmp     w0, #4
     b.eq    .Lcb_ret_fp128
+    cmp     w0, #6
+    b.eq    .Lcb_ret_gppair
+    cmp     w0, #8
+    b.eq    .Lcb_ret_hfa
     mov     x0, xzr
     movi    v0.2d, #0
     b       .Lcb_done
@@ -172,9 +177,18 @@ aotffi_cb_entry:
 
 .Lcb_ret_fp128:
     ldr     q0, [sp, #16 + 208]
+    b       .Lcb_done
+
+.Lcb_ret_gppair:
+    ldp     x0, x1, [sp, #16 + 208]
+    b       .Lcb_done
+
+.Lcb_ret_hfa:
+    ldp     q0, q1, [sp, #16 + 224]
+    ldp     q2, q3, [sp, #16 + 256]
 
 .Lcb_done:
-    ldp     x29, x30, [sp], #240
+    ldp     x29, x30, [sp], #304
 #if !defined(__APPLE__)
     .cfi_def_cfa sp, 0
 #endif

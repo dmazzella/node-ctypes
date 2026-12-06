@@ -331,6 +331,24 @@ typedef int64_t AotTwentyArgsFn(int32_t,
 int64_t aot_c_invoke_cb_20_args(AotTwentyArgsFn* cb, int32_t base);
 int64_t aot_c_invoke_cb_bytes33(int64_t (*cb)(struct AotTestBytes33, int32_t), uint8_t seed, int32_t bonus);
 
+// C callers that invoke callbacks returning aggregates by value
+struct AotTestPoint aot_c_invoke_cb_ret_point(struct AotTestPoint (*cb)(int32_t, int32_t), int32_t x, int32_t y);
+struct AotTestBytes5 aot_c_invoke_cb_ret_bytes5(struct AotTestBytes5 (*cb)(uint8_t), uint8_t seed);
+struct AotTestWords aot_c_invoke_cb_ret_words(struct AotTestWords (*cb)(uint64_t, uint64_t), uint64_t a, uint64_t b);
+struct AotTestMixed16 aot_c_invoke_cb_ret_mixed16(struct AotTestMixed16 (*cb)(int32_t, double),
+                                                  int32_t tag,
+                                                  double val);
+struct AotTestHfaF32x4 aot_c_invoke_cb_ret_hfa_f32x4(struct AotTestHfaF32x4 (*cb)(float), float base);
+struct AotTestHfaF64x3 aot_c_invoke_cb_ret_hfa_f64x3(struct AotTestHfaF64x3 (*cb)(double, double), double a, double b);
+struct AotTestBytes33 aot_c_invoke_cb_ret_bytes33(struct AotTestBytes33 (*cb)(uint8_t, int32_t, double),
+                                                  uint8_t seed,
+                                                  int32_t bonus,
+                                                  double extra);
+long double aot_c_invoke_cb_ret_long_double(long double (*cb)(long double, int32_t), long double a, int32_t b);
+union AotTestWordsFirst aot_c_invoke_cb_ret_union(union AotTestWordsFirst (*cb)(uint64_t, uint64_t),
+                                                  uint64_t a,
+                                                  uint64_t b);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

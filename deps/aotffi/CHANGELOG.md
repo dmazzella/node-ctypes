@@ -1,0 +1,116 @@
+# Changelog
+
+All notable changes to `aotffi` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-06
+
+Initial standalone C++20 + static assembly release of `aotffi` (`project(aotffi VERSION 0.1.0)`),
+shipped as an embeddable CMake static library (`aotffi::aotffi`) with zero runtime code generation.
+
+### Added
+
+- **Core C++20 ABI classifier & runtime**
+  ([`include/aotffi/types.h`](./include/aotffi/types.h),
+  [`include/aotffi/classify.h`](./include/aotffi/classify.h),
+  [`include/aotffi/frame.h`](./include/aotffi/frame.h),
+  [`include/aotffi/call.h`](./include/aotffi/call.h),
+  [`src/classify.cc`](./src/classify.cc)):
+  - Full 64-bit classification and execution across five ABIs: Microsoft x64 (`kWin64`),
+    System V AMD64 (`kSysV` on ELF and Darwin), Linux AAPCS64 (`kLinuxArm64`),
+    Apple ARM64 (`kAppleArm64`), and Microsoft ARM64 (`kWinArm64`).
+  - Support for all C scalars, pointers, platform-dependent types (`long`, `unsigned long`,
+    `wchar_t`, `char` signedness, `long double`), fixed arrays (`ArrayLayout`), nested structs
+    and unions (`StructLayout`), packed fields (`storage_align`), over-aligned aggregates
+    (`SetMinimumAlignment`), memory-class overrides (`SetMemoryClass`), and O(1) composable
+    `AggregateTraits` (HFA detection and data-model compatibility masks).
+  - Forward call execution via `ExecuteCall` (1 KiB inline scratch with aligned heap fallback
+    for large/over-aligned calls) and the zero-indirection `DirectCallFrame` fast path
+    (`InitDirectFrame`, `DirectAt`, `InvokeDirectFrame`, up to 32 scalar/pointer arguments).
+  - Cross-ABI offline classification: any host can classify signatures and inspect synthetic
+    frames for all five 64-bit ABIs (`IsHostExecutable()` guards execution to the host ABI).
+- **Static AOT assembly trampolines & callback pool**
+  ([`include/aotffi/callback.h`](./include/aotffi/callback.h),
+  [`src/callback.cc`](./src/callback.cc),
+  [`src/asm/aot_win64.asm`](./src/asm/aot_win64.asm),
+  [`src/asm/aot_win_arm64.asm`](./src/asm/aot_win_arm64.asm),
+  [`src/asm/aot_sysv_x64.S`](./src/asm/aot_sysv_x64.S),
+  [`src/asm/aot_aarch64_posix.S`](./src/asm/aot_aarch64_posix.S)):
+  - Precompiled `.text` forward-call trampolines (`aotffi_call`) and static 16-byte callback
+    stub tables (`aotffi_cb_table`, configurable via `AOTFFI_MAX_CALLBACKS` in `1..65535`,
+    default `4096`) with per-DSO private pools.
+  - RAII `SlotHandle`, one-shot `ActivateCallbackSlot`, lock-free `in_flight` reference
+    counting for safe concurrent retirement and slot recycling, `strong_owner` / `weak_owner` +
+    `require_weak_lock` lifetime pinning, and `noexcept` C-boundary exception/OOM isolation
+    with `CallbackErrorHook`.
+- **Control-flow & ELF/PE security hardening**
+  ([`CMakeLists.txt`](./CMakeLists.txt), [`src/asm/`](./src/asm/)):
+  - Strictly `W^X`-compliant (no `mmap(PROT_EXEC)` / `VirtualAlloc(PAGE_EXECUTE_READWRITE)`).
+  - Windows Control Flow Guard (`/guard:cf`) with configure-time generated stub tables so all
+    callback entry points are registered in `.gfids$y`.
+  - Linux x86-64 Intel CET (`endbr64`, `-fcf-protection=branch`, `.note.gnu.property`).
+  - Linux AArch64 BTI (`bti c`, `-mbranch-protection=bti`) and optional GCS advertisement when
+    `__ARM_FEATURE_GCS_DEFAULT == 1`.
+  - Hidden ELF symbol visibility (`CXX_VISIBILITY_PRESET hidden`, `VISIBILITY_INLINES_HIDDEN ON`,
+    `#pragma GCC visibility push(hidden)`, and hidden assembly symbols) so multiple consumers
+    embedding `aotffi` in one process never collide on `aotffi_call` or `aotffi_cb_dispatch`.
+- **Versioning API**
+  ([`include/aotffi/aotffi.h`](./include/aotffi/aotffi.h), [`src/version.cc`](./src/version.cc)):
+  - Added compile-time macros `AOTFFI_VERSION_MAJOR`, `AOTFFI_VERSION_MINOR`,
+    `AOTFFI_VERSION_PATCH` and runtime `aotffi::GetVersion()` returning a static
+    `std::string_view` synchronized with the CMake target `VERSION` property.
+- **Diagnostic status, C++20 ergonomics, pool observability & CMake package install**
+  ([`include/aotffi/types.h`](./include/aotffi/types.h),
+  [`include/aotffi/classify.h`](./include/aotffi/classify.h),
+  [`include/aotffi/callback.h`](./include/aotffi/callback.h),
+  [`include/aotffi/format.h`](./include/aotffi/format.h),
+  [`cmake/aotffiConfig.cmake.in`](./cmake/aotffiConfig.cmake.in),
+  [`cmake/aotffi.pc.in`](./cmake/aotffi.pc.in),
+  [`CMakeLists.txt`](./CMakeLists.txt)):
+  - Added `TypeDesc::From<T>()`, `TypeDesc::Scalar()`, `TypeDesc::Struct()`, `TypeDesc::Union()`,
+    and `TypeDesc::Array()` `constexpr` factories, plus compile-time typed overloads
+    `ClassifyCall<R(Args...)>()`, `ClassifyCallStatus<R(Args...)>()`,
+    `ClassifyCallback<R(Args...)>()`, and `ClassifyCallbackStatus<R(Args...)>()`.
+  - Added one-shot `CreateCallbackSlot(config, out_handle, out_code_ptr)` with automatic slot
+    rollback on activation failure.
+  - Added `ClassifyStatus`, `ClassifyStatusMessage()`, `ClassifyCallStatus()`, and
+    `ClassifyCallbackStatus()` alongside the existing `bool` overloads.
+  - Added by-value aggregate returns (`Struct`, `Union`, `Array`, HFA, SysV mixed GP/SSE, and
+    hidden `sret`) in callbacks via `ClassifyCallback(TypeDesc, ...)` and
+    `ClassifyCallbackStatus(TypeDesc, ...)` across all five 64-bit ABIs and all four assembly
+    trampolines (`CallbackFrame` expanded to `288 B` with `indirect_ret` and `ret_fp[4][16]`).
+  - Added optional `<aotffi/format.h>` header with `FormatSignature(const CallSignature&)` and
+    `FormatSignature(const CallbackSignature&)`.
+  - Added `CallbackPoolStats` and `GetCallbackPoolStats()` plus cache-line-aligned
+    `SlotRecord` storage with exclusive `std::unique_ptr<SlotEntry>` ownership.
+  - Added optional `AOTFFI_INSTALL` CMake rules exporting `aotffi::aotffi` for
+    `find_package(aotffi CONFIG)` and installing `aotffi.pc` for `pkg-config`.
+- **Standalone CTest ABI verification suite**
+  ([`tests/`](./tests/)):
+  - Five self-contained test executables (`aotffi_test_classify`, `aotffi_test_calls`,
+    `aotffi_test_callbacks`, `aotffi_test_cfg_consumer`, `aotffi_test_matrix`) exposing 14
+    CTest entries against separately compiled C11 reference fixtures (`c_fixture.c`,
+    `matrix_fixture.c`), with zero external test framework dependencies.
+
+### Fixed
+
+- **ABI classification & variadic edge cases**:
+  - Preserved floating-point leaf ABI classes in packed structs/arrays without degrading them
+    to opaque byte arrays, while still forcing SysV memory class when a leaf is genuinely
+    unaligned.
+  - Merged nested union eightbyte classes into parent SysV x86-64 aggregates only after
+    classifying the child, matching GCC/Clang (including Darwin vs ELF orphan `X87UP` rules).
+  - Supported Windows ARM64 variadic contiguous argument splits (`kSplitGpStack`) where a
+    two-word aggregate starts in `x7` and finishes on the stack.
+  - Rejected unpromoted scalar descriptors (`float`, `bool`, `char`, sub-`int` integers) in
+    the anonymous tail of variadic `ClassifyCall` requests.
+- **Call & callback runtime safety**:
+  - Supplied aligned scratch return storage when `ExecuteCall` is invoked with `ret == nullptr`
+    on indirect (`sret`) aggregate returns.
+  - Added `detail::PreserveSystemErrors` ([`include/aotffi/detail/system_errors.h`](./include/aotffi/detail/system_errors.h))
+    so `errno` and Windows `GetLastError()` are preserved across large-scratch heap allocations
+    and callback teardown/OOM paths.
+  - Added explicit CMake build errors for unsupported big-endian targets, MinGW on Windows,
+    and CMake `< 3.26` on Windows ARM64 (`ASM_MARMASM`).

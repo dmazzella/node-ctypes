@@ -47,7 +47,35 @@ struct CallbackSlotConfig {
   CallbackErrorHook on_error = nullptr;
 };
 
+struct CallbackPoolStats {
+  size_t capacity = 0;
+  size_t active = 0;
+  size_t reserved = 0;
+  size_t retiring = 0;
+  size_t in_flight = 0;
+  size_t free = 0;
+};
+
 [[nodiscard]] bool AllocateCallbackSlot(SlotHandle& out_handle, void*& out_code_ptr) noexcept;
 [[nodiscard]] bool ActivateCallbackSlot(const SlotHandle& handle, CallbackSlotConfig config);
+[[nodiscard]] CallbackPoolStats GetCallbackPoolStats() noexcept;
+
+[[nodiscard]] inline bool CreateCallbackSlot(CallbackSlotConfig config, SlotHandle& out_handle, void*& out_code_ptr) {
+  SlotHandle slot;
+  void* code = nullptr;
+  if (!AllocateCallbackSlot(slot, code)) {
+    out_handle.reset();
+    out_code_ptr = nullptr;
+    return false;
+  }
+  if (!ActivateCallbackSlot(slot, std::move(config))) {
+    out_handle.reset();
+    out_code_ptr = nullptr;
+    return false;
+  }
+  out_handle = std::move(slot);
+  out_code_ptr = code;
+  return true;
+}
 
 }  // namespace aotffi

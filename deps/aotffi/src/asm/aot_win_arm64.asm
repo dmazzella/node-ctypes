@@ -102,7 +102,7 @@ aotffi_call_end
 ; ----------------------------------------------------------------------------
     ALIGN 16
 aotffi_cb_entry PROC
-    stp     x29, x30, [sp, #-240]!
+    stp     x29, x30, [sp, #-304]!
 
     stp     x0, x1, [sp, #16 + 0]
     stp     x2, x3, [sp, #16 + 16]
@@ -114,8 +114,9 @@ aotffi_cb_entry PROC
     stp     q4, q5, [sp, #16 + 128]
     stp     q6, q7, [sp, #16 + 160]
 
-    add     x9, sp, #240
+    add     x9, sp, #304
     str     x9, [sp, #16 + 192]
+    str     x8, [sp, #16 + 200]
     stp     xzr, xzr, [sp, #16 + 208]
 
     mov     w0, w16
@@ -130,6 +131,10 @@ aotffi_cb_entry PROC
     b.eq    cb_ret_fp64
     cmp     w0, #4
     b.eq    cb_ret_fp128
+    cmp     w0, #6
+    b.eq    cb_ret_gppair
+    cmp     w0, #8
+    b.eq    cb_ret_hfa
     mov     x0, xzr
     movi    v0.2d, #0
     b       cb_done
@@ -148,9 +153,18 @@ cb_ret_fp64
 
 cb_ret_fp128
     ldr     q0, [sp, #16 + 208]
+    b       cb_done
+
+cb_ret_gppair
+    ldp     x0, x1, [sp, #16 + 208]
+    b       cb_done
+
+cb_ret_hfa
+    ldp     q0, q1, [sp, #16 + 224]
+    ldp     q2, q3, [sp, #16 + 256]
 
 cb_done
-    ldp     x29, x30, [sp], #240
+    ldp     x29, x30, [sp], #304
     ret
 aotffi_cb_entry_end
     ENDP
@@ -179,7 +193,7 @@ aotffi_call_xdata
 aotffi_cb_entry_xdata
     DCD     (1 :SHL: 27) :OR: (1 :SHL: 22) :OR: ((aotffi_cb_entry_end - aotffi_cb_entry) / 4)
     DCD     ((cb_done - aotffi_cb_entry) / 4)
-    DCB     0x9D, 0xE4, 0xE3, 0xE3
+    DCB     0xA5, 0xE4, 0xE3, 0xE3
 
     AREA |.pdata|, ALIGN=2, READONLY
     ALIGN 4

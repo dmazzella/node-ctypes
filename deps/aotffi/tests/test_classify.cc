@@ -5,6 +5,7 @@
 #include <string>
 
 #include "aotffi/aotffi.h"
+#include "aotffi/format.h"
 #include "test_runner.h"
 
 namespace {
@@ -760,6 +761,193 @@ void TestWindowsRegisterImages() {
   AOTFFI_CHECK(LoadAs<AbiWord>(stack.data()) == bytes[8] && LoadAs<double>(stack.data() + 8) == d);
 }
 
+void TestClassifyStatus() {
+  CallSignature sig;
+  const TypeDesc ok_args[] = {{TypeKind::kInt32}, {TypeKind::kDouble}};
+  AOTFFI_CHECK(ClassifyCallStatus({TypeKind::kInt32}, ok_args, 2, false, sig) == ClassifyStatus::kOk);
+  AOTFFI_CHECK(ClassifyStatusMessage(ClassifyStatus::kOk) == "ok");
+
+  const auto bad_abi = static_cast<AbiKind>(99);
+  AOTFFI_CHECK(ClassifyCallStatus({TypeKind::kVoid}, {}, 0, false, sig, bad_abi) == ClassifyStatus::kInvalidAbi);
+  AOTFFI_CHECK(ClassifyCallStatus({TypeKind::kCount}, {}, 0, false, sig) == ClassifyStatus::kInvalidReturnType);
+  AOTFFI_CHECK(ClassifyCallStatus({TypeKind::kVoid}, ok_args, 1, false, sig) == ClassifyStatus::kInvalidVariadicCount);
+  AOTFFI_CHECK(ClassifyCallStatus({TypeKind::kVoid}, ok_args, 3, true, sig) == ClassifyStatus::kInvalidVariadicCount);
+
+  const TypeDesc unpromoted[] = {{TypeKind::kInt32}, {TypeKind::kFloat}};
+  AOTFFI_CHECK(ClassifyCallStatus({TypeKind::kVoid}, unpromoted, 1, true, sig) ==
+               ClassifyStatus::kUnpromotedVariadicArg);
+
+  const TypeDesc bad_arg[] = {{TypeKind::kVoid}};
+  AOTFFI_CHECK(ClassifyCallStatus({TypeKind::kVoid}, bad_arg, 1, false, sig) == ClassifyStatus::kInvalidArgumentType);
+
+  CallbackSignature cb_sig;
+  AOTFFI_CHECK(ClassifyCallbackStatus(TypeKind::kInt32, ok_args, cb_sig) == ClassifyStatus::kOk);
+  AOTFFI_CHECK(ClassifyCallbackStatus(TypeKind::kVoid, {}, cb_sig, bad_abi) == ClassifyStatus::kInvalidAbi);
+  AOTFFI_CHECK(ClassifyCallbackStatus(TypeKind::kStruct, {}, cb_sig) == ClassifyStatus::kInvalidReturnType);
+  AOTFFI_CHECK(ClassifyCallbackStatus(TypeKind::kVoid, bad_arg, cb_sig) == ClassifyStatus::kInvalidArgumentType);
+  AOTFFI_CHECK(!ClassifyStatusMessage(ClassifyStatus::kLayoutOverflow).empty());
+}
+
+void TestTypeDescAndFormat() {
+  static_assert(TypeDesc::From<void>().type == TypeKind::kVoid);
+  static_assert(TypeDesc::From<bool>().type == TypeKind::kBool);
+  static_assert(TypeDesc::From<int8_t>().type == TypeKind::kInt8);
+  static_assert(TypeDesc::From<uint8_t>().type == TypeKind::kUint8);
+  static_assert(TypeDesc::From<int16_t>().type == TypeKind::kInt16);
+  static_assert(TypeDesc::From<uint16_t>().type == TypeKind::kUint16);
+  static_assert(TypeDesc::From<int32_t>().type == TypeKind::kInt32);
+  static_assert(TypeDesc::From<uint32_t>().type == TypeKind::kUint32);
+  static_assert(TypeDesc::From<int64_t>().type == TypeKind::kInt64);
+  static_assert(TypeDesc::From<uint64_t>().type == TypeKind::kUint64);
+  static_assert(TypeDesc::From<float>().type == TypeKind::kFloat);
+  static_assert(TypeDesc::From<double>().type == TypeKind::kDouble);
+  static_assert(TypeDesc::From<void*>().type == TypeKind::kPointer);
+  static_assert(TypeDesc::From<int*>().type == TypeKind::kPointer);
+  static_assert(TypeDesc::From<const char*>().type == TypeKind::kString);
+
+  StructLayout s;
+  s.AddField(TypeKind::kInt32);
+  s.Finalize();
+  AOTFFI_CHECK(TypeDesc::Struct(s).type == TypeKind::kStruct && TypeDesc::Struct(s).struct_info == &s);
+
+  StructLayout u(true);
+  u.AddField(TypeKind::kDouble);
+  u.Finalize();
+  AOTFFI_CHECK(TypeDesc::Union(u).type == TypeKind::kUnion && TypeDesc::Union(u).struct_info == &u);
+
+  ArrayLayout a(TypeKind::kUint8, 4);
+  AOTFFI_CHECK(TypeDesc::Array(a).type == TypeKind::kArray && TypeDesc::Array(a).array_info == &a);
+
+  CallSignature empty_call;
+  AOTFFI_CHECK(FormatSignature(empty_call) == "[unprepared CallSignature]");
+  CallbackSignature empty_cb;
+  AOTFFI_CHECK(FormatSignature(empty_cb) == "[unprepared CallbackSignature]");
+
+  const TypeDesc args[] = {TypeDesc::From<int32_t>(), TypeDesc::From<double>()};
+  CallSignature call_sig;
+  AOTFFI_CHECK(ClassifyCall(TypeDesc::From<int64_t>(), args, 2, false, call_sig, AbiKind::kSysV));
+  const auto call_str = FormatSignature(call_sig);
+  AOTFFI_CHECK(call_str.find("kSysV") != std::string::npos);
+  AOTFFI_CHECK(call_str.find("gp[0]") != std::string::npos);
+  AOTFFI_CHECK(call_str.find("fp[0]") != std::string::npos);
+
+  CallbackSignature cb_sig;
+  AOTFFI_CHECK(ClassifyCallback(TypeDesc::From<double>(), args, cb_sig, AbiKind::kAppleArm64));
+  const auto cb_str = FormatSignature(cb_sig);
+  AOTFFI_CHECK(cb_str.find("kAppleArm64") != std::string::npos);
+  AOTFFI_CHECK(cb_str.find("fp[0](f64)") != std::string::npos);
+
+  // Compile-time typed ClassifyCall<R(Args...)> and ClassifyCallback<R(Args...)>
+  CallSignature typed_call;
+  AOTFFI_CHECK(ClassifyCallStatus<double(int32_t, double, const char*)>(typed_call, AbiKind::kSysV) ==
+               ClassifyStatus::kOk);
+  AOTFFI_CHECK(typed_call.args.size() == 3 && typed_call.ret.kind == ReturnKind::kScalarFp64);
+  AOTFFI_CHECK(ClassifyCall<void()>(typed_call, AbiKind::kWin64) && typed_call.args.empty());
+
+  CallbackSignature typed_cb;
+  AOTFFI_CHECK(ClassifyCallbackStatus<int32_t(int32_t, double)>(typed_cb, AbiKind::kLinuxArm64) == ClassifyStatus::kOk);
+  AOTFFI_CHECK(typed_cb.args.size() == 2 && typed_cb.return_kind == CbReturnKind::kGp64);
+  AOTFFI_CHECK(ClassifyCallback<void()>(typed_cb, AbiKind::kWinArm64) && typed_cb.args.empty());
+}
+
+void TestCallbackAggregateClassification() {
+  for (AbiKind abi :
+       {AbiKind::kWin64, AbiKind::kSysV, AbiKind::kLinuxArm64, AbiKind::kAppleArm64, AbiKind::kWinArm64}) {
+    // 8B struct
+    StructLayout s8(false, abi);
+    s8.AddField(TypeKind::kInt32);
+    s8.AddField(TypeKind::kInt32);
+    s8.Finalize();
+
+    // 5B non-pow2 struct
+    StructLayout s5(false, abi);
+    s5.AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kUint8, 5, nullptr, abi));
+    s5.Finalize();
+
+    // 16B GP pair
+    StructLayout s16_gp(false, abi);
+    s16_gp.AddField(TypeKind::kUint64);
+    s16_gp.AddField(TypeKind::kUint64);
+    s16_gp.Finalize();
+
+    // 16B mixed GP+SSE
+    StructLayout s16_mixed(false, abi);
+    s16_mixed.AddField(TypeKind::kInt32);
+    s16_mixed.AddField(TypeKind::kDouble);
+    s16_mixed.Finalize();
+
+    // 16B HFA float[4]
+    StructLayout s_hfa4(false, abi);
+    s_hfa4.AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kFloat, 4, nullptr, abi));
+    s_hfa4.Finalize();
+
+    // 33B sret
+    StructLayout s33(false, abi);
+    s33.AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kUint8, 33, nullptr, abi));
+    s33.Finalize();
+
+    const TypeDesc arg0[] = {TypeDesc::From<int32_t>()};
+    CallbackSignature sig;
+
+    // 8B -> kSmallStructGp -> CbReturnKind::kGp64 on all ABIs
+    AOTFFI_CHECK(ClassifyCallbackStatus(TypeDesc::Struct(s8), arg0, sig, abi) == ClassifyStatus::kOk);
+    AOTFFI_CHECK(sig.ret.kind == ReturnKind::kSmallStructGp && sig.return_kind == CbReturnKind::kGp64);
+    AOTFFI_CHECK(sig.args[0].reg0 == 0);
+
+    // 5B -> Win64 sret in gp[0] (shifts arg0 to gp[1]); SysV/ARM64 small struct in gp[0]
+    AOTFFI_CHECK(ClassifyCallbackStatus(TypeDesc::Struct(s5), arg0, sig, abi) == ClassifyStatus::kOk);
+    if (abi == AbiKind::kWin64) {
+      AOTFFI_CHECK(sig.ret.kind == ReturnKind::kSretGp0 && sig.return_kind == CbReturnKind::kGp64);
+      AOTFFI_CHECK(sig.args[0].reg0 == 1 && !sig.sequential_gp_args);
+    } else {
+      AOTFFI_CHECK(sig.ret.kind == ReturnKind::kSmallStructGp && sig.return_kind == CbReturnKind::kGp64);
+      AOTFFI_CHECK(sig.args[0].reg0 == 0);
+    }
+
+    // 16B GP pair -> kSysvMixed on SysV, kGpPair on ARM64, kSretGp0 on Win64
+    AOTFFI_CHECK(ClassifyCallbackStatus(TypeDesc::Struct(s16_gp), arg0, sig, abi) == ClassifyStatus::kOk);
+    if (abi == AbiKind::kWin64) {
+      AOTFFI_CHECK(sig.ret.kind == ReturnKind::kSretGp0 && sig.return_kind == CbReturnKind::kGp64);
+    } else if (abi == AbiKind::kSysV) {
+      AOTFFI_CHECK(sig.ret.kind == ReturnKind::kSysvMixed && sig.return_kind == CbReturnKind::kSysvMixed);
+    } else {
+      AOTFFI_CHECK(sig.ret.kind == ReturnKind::kSmallStructGp && sig.return_kind == CbReturnKind::kGpPair);
+    }
+
+    // 16B mixed GP+SSE -> kSysvMixed on SysV, kGpPair on ARM64, kSretGp0 on Win64
+    AOTFFI_CHECK(ClassifyCallbackStatus(TypeDesc::Struct(s16_mixed), arg0, sig, abi) == ClassifyStatus::kOk);
+    if (abi == AbiKind::kSysV) {
+      AOTFFI_CHECK(sig.ret.kind == ReturnKind::kSysvMixed && sig.return_kind == CbReturnKind::kSysvMixed);
+    } else if (abi == AbiKind::kWin64) {
+      AOTFFI_CHECK(sig.ret.kind == ReturnKind::kSretGp0 && sig.return_kind == CbReturnKind::kGp64);
+    } else {
+      AOTFFI_CHECK(sig.ret.kind == ReturnKind::kSmallStructGp && sig.return_kind == CbReturnKind::kGpPair);
+    }
+
+    const bool is_arm64 = (abi == AbiKind::kLinuxArm64 || abi == AbiKind::kAppleArm64 || abi == AbiKind::kWinArm64);
+
+    // HFA float[4] -> kAArch64Hfa on ARM64, kSysvMixed on SysV, kSretGp0 on Win64
+    AOTFFI_CHECK(ClassifyCallbackStatus(TypeDesc::Struct(s_hfa4), arg0, sig, abi) == ClassifyStatus::kOk);
+    if (is_arm64) {
+      AOTFFI_CHECK(sig.ret.kind == ReturnKind::kAArch64Hfa && sig.return_kind == CbReturnKind::kAArch64Hfa);
+    } else if (abi == AbiKind::kSysV) {
+      AOTFFI_CHECK(sig.ret.kind == ReturnKind::kSysvMixed && sig.return_kind == CbReturnKind::kSysvMixed);
+    } else {
+      AOTFFI_CHECK(sig.ret.kind == ReturnKind::kSretGp0 && sig.return_kind == CbReturnKind::kGp64);
+    }
+
+    // 33B sret -> kSretX8 (CbReturnKind::kVoid, arg0 in gp[0]) on ARM64; kSretGp0 (kGp64, arg0 in gp[1]) on x64
+    AOTFFI_CHECK(ClassifyCallbackStatus(TypeDesc::Struct(s33), arg0, sig, abi) == ClassifyStatus::kOk);
+    if (is_arm64) {
+      AOTFFI_CHECK(sig.ret.kind == ReturnKind::kSretX8 && sig.return_kind == CbReturnKind::kVoid);
+      AOTFFI_CHECK(sig.args[0].reg0 == 0);
+    } else {
+      AOTFFI_CHECK(sig.ret.kind == ReturnKind::kSretGp0 && sig.return_kind == CbReturnKind::kGp64);
+      AOTFFI_CHECK(sig.args[0].reg0 == 1 && !sig.sequential_gp_args);
+    }
+  }
+}
+
 constexpr test::Group groups[] = {
   {"win64", TestWin64Rules},
   {"sysv-alignment", TestSysvNoClassAndAlignment},
@@ -773,6 +961,9 @@ constexpr test::Group groups[] = {
   {"sysv-register-images", TestSysvRegisterImages},
   {"sysv-nested-storage", TestSysvNestedStorage},
   {"windows-register-images", TestWindowsRegisterImages},
+  {"status", TestClassifyStatus},
+  {"type-desc-and-format", TestTypeDescAndFormat},
+  {"callback-aggregate-returns", TestCallbackAggregateClassification},
 };
 
 }  // namespace

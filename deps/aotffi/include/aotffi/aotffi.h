@@ -8,6 +8,10 @@
 #include "aotffi/frame.h"
 #include "aotffi/types.h"
 
+#define AOTFFI_VERSION_MAJOR 0
+#define AOTFFI_VERSION_MINOR 1
+#define AOTFFI_VERSION_PATCH 0
+
 namespace aotffi {
 
 [[nodiscard]] std::string_view GetVersion() noexcept;

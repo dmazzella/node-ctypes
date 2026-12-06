@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -142,6 +143,7 @@ struct CallSignature {
 
 struct CallbackSignature {
   AbiKind abi = kHostAbi;
+  ReturnPlacement ret;
   CbReturnKind return_kind = CbReturnKind::kVoid;
   TypeKind return_type = TypeKind::kVoid;
   std::vector<ArgPlacement> args;
@@ -155,6 +157,7 @@ struct CallbackSignature {
   CallbackSignature& operator=(const CallbackSignature&) = default;
   CallbackSignature(CallbackSignature&& other) noexcept
     : abi(other.abi),
+      ret(other.ret),
       return_kind(other.return_kind),
       return_type(other.return_type),
       args(std::move(other.args)),
@@ -165,6 +168,7 @@ struct CallbackSignature {
   CallbackSignature& operator=(CallbackSignature&& other) noexcept {
     if (this != &other) {
       abi = other.abi;
+      ret = other.ret;
       return_kind = other.return_kind;
       return_type = other.return_type;
       args = std::move(other.args);
@@ -179,10 +183,60 @@ struct CallbackSignature {
   [[nodiscard]] constexpr bool IsHostExecutable() const noexcept { return prepared && abi == kHostAbi; }
 };
 
+enum class ClassifyStatus : uint8_t {
+  kOk = 0,
+  kInvalidAbi,
+  kTooManyArguments,
+  kInvalidReturnType,
+  kInvalidArgumentType,
+  kInvalidVariadicCount,
+  kUnpromotedVariadicArg,
+  kLayoutOverflow,
+};
+
+[[nodiscard]] constexpr std::string_view ClassifyStatusMessage(ClassifyStatus status) noexcept {
+  switch (status) {
+    case ClassifyStatus::kOk:
+      return "ok";
+    case ClassifyStatus::kInvalidAbi:
+      return "invalid AbiKind";
+    case ClassifyStatus::kTooManyArguments:
+      return "argument count exceeds maximum";
+    case ClassifyStatus::kInvalidReturnType:
+      return "invalid return type descriptor";
+    case ClassifyStatus::kInvalidArgumentType:
+      return "invalid argument type descriptor";
+    case ClassifyStatus::kInvalidVariadicCount:
+      return "invalid named_args count";
+    case ClassifyStatus::kUnpromotedVariadicArg:
+      return "unpromoted scalar in variadic tail";
+    case ClassifyStatus::kLayoutOverflow:
+      return "argument or stack layout overflow";
+  }
+  return "unknown classify status";
+}
+
 #if defined(__GNUC__) && !defined(_WIN32)
 // Il classificatore appartiene alla copia statica del consumatore.
 #pragma GCC visibility push(hidden)
 #endif
+
+[[nodiscard]] ClassifyStatus ClassifyCallStatus(TypeDesc result,
+                                                std::span<const TypeDesc> args,
+                                                size_t named_args,
+                                                bool is_variadic,
+                                                CallSignature& out,
+                                                AbiKind abi = kHostAbi);
+
+[[nodiscard]] ClassifyStatus ClassifyCallbackStatus(TypeDesc result,
+                                                    std::span<const TypeDesc> args,
+                                                    CallbackSignature& out,
+                                                    AbiKind abi = kHostAbi);
+
+[[nodiscard]] ClassifyStatus ClassifyCallbackStatus(TypeKind result,
+                                                    std::span<const TypeDesc> args,
+                                                    CallbackSignature& out,
+                                                    AbiKind abi = kHostAbi);
 
 [[nodiscard]] bool ClassifyCall(TypeDesc result,
                                 std::span<const TypeDesc> args,
@@ -191,10 +245,71 @@ struct CallbackSignature {
                                 CallSignature& out,
                                 AbiKind abi = kHostAbi);
 
+[[nodiscard]] bool ClassifyCallback(TypeDesc result,
+                                    std::span<const TypeDesc> args,
+                                    CallbackSignature& out,
+                                    AbiKind abi = kHostAbi);
+
 [[nodiscard]] bool ClassifyCallback(TypeKind result,
                                     std::span<const TypeDesc> args,
                                     CallbackSignature& out,
                                     AbiKind abi = kHostAbi);
+
+namespace detail {
+
+template <typename Fn>
+struct TypedSignatureTraits {
+  static constexpr bool kValid = false;
+};
+
+template <typename R, typename... Args>
+struct TypedSignatureTraits<R(Args...)> {
+  static constexpr bool kValid = true;
+
+  [[nodiscard]] static ClassifyStatus ClassifyCallImpl(CallSignature& out, AbiKind abi) {
+    if constexpr (sizeof...(Args) == 0) {
+      return ClassifyCallStatus(TypeDesc::From<R>(), {}, 0, false, out, abi);
+    } else {
+      constexpr std::array<TypeDesc, sizeof...(Args)> descs = {TypeDesc::From<Args>()...};
+      return ClassifyCallStatus(TypeDesc::From<R>(), descs, sizeof...(Args), false, out, abi);
+    }
+  }
+
+  [[nodiscard]] static ClassifyStatus ClassifyCallbackImpl(CallbackSignature& out, AbiKind abi) {
+    if constexpr (sizeof...(Args) == 0) {
+      return ClassifyCallbackStatus(TypeDesc::From<R>(), {}, out, abi);
+    } else {
+      constexpr std::array<TypeDesc, sizeof...(Args)> descs = {TypeDesc::From<Args>()...};
+      return ClassifyCallbackStatus(TypeDesc::From<R>(), descs, out, abi);
+    }
+  }
+};
+
+}  // namespace detail
+
+template <typename Fn>
+  requires detail::TypedSignatureTraits<Fn>::kValid
+[[nodiscard]] inline ClassifyStatus ClassifyCallStatus(CallSignature& out, AbiKind abi = kHostAbi) {
+  return detail::TypedSignatureTraits<Fn>::ClassifyCallImpl(out, abi);
+}
+
+template <typename Fn>
+  requires detail::TypedSignatureTraits<Fn>::kValid
+[[nodiscard]] inline bool ClassifyCall(CallSignature& out, AbiKind abi = kHostAbi) {
+  return ClassifyCallStatus<Fn>(out, abi) == ClassifyStatus::kOk;
+}
+
+template <typename Fn>
+  requires detail::TypedSignatureTraits<Fn>::kValid
+[[nodiscard]] inline ClassifyStatus ClassifyCallbackStatus(CallbackSignature& out, AbiKind abi = kHostAbi) {
+  return detail::TypedSignatureTraits<Fn>::ClassifyCallbackImpl(out, abi);
+}
+
+template <typename Fn>
+  requires detail::TypedSignatureTraits<Fn>::kValid
+[[nodiscard]] inline bool ClassifyCallback(CallbackSignature& out, AbiKind abi = kHostAbi) {
+  return ClassifyCallbackStatus<Fn>(out, abi) == ClassifyStatus::kOk;
+}
 
 #if defined(__GNUC__) && !defined(_WIN32)
 #pragma GCC visibility pop

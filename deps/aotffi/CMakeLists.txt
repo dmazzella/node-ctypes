@@ -239,6 +239,48 @@ else()
 endif()
 
 # ============================================================================
+# Optional CMake package install rules (enabled when top-level or via -DAOTFFI_INSTALL=ON)
+# ============================================================================
+
+option(AOTFFI_INSTALL "Generate CMake install rules for aotffi" ${AOTFFI_IS_TOP_LEVEL})
+if(AOTFFI_INSTALL)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
+
+    install(TARGETS aotffi
+            EXPORT aotffiTargets
+            ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+            LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+            RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/aotffi"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+    install(EXPORT aotffiTargets
+            FILE aotffiTargets.cmake
+            NAMESPACE aotffi::
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/aotffi")
+
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/aotffiConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/aotffiConfig.cmake"
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/aotffi")
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/aotffiConfigVersion.cmake"
+        VERSION "${PROJECT_VERSION}"
+        COMPATIBILITY SameMajorVersion)
+    install(FILES
+            "${CMAKE_CURRENT_BINARY_DIR}/aotffiConfig.cmake"
+            "${CMAKE_CURRENT_BINARY_DIR}/aotffiConfigVersion.cmake"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/aotffi")
+
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/aotffi.pc.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/aotffi.pc"
+        @ONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/aotffi.pc"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+endif()
+
+# ============================================================================
 # Standalone test suite (enabled automatically when top-level or via -DAOTFFI_BUILD_TESTS=ON)
 # ============================================================================
 

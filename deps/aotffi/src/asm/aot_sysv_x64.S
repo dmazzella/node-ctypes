@@ -144,7 +144,7 @@ aotffi_cb_entry:
     movq    %rsp, %rbp
     .cfi_def_cfa_register %rbp
 
-    subq    $224, %rsp
+    subq    $288, %rsp
 
     movq    %rdi, 0(%rsp)
     movq    %rsi, 8(%rsp)
@@ -180,6 +180,10 @@ aotffi_cb_entry:
     je      .Lcb_ret_fp64
     cmpl    $5, %eax
     je      .Lcb_ret_x87
+    cmpl    $6, %eax
+    je      .Lcb_ret_gppair
+    cmpl    $7, %eax
+    je      .Lcb_ret_sysv_mixed
     xorl    %eax, %eax
     xorps   %xmm0, %xmm0
     jmp     .Lcb_done
@@ -198,6 +202,18 @@ aotffi_cb_entry:
 
 .Lcb_ret_x87:
     fldt    208(%rsp)
+    jmp     .Lcb_done
+
+.Lcb_ret_gppair:
+    movq    208(%rsp), %rax
+    movq    216(%rsp), %rdx
+    jmp     .Lcb_done
+
+.Lcb_ret_sysv_mixed:
+    movq    208(%rsp), %rax
+    movq    216(%rsp), %rdx
+    movaps  224(%rsp), %xmm0
+    movaps  240(%rsp), %xmm1
 
 .Lcb_done:
     movq    %rbp, %rsp

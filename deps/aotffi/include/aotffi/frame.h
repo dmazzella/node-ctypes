@@ -30,6 +30,9 @@ enum class CbReturnKind : uint32_t {
   kFp64 = 3,
   kFp128 = 4,
   kX87 = 5,
+  kGpPair = 6,      // RAX/RDX or X0/X1 (9..16B struct in 2 GP registers)
+  kSysvMixed = 7,   // SysV x64 <= 16B aggregate split across RAX/RDX and XMM0/XMM1
+  kAArch64Hfa = 8,  // AArch64 HFA return in Q0..Q3
 };
 
 #if defined(_MSC_VER)
@@ -83,15 +86,18 @@ struct alignas(16) CallbackFrame {
   uint64_t gp[8];                     // offset   0: incoming GP argument registers
   alignas(16) uint8_t fp[8][16];      // offset  64: incoming FP/SIMD argument registers
   const uint8_t* caller_stack;        // offset 192: caller's first stack argument
-  uint64_t reserved;                  // offset 200: 16-byte alignment padding
-  alignas(16) uint8_t ret_bytes[16];  // offset 208: return value written by C++ dispatcher
+  uint64_t indirect_ret;              // offset 200: incoming sret pointer (x8 on AArch64)
+  alignas(16) uint8_t ret_bytes[16];  // offset 208: scalar / GP-pair return value written by C++ dispatcher
+  alignas(16) uint8_t ret_fp[4][16];  // offset 224: SysV mixed XMM0..1 or AArch64 HFA Q0..3 return values
 };
 
 static_assert(offsetof(CallbackFrame, gp) == 0);
 static_assert(offsetof(CallbackFrame, fp) == 64);
 static_assert(offsetof(CallbackFrame, caller_stack) == 192);
+static_assert(offsetof(CallbackFrame, indirect_ret) == 200);
 static_assert(offsetof(CallbackFrame, ret_bytes) == 208);
-static_assert(sizeof(CallbackFrame) == 224);
+static_assert(offsetof(CallbackFrame, ret_fp) == 224);
+static_assert(sizeof(CallbackFrame) == 288);
 
 #if defined(_MSC_VER)
 #pragma warning(pop)

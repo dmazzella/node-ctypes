@@ -95,8 +95,8 @@ ALIGN 16
 aotffi_cb_entry PROC FRAME
     push    rbp
     .pushreg rbp
-    sub     rsp, 256
-    .allocstack 256
+    sub     rsp, 320
+    .allocstack 320
     .endprolog
 
     mov     qword ptr [rsp + 32 + 0],  rcx
@@ -109,7 +109,7 @@ aotffi_cb_entry PROC FRAME
     movaps  xmmword ptr [rsp + 32 + 96],  xmm2
     movaps  xmmword ptr [rsp + 32 + 112], xmm3
 
-    lea     rax, [rsp + 304]
+    lea     rax, [rsp + 368]
     mov     qword ptr [rsp + 32 + 192], rax
 
     xorps   xmm0, xmm0
@@ -141,7 +141,7 @@ cb_ret_fp64:
     movsd   xmm0, qword ptr [rsp + 32 + 208]
 
 cb_done:
-    add     rsp, 256
+    add     rsp, 320
     pop     rbp
     ret
 aotffi_cb_entry ENDP

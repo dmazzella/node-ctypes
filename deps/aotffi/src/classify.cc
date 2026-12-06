@@ -812,25 +812,31 @@ bool ClassifyArguments(std::span<const TypeDesc> args,
 
 }  // namespace
 
-bool ClassifyCall(TypeDesc result,
-                  std::span<const TypeDesc> args,
-                  size_t named_args,
-                  bool is_variadic,
-                  CallSignature& out,
-                  AbiKind abi) {
+ClassifyStatus ClassifyCallStatus(TypeDesc result,
+                                  std::span<const TypeDesc> args,
+                                  size_t named_args,
+                                  bool is_variadic,
+                                  CallSignature& out,
+                                  AbiKind abi) {
   out = {};
-  if (!IsValidAbiKind(abi) || args.size() > kMaxFfiArgCount || !ValidateDescForFfi(result, true, abi)) {
-    return false;
+  if (!IsValidAbiKind(abi)) {
+    return ClassifyStatus::kInvalidAbi;
+  }
+  if (args.size() > kMaxFfiArgCount) {
+    return ClassifyStatus::kTooManyArguments;
+  }
+  if (!ValidateDescForFfi(result, true, abi)) {
+    return ClassifyStatus::kInvalidReturnType;
   }
   if (is_variadic ? (named_args > args.size()) : (named_args != args.size())) {
-    return false;
+    return ClassifyStatus::kInvalidVariadicCount;
   }
   if (is_variadic) {
     for (const auto& arg : args.subspan(named_args)) {
       // Il chiamante fornisce i byte già promossi; i campi degli aggregati non subiscono promozioni.
       if (arg.type == TypeKind::kFloat ||
           (IsIntegralType(arg.type) && TypeSize(arg.type, abi) < TypeSize(TypeKind::kInt32, abi))) {
-        return false;
+        return ClassifyStatus::kUnpromotedVariadicArg;
       }
     }
   }
@@ -838,20 +844,20 @@ bool ClassifyCall(TypeDesc result,
   size_t total_arg_bytes = 0;
   for (const TypeDesc& arg : args) {
     if (!ValidateDescForFfi(arg, false, abi)) {
-      return false;
+      return ClassifyStatus::kInvalidArgumentType;
     }
     if (!AddChecked(total_arg_bytes, AlignUp(DescSize(arg, abi), 16), total_arg_bytes) ||
         total_arg_bytes > kMaxFfiByteTotal) {
-      return false;
+      return ClassifyStatus::kLayoutOverflow;
     }
   }
   size_t initial_ngrn = 0;
   if (!ClassifyReturn(result, abi, out.ret, initial_ngrn, out.frame_flags)) {
-    return false;
+    return ClassifyStatus::kInvalidReturnType;
   }
   if (!ClassifyArguments(args, named_args, is_variadic, abi, initial_ngrn, out.args, out.stack_size, out.stack_align,
                          out.indirect_copy_bytes, out.max_indirect_align, out.frame_flags, out.sse_count)) {
-    return false;
+    return ClassifyStatus::kLayoutOverflow;
   }
 
   if (abi == kHostAbi && std::endian::native == std::endian::little && args.size() <= kMaxDirectFrameArgs &&
@@ -916,52 +922,95 @@ bool ClassifyCall(TypeDesc result,
   }
 
   out.prepared = true;
-  return true;
+  return ClassifyStatus::kOk;
 }
 
-bool ClassifyCallback(TypeKind result, std::span<const TypeDesc> args, CallbackSignature& out, AbiKind abi) {
+bool ClassifyCall(TypeDesc result,
+                  std::span<const TypeDesc> args,
+                  size_t named_args,
+                  bool is_variadic,
+                  CallSignature& out,
+                  AbiKind abi) {
+  return ClassifyCallStatus(result, args, named_args, is_variadic, out, abi) == ClassifyStatus::kOk;
+}
+
+ClassifyStatus ClassifyCallbackStatus(TypeDesc result,
+                                      std::span<const TypeDesc> args,
+                                      CallbackSignature& out,
+                                      AbiKind abi) {
   out = {};
-  if (!IsValidAbiKind(abi) || args.size() > kMaxFfiArgCount || !ValidateDescForFfi({.type = result}, true, abi)) {
-    return false;
+  if (!IsValidAbiKind(abi)) {
+    return ClassifyStatus::kInvalidAbi;
+  }
+  if (args.size() > kMaxFfiArgCount) {
+    return ClassifyStatus::kTooManyArguments;
+  }
+  if (!ValidateDescForFfi(result, true, abi)) {
+    return ClassifyStatus::kInvalidReturnType;
   }
   out.abi = abi;
   size_t total_arg_bytes = 0;
   for (const TypeDesc& arg : args) {
     if (!ValidateDescForFfi(arg, false, abi)) {
-      return false;
+      return ClassifyStatus::kInvalidArgumentType;
     }
     if (!AddChecked(total_arg_bytes, AlignUp(DescSize(arg, abi), 16), total_arg_bytes) ||
         total_arg_bytes > kMaxFfiByteTotal) {
-      return false;
+      return ClassifyStatus::kLayoutOverflow;
     }
   }
-  out.return_type = result;
-  if (result == TypeKind::kVoid) {
-    out.return_kind = CbReturnKind::kVoid;
-  } else if (result == TypeKind::kFloat) {
-    out.return_kind = CbReturnKind::kFp32;
-  } else if (result == TypeKind::kLongDouble && TypeSize(TypeKind::kLongDouble, abi) == 16) {
-    out.return_kind = (abi == AbiKind::kSysV) ? CbReturnKind::kX87 : CbReturnKind::kFp128;
-  } else if (IsFloatingScalar(result)) {
-    out.return_kind = CbReturnKind::kFp64;
-  } else {
-    out.return_kind = CbReturnKind::kGp64;
+
+  size_t initial_ngrn = 0;
+  uint32_t unused_flags = 0;
+  if (!ClassifyReturn(result, abi, out.ret, initial_ngrn, unused_flags)) {
+    return ClassifyStatus::kInvalidReturnType;
+  }
+  out.return_type = result.type;
+  switch (out.ret.kind) {
+    case ReturnKind::kVoid:
+    case ReturnKind::kSretX8:
+      out.return_kind = CbReturnKind::kVoid;
+      break;
+    case ReturnKind::kScalarInt:
+    case ReturnKind::kSretGp0:
+      out.return_kind = CbReturnKind::kGp64;
+      break;
+    case ReturnKind::kScalarFp32:
+      out.return_kind = CbReturnKind::kFp32;
+      break;
+    case ReturnKind::kScalarFp64:
+      out.return_kind = CbReturnKind::kFp64;
+      break;
+    case ReturnKind::kScalarFp128:
+      out.return_kind = CbReturnKind::kFp128;
+      break;
+    case ReturnKind::kSysvX87:
+      out.return_kind = CbReturnKind::kX87;
+      break;
+    case ReturnKind::kSmallStructGp:
+      out.return_kind = (out.ret.size > 8) ? CbReturnKind::kGpPair : CbReturnKind::kGp64;
+      break;
+    case ReturnKind::kSysvMixed:
+      out.return_kind = CbReturnKind::kSysvMixed;
+      break;
+    case ReturnKind::kAArch64Hfa:
+      out.return_kind = CbReturnKind::kAArch64Hfa;
+      break;
   }
 
   size_t unused_stack = 0;
   size_t unused_stack_align = 16;
   size_t unused_indirect = 0;
   size_t unused_indirect_align = 16;
-  uint32_t unused_flags = 0;
   uint32_t unused_sse = 0;
-  if (!ClassifyArguments(args, args.size(), false, abi, 0, out.args, unused_stack, unused_stack_align, unused_indirect,
-                         unused_indirect_align, unused_flags, unused_sse)) {
-    return false;
+  if (!ClassifyArguments(args, args.size(), false, abi, initial_ngrn, out.args, unused_stack, unused_stack_align,
+                         unused_indirect, unused_indirect_align, unused_flags, unused_sse)) {
+    return ClassifyStatus::kLayoutOverflow;
   }
 
   size_t scratch = 0;
   size_t max_scratch_align = 16;
-  bool sequential_gp = out.args.size() <= 8;
+  bool sequential_gp = (initial_ngrn == 0 && out.args.size() <= 8);
   for (size_t i = 0; i < out.args.size(); ++i) {
     const ArgPlacement& op = out.args[i];
     const size_t req_align = std::bit_ceil(std::max<size_t>(op.align, 1));
@@ -974,7 +1023,7 @@ bool ClassifyCallback(TypeKind result, std::span<const TypeDesc> args, CallbackS
       max_scratch_align = std::max(max_scratch_align, slot_align);
       scratch = AlignUp(scratch, slot_align);
       if (!AddChecked(scratch, AlignUp(op.size, 16), scratch)) {
-        return false;
+        return ClassifyStatus::kLayoutOverflow;
       }
     }
     if (sequential_gp && !((op.kind == ArgKind::kScalarGp || op.kind == ArgKind::kSmallStructGp) && op.reg0 == i &&
@@ -986,7 +1035,22 @@ bool ClassifyCallback(TypeKind result, std::span<const TypeDesc> args, CallbackS
   out.max_scratch_align = max_scratch_align;
   out.sequential_gp_args = sequential_gp;
   out.prepared = true;
-  return true;
+  return ClassifyStatus::kOk;
+}
+
+ClassifyStatus ClassifyCallbackStatus(TypeKind result,
+                                      std::span<const TypeDesc> args,
+                                      CallbackSignature& out,
+                                      AbiKind abi) {
+  return ClassifyCallbackStatus(TypeDesc{.type = result}, args, out, abi);
+}
+
+bool ClassifyCallback(TypeDesc result, std::span<const TypeDesc> args, CallbackSignature& out, AbiKind abi) {
+  return ClassifyCallbackStatus(result, args, out, abi) == ClassifyStatus::kOk;
+}
+
+bool ClassifyCallback(TypeKind result, std::span<const TypeDesc> args, CallbackSignature& out, AbiKind abi) {
+  return ClassifyCallbackStatus(TypeDesc{.type = result}, args, out, abi) == ClassifyStatus::kOk;
 }
 
 }  // namespace aotffi

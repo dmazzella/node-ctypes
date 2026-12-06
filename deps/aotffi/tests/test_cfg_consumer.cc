@@ -1,5 +1,6 @@
 #include <aotffi/aotffi.h>
 
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -69,7 +70,9 @@ void TestCallbackStubs() {
 
 void TestLinkedVersion() {
   const auto linked = aotffi::GetVersion();
-  AOTFFI_CHECK(!linked.empty() && linked == AOTFFI_EXPECTED_VERSION);
+  const auto macro_ver = std::to_string(AOTFFI_VERSION_MAJOR) + "." + std::to_string(AOTFFI_VERSION_MINOR) + "." +
+                         std::to_string(AOTFFI_VERSION_PATCH);
+  AOTFFI_CHECK(!linked.empty() && linked == AOTFFI_EXPECTED_VERSION && linked == macro_ver);
 }
 
 constexpr aotffi::test::Group groups[] = {

@@ -63,6 +63,45 @@ namespace aotffi {
   }
 }
 
+namespace detail {
+
+AOTFFI_NOINLINE inline void ExtractCompositeReturnValue(const ReturnPlacement& ret_op,
+                                                        const CallFrame& frame,
+                                                        void* ret) noexcept {
+  switch (ret_op.kind) {
+    case ReturnKind::kSmallStructGp:
+      std::memcpy(ret, frame.ret_gp, ret_op.size);
+      return;
+    case ReturnKind::kSysvMixed: {
+      std::memset(ret, 0, ret_op.size);
+      const size_t len0 = std::min<size_t>(ret_op.size, 8);
+      if (ret_op.eb0 != EightbyteMode::kNone) {
+        const void* src0 = (ret_op.eb0 == EightbyteMode::kSse) ? static_cast<const void*>(frame.ret_fp[ret_op.reg0])
+                                                               : static_cast<const void*>(&frame.ret_gp[ret_op.reg0]);
+        std::memcpy(ret, src0, len0);
+      }
+      if (ret_op.size > 8 && ret_op.eb1 != EightbyteMode::kNone) {
+        const size_t len1 = ret_op.size - 8;
+        const void* src1 = (ret_op.eb1 == EightbyteMode::kSse) ? static_cast<const void*>(frame.ret_fp[ret_op.reg1])
+                                                               : static_cast<const void*>(&frame.ret_gp[ret_op.reg1]);
+        std::memcpy(static_cast<uint8_t*>(ret) + 8, src1, len1);
+      }
+      return;
+    }
+    case ReturnKind::kAArch64Hfa: {
+      uint8_t* dst = static_cast<uint8_t*>(ret);
+      for (uint8_t e = 0; e < ret_op.hfa_count; ++e) {
+        std::memcpy(dst + static_cast<size_t>(e) * ret_op.hfa_elem_size, frame.ret_fp[e], ret_op.hfa_elem_size);
+      }
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+}  // namespace detail
+
 inline void ExtractReturnValue(const ReturnPlacement& ret_op,
                                const CallFrame& frame,
                                void* ret,
@@ -93,31 +132,10 @@ inline void ExtractReturnValue(const ReturnPlacement& ret_op,
       std::memcpy(ret, frame.ret_fp[0], ret_op.size);
       return;
     case ReturnKind::kSmallStructGp:
-      std::memcpy(ret, frame.ret_gp, ret_op.size);
+    case ReturnKind::kSysvMixed:
+    case ReturnKind::kAArch64Hfa:
+      detail::ExtractCompositeReturnValue(ret_op, frame, ret);
       return;
-    case ReturnKind::kSysvMixed: {
-      std::memset(ret, 0, ret_op.size);
-      const size_t len0 = std::min<size_t>(ret_op.size, 8);
-      if (ret_op.eb0 != EightbyteMode::kNone) {
-        const void* src0 = (ret_op.eb0 == EightbyteMode::kSse) ? static_cast<const void*>(frame.ret_fp[ret_op.reg0])
-                                                               : static_cast<const void*>(&frame.ret_gp[ret_op.reg0]);
-        std::memcpy(ret, src0, len0);
-      }
-      if (ret_op.size > 8 && ret_op.eb1 != EightbyteMode::kNone) {
-        const size_t len1 = ret_op.size - 8;
-        const void* src1 = (ret_op.eb1 == EightbyteMode::kSse) ? static_cast<const void*>(frame.ret_fp[ret_op.reg1])
-                                                               : static_cast<const void*>(&frame.ret_gp[ret_op.reg1]);
-        std::memcpy(static_cast<uint8_t*>(ret) + 8, src1, len1);
-      }
-      return;
-    }
-    case ReturnKind::kAArch64Hfa: {
-      uint8_t* dst = static_cast<uint8_t*>(ret);
-      for (uint8_t e = 0; e < ret_op.hfa_count; ++e) {
-        std::memcpy(dst + static_cast<size_t>(e) * ret_op.hfa_elem_size, frame.ret_fp[e], ret_op.hfa_elem_size);
-      }
-      return;
-    }
   }
 }
 
