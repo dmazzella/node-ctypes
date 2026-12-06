@@ -31,6 +31,7 @@ import {
   c_buffer,
   CFUNCTYPE,
   threadSafeCallback,
+  getCallbackPoolStats,
   StructType,
   ArrayType,
   memmove,
@@ -231,7 +232,7 @@ check(expectType<bigint | null>()(cast(abs, c_void_p).value));
 castNative("bad");
 // @ts-expect-error scalar callbacks cannot return strings
 callback(() => "bad", c_int32, []);
-// @ts-expect-error aggregate returns are unsupported by callbacks
+// Node-specific callback() accepts by-value aggregate returns, while CFUNCTYPE rejects them (CPython parity).
 callback(() => new Point(), Point, []);
 // @ts-expect-error unsupported aggregate callback through a factory
 CFUNCTYPE(Point)(() => new Point());
@@ -1128,3 +1129,10 @@ class IntTriple extends CTypesArray {
 }
 check(expectType<number>()(sizeof(IntTriple)));
 check(expectType<number>()(alignment(IntTriple)));
+
+// Node-specific callback() / threadSafeCallback() accept by-value Structure / StructDef returns,
+// while CFUNCTYPE(Point) keeps rejecting them for CPython parity (tested above).
+void callback(() => new Point(1, 2), Point, []);
+void callback(() => ({ x: 1, y: 2 }), Point, []);
+void threadSafeCallback(() => new Point(1, 2), Point, []);
+check(expectType<number>()(getCallbackPoolStats().capacity));

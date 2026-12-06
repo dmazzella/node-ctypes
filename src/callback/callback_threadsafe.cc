@@ -68,14 +68,14 @@ bool DispatchThreadSafeCallback(Napi::Env env,
   // ancora in coda: nessun JS, risultato zero.
   if (static_cast<napi_env>(env) == nullptr || js_callback.IsEmpty() ||
       data->released.load(std::memory_order_acquire)) {
-    ZeroReturnValue(data->return_type, call->ret);
+    ZeroCallbackReturn(*data, call->ret);
     return true;
   }
   try {
     InvokeThreadSafeCallback(env, js_callback, data, call->args, call->ret,
                              "Unknown error in thread-safe callback (external thread)", call);
   } catch (...) {
-    ZeroReturnValue(data->return_type, call->ret);
+    ZeroCallbackReturn(*data, call->ret);
   }
   return true;
 }
@@ -170,7 +170,7 @@ CTYPES_NOINLINE void DispatchThreadSafeSlow(ThreadSafeCallbackState* data, void*
     }
     if (closing) {
       RecordCallbackError(data, std::string(kEnvClosingError));
-      ZeroReturnValue(data->return_type, ret);
+      ZeroCallbackReturn(*data, ret);
       return;
     }
     // Fino alla risposta: un'attesa in linea del thread JS si interrompe.
@@ -200,7 +200,7 @@ CTYPES_NOINLINE void DispatchThreadSafeSlow(ThreadSafeCallbackState* data, void*
     std::unique_lock lock(call->mutex);
     call->cv.wait(lock, [&call] { return call->done; });
   } catch (...) {
-    ZeroReturnValue(data->return_type, ret);
+    ZeroCallbackReturn(*data, ret);
     try {
       RecordCallbackError(data, "out of memory");
     } catch (...) {
@@ -211,7 +211,7 @@ CTYPES_NOINLINE void DispatchThreadSafeSlow(ThreadSafeCallbackState* data, void*
 // Handler per ThreadSafeCallback
 void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** args) {
   if (data->released.load(std::memory_order_acquire)) [[unlikely]] {
-    ZeroReturnValue(data->return_type, ret);
+    ZeroCallbackReturn(*data, ret);
     return;
   }
 

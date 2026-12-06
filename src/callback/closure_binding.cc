@@ -29,6 +29,9 @@ void OnCallbackErrorThreadSafe(void* context, const char* message) noexcept {
 }  // namespace
 
 bool CallbackBaseData::PrepareSignature(Napi::Env env) {
+  if (return_struct) {
+    return_struct->Finalize();
+  }
   for (const auto& type : arg_types) {
     if (type.struct_info) {
       type.struct_info->Finalize();
@@ -39,8 +42,11 @@ bool CallbackBaseData::PrepareSignature(Napi::Env env) {
   for (const TypeSpec& spec : arg_types) {
     descs.push_back(DescribeValue(spec.type, spec.struct_info.get(), spec.array_info.get()));
   }
-  if (!aotffi::ClassifyCallback(LayoutKind(return_type), descs, signature_)) {
-    Napi::Error::New(env, "Failed to prepare callback CIF").ThrowAsJavaScriptException();
+  const aotffi::TypeDesc ret_desc = DescribeValue(return_type, return_struct.get(), nullptr);
+  const aotffi::ClassifyStatus status = aotffi::ClassifyCallbackStatus(ret_desc, descs, signature_);
+  if (status != aotffi::ClassifyStatus::kOk) {
+    Napi::Error::New(env, std::format("Failed to prepare callback CIF: {}", aotffi::ClassifyStatusMessage(status)))
+      .ThrowAsJavaScriptException();
     return false;
   }
   return true;

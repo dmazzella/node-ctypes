@@ -181,6 +181,7 @@ CTypesAddon::CTypesAddon(Napi::Env env, Napi::Object exports) {
       InstanceMethod("setNumericRecordFactory", &CTypesAddon::SetNumericRecordFactory),
       InstanceMethod("setEntryExtrasConverter", &CTypesAddon::SetEntryExtrasConverter),
       InstanceMethod("checkArgument", &CTypesAddon::CheckArgument),
+      InstanceMethod("getCallbackPoolStats", &CTypesAddon::GetCallbackPoolStats),
 
       // CType enum - single source of truth per i tipi
       InstanceValue("CType", CreateCType(env), napi_enumerable),
@@ -946,6 +947,19 @@ Napi::Value CTypesAddon::SetCapturedErrno(const Napi::CallbackInfo& info) {
   const int prev = captured_errno;
   captured_errno = CIntArgument(info);
   return Napi::Number::New(info.Env(), prev);
+}
+
+Napi::Value CTypesAddon::GetCallbackPoolStats(const Napi::CallbackInfo& info) {
+  const Napi::Env env = info.Env();
+  const aotffi::CallbackPoolStats stats = aotffi::GetCallbackPoolStats();
+  Napi::Object out = Napi::Object::New(env);
+  out.Set("capacity", Napi::Number::New(env, static_cast<double>(stats.capacity)));
+  out.Set("active", Napi::Number::New(env, static_cast<double>(stats.active)));
+  out.Set("reserved", Napi::Number::New(env, static_cast<double>(stats.reserved)));
+  out.Set("retiring", Napi::Number::New(env, static_cast<double>(stats.retiring)));
+  out.Set("inFlight", Napi::Number::New(env, static_cast<double>(stats.in_flight)));
+  out.Set("free", Napi::Number::New(env, static_cast<double>(stats.free)));
+  return out;
 }
 
 }  // namespace ctypes

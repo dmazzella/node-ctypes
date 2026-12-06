@@ -124,13 +124,26 @@ CTYPES_NOINLINE void RetainPointerResult(const Napi::Value& result, CType type, 
                 JSTypeName(result)));
 }
 
-bool StoreJSCallbackResult(const Napi::Value& result, CType type, void* destination, CTypesAddon* addon) {
+bool StoreJSCallbackResult(const Napi::Value& result, const CallbackBaseData& data, void* destination) {
+  if (data.return_struct) [[unlikely]] {
+    const size_t size = data.return_struct->GetSize();
+    const std::optional<std::span<uint8_t>> bytes = MemoryBytes(result);
+    if (!bytes || bytes->size() < size) {
+      throw Napi::TypeError::New(result.Env(),
+                                 std::format("Callback struct return value must provide at least {} bytes", size));
+    }
+    if (size > 0) {
+      std::memcpy(destination, bytes->data(), size);
+    }
+    return true;
+  }
+  const CType type = data.return_type;
   if (StoreNumberResult(result, type, destination)) [[likely]] {
     return true;
   }
   if ((type == CType::CTYPES_STRING || type == CType::CTYPES_WSTRING || type == CType::CTYPES_POINTER) &&
       result.IsObject()) {
-    RetainPointerResult(result, type, addon);
+    RetainPointerResult(result, type, data.addon);
   }
   const size_t size = CTypeSize(type);
   if (ReturnStorageSize(type) == size) {
@@ -286,25 +299,40 @@ CTYPES_NOINLINE void HandleCallbackCallFailure(Napi::Env env,
     error_msg = default_error;
   }
   NotifyCallbackError(env, data, error_msg, warning_type);
-  ZeroReturnValue(data->return_type, ret);
+  ZeroCallbackReturn(*data, ret);
 }
 
 }  // namespace
 
-// Tipi di un callback (info[1] ritorno, info[2] argomenti): CType primitivi,
-// convertiti con CToJS / JSToC, e argomenti struct/union per valore. Come in
-// Python, il ritorno non può essere una struct e gli array non sono argomenti.
+// Tipi di un callback (info[1] ritorno, info[2] argomenti): CType primitivi
+// (convertiti con CToJS / JSToC) e struct/union per valore (argomenti e, per
+// callback()/threadSafeCallback(), anche ritorno). Gli array non sono ammessi.
 void ParseCallbackTypes(const Napi::CallbackInfo& info, CallbackBaseData& data) {
   CType& return_type = data.return_type;
   std::vector<TypeSpec>& arg_types = data.arg_types;
   Napi::Env env = info.Env();
-  if (info[1].IsObject() && TypeSpecFromJS(info[1]).type != CType::CTYPES_VOID) {
-    throw Napi::TypeError::New(env, "invalid result type for callback function");
-  }
-  try {
-    return_type = CTypeFromJS(info[1]);
-  } catch (const Napi::Error& e) {
-    throw Napi::TypeError::New(env, std::format("Invalid return type: {}", e.Message()));
+  if (info[1].IsObject()) {
+    TypeSpec ret_spec;
+    try {
+      ret_spec = TypeSpecFromJS(info[1]);
+    } catch (const Napi::Error& e) {
+      throw Napi::TypeError::New(env, std::format("Invalid return type: {}", e.Message()));
+    }
+    if (ret_spec.struct_info) {
+      ret_spec.struct_info->Finalize();
+      return_type = ret_spec.type;
+      data.return_struct = std::move(ret_spec.struct_info);
+    } else if (ret_spec.type == CType::CTYPES_VOID) {
+      return_type = CType::CTYPES_VOID;
+    } else {
+      throw Napi::TypeError::New(env, "invalid result type for callback function");
+    }
+  } else {
+    try {
+      return_type = CTypeFromJS(info[1]);
+    } catch (const Napi::Error& e) {
+      throw Napi::TypeError::New(env, std::format("Invalid return type: {}", e.Message()));
+    }
   }
   if (!info[2].IsArray()) {
     throw Napi::TypeError::New(env, "Third argument must be array of types");
@@ -431,8 +459,8 @@ void InvokeCallbackOnJsThread(Napi::Env env,
     // Converti risultato JS -> C direttamente nel buffer di ret, senza
     // heap-allocare un vettore temporaneo e memcpy in ogni invocazione.
     if (data->return_type != CType::CTYPES_VOID) {
-      if (!StoreJSCallbackResult(Napi::Value(env, raw_result), data->return_type, ret, data->addon)) [[unlikely]] {
-        ZeroReturnValue(data->return_type, ret);
+      if (!StoreJSCallbackResult(Napi::Value(env, raw_result), *data, ret)) [[unlikely]] {
+        ZeroCallbackReturn(*data, ret);
       }
     }
   } catch (const std::exception& e) {
@@ -442,13 +470,13 @@ void InvokeCallbackOnJsThread(Napi::Env env,
       NotifyCallbackError(env, data, e.what(), warning_type);
     } catch (...) {
     }
-    ZeroReturnValue(data->return_type, ret);
+    ZeroCallbackReturn(*data, ret);
   } catch (...) {
     try {
       RecordCallbackError(data, "out of memory");
     } catch (...) {
     }
-    ZeroReturnValue(data->return_type, ret);
+    ZeroCallbackReturn(*data, ret);
   }
 }
 
@@ -458,7 +486,7 @@ void InvokeCallbackOnJsThread(Napi::Env env,
 
 void DispatchCallback(CallbackData* data, void* ret, void** args) {
   if (data->released.load(std::memory_order_acquire)) {
-    ZeroReturnValue(data->return_type, ret);
+    ZeroCallbackReturn(*data, ret);
     return;
   }
 
@@ -472,7 +500,7 @@ void DispatchCallback(CallbackData* data, void* ret, void** args) {
                           "callback called from a thread other than the one that created it; use threadSafeCallback()");
     } catch (...) {
     }
-    ZeroReturnValue(data->return_type, ret);
+    ZeroCallbackReturn(*data, ret);
     return;
   }
 

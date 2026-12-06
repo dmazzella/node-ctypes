@@ -616,7 +616,7 @@ export class CDLL {
    * Create a native callback bound to this library's context.
    * Call `release()` when it is no longer needed.
    */
-  callback<TRet extends CallbackRestype, const TArgs extends readonly FFIType[] = readonly []>(fn: (...args: CallbackArgs<TArgs>) => CallbackResult<TRet>, returnType: TRet, argTypes?: TArgs): Callback;
+  callback<TRet extends NodeCallbackRestype, const TArgs extends readonly FFIType[] = readonly []>(fn: (...args: CallbackArgs<TArgs>) => NodeCallbackResult<TRet>, returnType: TRet, argTypes?: TArgs): Callback;
 
   /**
    * The thread's ctypes-private copy of `GetLastError()` (Windows), the same
@@ -2288,6 +2288,7 @@ export function load(path: string | null): Library;
  * @category Callbacks
  */
 type CallbackRestype = SimpleCDataConstructor | number | null;
+type NodeCallbackRestype = CallbackRestype | StructureClass | StructDef;
 type CallbackArgs<T extends readonly FFIType[]> = { -readonly [K in keyof T]: JsFromCType<T[K]> };
 /** Results a `c_char_p` / `c_wchar_p` / `c_void_p` callback may return (CPython setfunc): no ctypes instances or memory views. */
 type PointerCallbackResult<Tag extends string> = Tag extends "string" ? string | Buffer | bigint | number | boolean | null : Tag extends "wstring" ? string | bigint | number | boolean | null : bigint | number | boolean | null;
@@ -2304,12 +2305,31 @@ type CallbackResult<T> = T extends null | SimpleCDataConstructor<"void">
           : JsArgFromTag<Tag> | InstanceType<T>
         : JsArgFromCType<T>;
 
-export function callback<TRet extends CallbackRestype, const TArgs extends readonly FFIType[] = readonly []>(
-  fn: (...args: CallbackArgs<TArgs>) => CallbackResult<TRet>,
+type NodeCallbackResult<T> = T extends PointerTypeDef | FuncPtrFactory | ArrayTypeDef
+  ? never
+  : T extends StructureClass
+    ? InstanceType<T> | Record<string, any>
+    : T extends StructDef
+      ? JsArgFromCType<T> | Buffer | Uint8Array | Record<string, any>
+      : CallbackResult<T>;
+
+export function callback<TRet extends NodeCallbackRestype, const TArgs extends readonly FFIType[] = readonly []>(
+  fn: (...args: CallbackArgs<TArgs>) => NodeCallbackResult<TRet>,
   returnType: TRet,
   argTypes?: TArgs,
   options?: FunctionOptions["abi"] | CallbackOptions,
 ): CallbackWrapper;
+
+export interface CallbackPoolStats {
+  capacity: number;
+  active: number;
+  reserved: number;
+  retiring: number;
+  inFlight: number;
+  free: number;
+}
+
+export function getCallbackPoolStats(): CallbackPoolStats;
 
 /**
  * Options of {@link callback}: the ABI, and Python's `use_errno` /
@@ -2346,8 +2366,8 @@ export interface CallbackOptions {
  *
  * @category Callbacks
  */
-export function threadSafeCallback<TRet extends CallbackRestype, const TArgs extends readonly FFIType[] = readonly []>(
-  fn: (...args: CallbackArgs<TArgs>) => CallbackResult<TRet>,
+export function threadSafeCallback<TRet extends NodeCallbackRestype, const TArgs extends readonly FFIType[] = readonly []>(
+  fn: (...args: CallbackArgs<TArgs>) => NodeCallbackResult<TRet>,
   returnType: TRet,
   argTypes?: TArgs,
   options?: FunctionOptions["abi"] | ThreadSafeCallbackOptions,

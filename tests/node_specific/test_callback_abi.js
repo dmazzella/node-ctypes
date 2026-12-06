@@ -442,6 +442,110 @@ describe("Native callback ABI", { skip: !existsSync(fixture) && "native fixture 
         // Ints: 11..20 -> sum = 155; Doubles: 0.5..9.5 -> sum = 50; total = 205 -> *10 = 2050
         assert.equal(safe ? await call20.callAsync(cb, 10) : call20(cb, 10), 2050n);
       });
+
+      it("returns small, mixed, HFA, union, and large sret aggregates by value", async () => {
+        class Point extends c.Structure {
+          static _fields_ = [
+            ["x", c.c_int32],
+            ["y", c.c_int32],
+          ];
+        }
+        class Mixed16 extends c.Structure {
+          static _fields_ = [
+            ["tag", c.c_int32],
+            ["value", c.c_double],
+          ];
+        }
+        class Hfa4 extends c.Structure {
+          static _fields_ = [["v", c.array(c.c_float, 4)]];
+        }
+        class Big48 extends c.Structure {
+          static _fields_ = [["b", c.array(c.c_uint8, 48)]];
+        }
+        const PairDef = c.struct({ a: c.c_uint64, b: c.c_uint64 });
+        const NumUnion = c.union({ u64: c.c_uint64, f64: c.c_double });
+
+        const invoke = (proto, ptr, ...args) => {
+          const fn = proto(ptr);
+          return safe ? fn.callAsync(...args) : fn(...args);
+        };
+
+        // 1. 8B Structure returning class instance and plain object literal
+        const cbPoint = make((x, y) => (x > 0 ? new Point(x * 2, y + 5) : { x: x - 1, y: y * 3 }), Point, [c.c_int32, c.c_int32]);
+        const PointProto = c.CFUNCTYPE(Point, c.c_int32, c.c_int32);
+        const p1 = await invoke(PointProto, cbPoint.pointer, 7, 10);
+        assert.equal(p1.x, 14);
+        assert.equal(p1.y, 15);
+        const p2 = await invoke(PointProto, cbPoint.pointer, -4, 6);
+        assert.equal(p2.x, -5);
+        assert.equal(p2.y, 18);
+
+        // 2. 16B mixed GP+SSE struct
+        const cbMixed = make((tag, val) => new Mixed16(tag + 10, val * -2.5), Mixed16, [c.c_int32, c.c_double]);
+        const MixedProto = c.CFUNCTYPE(Mixed16, c.c_int32, c.c_double);
+        const m = await invoke(MixedProto, cbMixed.pointer, 3, 4.5);
+        assert.equal(m.tag, 13);
+        assert.equal(m.value, -11.25);
+
+        // 3. 16B HFA float[4]
+        const cbHfa = make((base) => ({ v: [base, base + 1.5, base + 3.0, base + 4.5] }), Hfa4, [c.c_float]);
+        const HfaProto = c.CFUNCTYPE(Hfa4, c.c_float);
+        const h = await invoke(HfaProto, cbHfa.pointer, 2.25);
+        assert.deepEqual([...h.v], [2.25, 3.75, 5.25, 6.75]);
+
+        // 4. 48B sret struct with multiple arguments (tests hidden gp[0]/x8 sret)
+        const cbBig = make(
+          (seed, step) => {
+            const b = new Big48();
+            for (let i = 0; i < 48; i++) b.b[i] = (seed + i * step) & 0xff;
+            return b;
+          },
+          Big48,
+          [c.c_uint8, c.c_int32],
+        );
+        const BigProto = c.CFUNCTYPE(Big48, c.c_uint8, c.c_int32);
+        const big = await invoke(BigProto, cbBig.pointer, 9, 3);
+        for (let i = 0; i < 48; i++) assert.equal(big.b[i], (9 + i * 3) & 0xff);
+
+        // 5. Functional struct() and union()
+        const cbPair = make((a, b) => PairDef.create({ a: a + 1n, b: b ^ 0xffn }), PairDef, [c.c_uint64, c.c_uint64]);
+        const PairProto = c.CFUNCTYPE(PairDef, c.c_uint64, c.c_uint64);
+        const pair = await invoke(PairProto, cbPair.pointer, 100n, 0x0fn);
+        assert.equal(pair.a, 101n);
+        assert.equal(pair.b, 0xf0n);
+
+        const cbUnion = make((v) => ({ f64: v }), NumUnion, [c.c_double]);
+        const UnionProto = c.CFUNCTYPE(NumUnion, c.c_double);
+        const u = await invoke(UnionProto, cbUnion.pointer, 3.5);
+        assert.equal(u.f64, 3.5);
+
+        // 6. Error isolation: wrong return type or thrown exception zeroes all 48 sret bytes
+        let capturedError = null;
+        const cbBad = make(() => "not a struct", Big48, [c.c_uint8, c.c_int32]);
+        cbBad.setErrorHandler((msg) => {
+          capturedError = msg;
+        });
+        const zeroed = await invoke(BigProto, cbBad.pointer, 1, 2);
+        assert.match(capturedError, /expected Big48 instance/);
+        assert.deepEqual([...zeroed.b], Array(48).fill(0));
+      });
     });
   }
+
+  it("reports callback pool stats via getCallbackPoolStats()", () => {
+    const before = c.getCallbackPoolStats();
+    assert.ok(before.capacity > 0);
+    assert.equal(before.active + before.reserved + before.retiring + before.free, before.capacity);
+    const cb = c.callback((x) => x + 1, c.c_int32, [c.c_int32]);
+    try {
+      const during = c.getCallbackPoolStats();
+      assert.equal(during.active, before.active + 1);
+      assert.equal(during.free, before.free - 1);
+    } finally {
+      cb.release();
+    }
+    const after = c.getCallbackPoolStats();
+    assert.equal(after.active, before.active);
+    assert.equal(after.free, before.free);
+  });
 });

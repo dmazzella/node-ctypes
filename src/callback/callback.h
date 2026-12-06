@@ -32,7 +32,8 @@ struct CallbackBaseData {
   bool simple_args = false;  // <= 8 argomenti, nessuno struct_info o scalar_buffer
   void* code_ptr = nullptr;
   CType return_type;
-  std::vector<TypeSpec> arg_types;  // primitivi o struct per valore
+  std::shared_ptr<StructInfo> return_struct;  // non-null solo per ritorni struct/union by-value
+  std::vector<TypeSpec> arg_types;            // primitivi o struct per valore
   std::atomic<bool> released{false};
   std::string last_error;  // Ultimo errore catturato
   std::mutex error_mutex;  // Protezione per last_error
@@ -41,6 +42,17 @@ struct CallbackBaseData {
   // Environment del callback: conta le esecuzioni JS (CTypesAddon::callback_epoch).
   CTypesAddon* addon = nullptr;
 };
+
+inline void ZeroCallbackReturn(const CallbackBaseData& data, void* ret) noexcept {
+  if (ret == nullptr) {
+    return;
+  }
+  if (data.return_struct) [[unlikely]] {
+    std::memset(ret, 0, data.return_struct->GetSize());
+    return;
+  }
+  ZeroReturnValue(data.return_type, ret);
+}
 
 // Helper condivisi tra callback.cc e callback_threadsafe.cc.
 void ParseCallbackTypes(const Napi::CallbackInfo& info, CallbackBaseData& data);

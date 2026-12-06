@@ -212,6 +212,7 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   Napi::Value SetEntryExtrasConverter(const Napi::CallbackInfo& info);
   // checkArgument(index, type, value): FFIFunction::CheckArgument.
   Napi::Value CheckArgument(const Napi::CallbackInfo& info);
+  Napi::Value GetCallbackPoolStats(const Napi::CallbackInfo& info);
 };
 
 }  // namespace ctypes
