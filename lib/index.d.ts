@@ -1180,7 +1180,7 @@ export type StructBuffer<F extends Record<string, FieldSpec> = Record<string, an
 export type FieldEntry = readonly [string, FieldSpec] | readonly [string, FieldSpec, number] | ReadonlyArray<string | number | FieldSpec>;
 
 /** @category Structures */
-export type FieldSpec = AnyType | StructDef | ArrayTypeDef | BitFieldDef | AnonymousField | PointerTypeDef | StructureClass | FuncPtrFactory;
+export type FieldSpec = AnyType | StructDef | StructType | ArrayTypeDef | BitFieldDef | AnonymousField | PointerTypeDef | StructureClass | FuncPtrFactory;
 
 /**
  * Map a field/arg type (CType constructor, struct, array, bitfield, pointer) to its

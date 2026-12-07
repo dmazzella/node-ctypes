@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.18.1] - 2026-12-07
+
+### Fixed
+
+- **TypeScript `FieldSpec` assignability for `StructType`**
+  ([`lib/index.d.ts`](./lib/index.d.ts), [`tests/types/typings.ts`](./tests/types/typings.ts)):
+  - Added `StructType` to `FieldSpec` so `FFIType` is assignable to `FieldSpec` and generic
+    `Structure` subclasses declaring `static _fields_: readonly [string, FFIType][]`
+    type-check without `TS2417`.
+
 ## [2.18.0] - 2026-12-06
 
 By-value struct/union callback returns on Node-specific callbacks, `getCallbackPoolStats()`,
@@ -3627,7 +3637,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.18.0...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.18.1...HEAD
+[2.18.1]: https://github.com/dmazzella/node-ctypes/compare/v2.18.0...v2.18.1
 [2.18.0]: https://github.com/dmazzella/node-ctypes/compare/v2.17.3...v2.18.0
 [2.17.3]: https://github.com/dmazzella/node-ctypes/compare/v2.17.2...v2.17.3
 [2.17.2]: https://github.com/dmazzella/node-ctypes/compare/v2.17.1...v2.17.2

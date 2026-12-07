@@ -34,6 +34,7 @@ import {
   getCallbackPoolStats,
   StructType,
   ArrayType,
+  type FFIType,
   memmove,
   memset,
   byref,
@@ -1142,3 +1143,10 @@ void CFUNCTYPE(nativeCallbackResult)(0n);
 // @ts-expect-error raw descriptors are not Python-compatible JS callback results either
 CFUNCTYPE(nativeCallbackResult)(() => Buffer.alloc(4));
 check(expectType<number>()(getCallbackPoolStats().capacity));
+
+// FFIType (including StructType) is assignable to FieldSpec, so generic Structure
+// subclasses typed with FFIType _fields_ entries extend Structure cleanly.
+class DynamicFieldsStructure extends Structure<{}> {
+  static _fields_: readonly [string, FFIType][] = [["nested", nativeCallbackResult]];
+}
+void DynamicFieldsStructure;
