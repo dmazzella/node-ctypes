@@ -46,8 +46,8 @@ object and prepacked inputs without changing the native signature.
 
 ## Results
 
-Measured on 2026-11-23 with node-ctypes 2.15.5, Koffi 3.3.8 and Node.js
-26.13.1. Both addons ran natively on a physical MacBook Pro (Mac14,7) with an
+Measured on 2026-12-07 with node-ctypes 2.18.1 (aotffi 0.2.0), Koffi 3.4.1 and Node.js
+26.14.0. Both addons ran natively on a physical MacBook Pro (Mac14,7) with an
 Apple M2 (4 performance and 4 efficiency cores, 16 GB) running macOS 27.2.1.
 The node-ctypes run used external buffers.
 
@@ -63,18 +63,18 @@ node-ctypes.
 
 | Case                              | node-ctypes (ns) | Koffi (ns) | Ratio |
 | --------------------------------- | ---------------: | ---------: | ----: |
-| zero arguments                    |            18.83 |      16.66 | 1.13x |
-| echo i8 (number)                  |            20.95 |      20.78 | 1.01x |
-| echo u8 (number)                  |            21.40 |      21.61 | 0.99x |
-| echo i16 (number)                 |            21.00 |      21.67 | 0.97x |
-| echo u16 (number)                 |            21.84 |      21.77 | 1.00x |
-| echo bool (boolean)               |            20.74 |      19.80 | 1.05x |
-| echo i32 (number)                 |            21.30 |      20.96 | 1.02x |
-| echo u32 (number)                 |            27.68 |      29.26 | 0.95x |
-| echo i64 (bigint)                 |            33.58 |      35.04 | 0.96x |
-| echo float (number)               |            27.36 |      28.29 | 0.97x |
-| echo double (number)              |            27.13 |      28.15 | 0.96x |
-| mixed arguments (i32,f64,f32,i32) |            39.35 |      34.98 | 1.12x |
+| zero arguments                    |            13.99 |      13.59 | 1.03x |
+| echo i8 (number)                  |            16.68 |      15.85 | 1.05x |
+| echo u8 (number)                  |            18.16 |      17.01 | 1.07x |
+| echo i16 (number)                 |            16.40 |      15.99 | 1.03x |
+| echo u16 (number)                 |            18.04 |      16.98 | 1.06x |
+| echo bool (boolean)               |            15.19 |      15.61 | 0.97x |
+| echo i32 (number)                 |            16.74 |      15.91 | 1.05x |
+| echo u32 (number)                 |            23.14 |      24.13 | 0.96x |
+| echo i64 (bigint)                 |            25.18 |      27.77 | 0.91x |
+| echo float (number)               |            22.91 |      23.67 | 0.97x |
+| echo double (number)              |            22.84 |      23.72 | 0.96x |
+| mixed arguments (i32,f64,f32,i32) |            37.99 |      32.11 | 1.18x |
 
 ### Stack arguments
 
@@ -82,8 +82,8 @@ node-ctypes.
 
 | Case                                | node-ctypes (ns) | Koffi (ns) | Ratio |
 | ----------------------------------- | ---------------: | ---------: | ----: |
-| 16 narrow arguments (i64 -> number) |           101.19 |      98.11 | 1.03x |
-| 26 mixed narrow/GP/FP arguments     |           182.38 |     180.17 | 1.01x |
+| 16 narrow arguments (i64 -> number) |            86.52 |      76.39 | 1.13x |
+| 26 mixed narrow/GP/FP arguments     |           187.10 |     156.23 | 1.20x |
 
 ### Prototype callers
 
@@ -91,8 +91,8 @@ node-ctypes.
 
 | Case                         | node-ctypes (ns) | Koffi (ns) | Ratio |
 | ---------------------------- | ---------------: | ---------: | ----: |
-| zero arguments via CFUNCTYPE |            19.02 |      16.82 | 1.13x |
-| echo i32 via CFUNCTYPE       |            21.29 |      20.97 | 1.02x |
+| zero arguments via CFUNCTYPE |            14.35 |      13.76 | 1.04x |
+| echo i32 via CFUNCTYPE       |            16.88 |      16.03 | 1.05x |
 
 ### Strings and buffers
 
@@ -100,9 +100,9 @@ node-ctypes.
 
 | Case                           | node-ctypes (ns) | Koffi (ns) | Ratio |
 | ------------------------------ | ---------------: | ---------: | ----: |
-| string length 16 B -> number   |            47.41 |      39.56 | 1.20x |
-| string length 4096 B -> number |           245.07 |     239.99 | 1.02x |
-| buffer argument (4 x i32)      |            24.48 |      30.07 | 0.81x |
+| string length 16 B -> number   |            46.10 |      34.52 | 1.34x |
+| string length 4096 B -> number |           207.09 |     195.45 | 1.06x |
+| buffer argument (4 x i32)      |            23.99 |      21.72 | 1.10x |
 
 In a separate node-ctypes-only comparison, a synchronous `strlen` binding took
 either a JS string or `Buffer.from(text + "\0", "utf8")`. For 4096 bytes of
@@ -156,15 +156,15 @@ callee, and leave its contents unchanged until every call using it has settled.
 
 | Case                                | node-ctypes (ns) | Koffi (ns) | Ratio |
 | ----------------------------------- | ---------------: | ---------: | ----: |
-| struct return {x,y}                 |            97.81 |     137.70 | 0.71x |
-| struct argument {x,y}               |           111.19 |     117.71 | 0.94x |
-| HFA float4 return                   |           108.29 |     176.71 | 0.61x |
-| HFA float4 argument                 |           184.16 |     207.60 | 0.89x |
-| HFA double4 return                  |           145.51 |     175.85 | 0.83x |
-| HFA double4 argument                |           207.82 |     210.87 | 0.99x |
-| struct mixed GP return and argument |           232.31 |     304.27 | 0.76x |
-| struct double5 return (indirect)    |           125.80 |     190.72 | 0.66x |
-| struct double5 argument (indirect)  |           198.83 |     238.26 | 0.83x |
+| struct return {x,y}                 |            29.04 |      66.33 | 0.44x |
+| struct argument {x,y}               |            45.07 |      63.05 | 0.71x |
+| HFA float4 return                   |            34.82 |      68.98 | 0.50x |
+| HFA float4 argument                 |            78.57 |      77.68 | 1.01x |
+| HFA double4 return                  |            41.83 |      70.63 | 0.59x |
+| HFA double4 argument                |            90.32 |      80.79 | 1.12x |
+| struct mixed GP return and argument |            90.63 |     113.76 | 0.80x |
+| struct double5 return (indirect)    |            32.68 |      68.80 | 0.47x |
+| struct double5 argument (indirect)  |            76.51 |      79.88 | 0.96x |
 
 ### Async calls (scheduling included)
 
@@ -172,20 +172,20 @@ callee, and leave its contents unchanged until every call using it has settled.
 
 | Case                                         | node-ctypes (ns) | Koffi (ns) |   Ratio |
 | -------------------------------------------- | ---------------: | ---------: | ------: |
-| async HFA double4 return (1 in flight)       |             7209 |       6266 |   1.15x |
-| async HFA double4 return (8 in flight)       |             3049 |       2990 |   1.02x |
-| async HFA double4 argument (1 in flight)     |             7051 |       6230 |   1.13x |
-| async HFA double4 argument (8 in flight)     |             3070 |       2923 |   1.05x |
-| async thread-safe callback i32 (1 in flight) |            13672 |      12624 |   1.08x |
-| async thread-safe callback i32 (8 in flight) |             5358 |       5243 |   1.02x |
-| async inferred mixed (1 in flight)           |          48112 ¹ |    44257 ¹ | 1.09x ¹ |
-| async inferred mixed (8 in flight)           |           6698 ¹ |     6319 ¹ | 1.06x ¹ |
-| async i32 (1 in flight)                      |             6144 |       5982 |   1.03x |
-| async i32 (8 in flight)                      |             2867 |       2851 |   1.01x |
-| async double5 return (1 in flight)           |             7334 |       6432 |   1.14x |
-| async double5 return (8 in flight)           |             3054 |       3018 |   1.01x |
-| async double5 argument (1 in flight)         |             7041 |       6301 |   1.12x |
-| async double5 argument (8 in flight)         |             3115 |       2939 |   1.06x |
+| async HFA double4 return (1 in flight)       |             6136 |       6108 |   1.00x |
+| async HFA double4 return (8 in flight)       |             2876 |       2918 |   0.99x |
+| async HFA double4 argument (1 in flight)     |             6105 |       6024 |   1.01x |
+| async HFA double4 argument (8 in flight)     |             2850 |       2973 |   0.96x |
+| async thread-safe callback i32 (1 in flight) |            13487 |      12567 |   1.07x |
+| async thread-safe callback i32 (8 in flight) |             5597 |       5217 |   1.07x |
+| async inferred mixed (1 in flight)           |             6269 |       6044 |   1.04x |
+| async inferred mixed (8 in flight)           |             3040 |       2913 |   1.04x |
+| async i32 (1 in flight)                      |             5983 |       6005 |   1.00x |
+| async i32 (8 in flight)                      |             2894 |       2842 |   1.02x |
+| async double5 return (1 in flight)           |             6165 |       6033 |   1.02x |
+| async double5 return (8 in flight)           |             2866 |       2945 |   0.97x |
+| async double5 argument (1 in flight)         |             6107 |       5975 |   1.02x |
+| async double5 argument (8 in flight)         |             2853 |       2927 |   0.97x |
 
 ### Memory access
 
@@ -193,7 +193,7 @@ callee, and leave its contents unchanged until every call using it has settled.
 
 | Case                | node-ctypes (ns) | Koffi (ns) | Ratio |
 | ------------------- | ---------------: | ---------: | ----: |
-| read two i32 fields |             7.96 |     112.83 | 0.07x |
+| read two i32 fields |             7.99 |     104.59 | 0.08x |
 
 ### Callbacks
 
@@ -201,17 +201,31 @@ callee, and leave its contents unchanged until every call using it has settled.
 
 | Case                                                | node-ctypes (ns) | Koffi (ns) | Ratio |
 | --------------------------------------------------- | ---------------: | ---------: | ----: |
-| C -> JS callback (i32)                              |           111.23 |     103.86 | 1.07x |
-| C -> JS callback (i32, 64 C-loop calls)             |             3970 |       4632 | 0.86x |
-| C -> JS callback (GP Point)                         |           181.91 |     226.72 | 0.80x |
-| C -> JS callback (HFA double4)                      |           348.34 |     392.49 | 0.89x |
-| C -> JS callback (indirect bytes33)                 |           357.29 |     386.07 | 0.93x |
-| C -> JS thread-safe callback (GP Point)             |           193.14 |     226.32 | 0.85x |
-| C -> JS thread-safe callback (HFA double4)          |           356.37 |     392.06 | 0.91x |
-| C -> JS thread-safe callback (indirect bytes33)     |           358.52 |     386.67 | 0.93x |
-| C -> JS callback (indirect bytes33, no field read)  |           205.90 |     375.89 | 0.55x |
-| C -> JS callback (indirect bytes33, one field view) |           381.24 |     402.36 | 0.95x |
-| C -> JS thread-safe callback (i32 host thread)      |           122.81 |     103.72 | 1.18x |
+| C -> JS callback (i32)                              |           116.86 |      89.73 | 1.30x |
+| C -> JS callback (i8)                               |           147.11 |      90.25 | 1.63x |
+| C -> JS callback (u8)                               |           148.88 |      95.59 | 1.56x |
+| C -> JS callback (i16)                              |           148.65 |      95.47 | 1.56x |
+| C -> JS callback (u16)                              |           149.88 |      96.16 | 1.56x |
+| JS -> C callback result (i8, 1x)                    |           130.17 |      93.50 | 1.39x |
+| JS -> C callback result (i8, 64x)                   |             4257 |       4150 | 1.03x |
+| JS -> C callback result (u8, 1x)                    |           139.26 |      96.57 | 1.44x |
+| JS -> C callback result (u8, 64x)                   |             4245 |       4124 | 1.03x |
+| JS -> C callback result (i16, 1x)                   |           136.75 |      96.20 | 1.42x |
+| JS -> C callback result (i16, 64x)                  |             4194 |       4107 | 1.02x |
+| JS -> C callback result (u16, 1x)                   |           141.22 |      95.75 | 1.47x |
+| JS -> C callback result (u16, 64x)                  |             4282 |       4131 | 1.04x |
+| JS -> C callback result (i32, 1x)                   |           138.24 |      96.53 | 1.43x |
+| JS -> C callback result (i32, 64x)                  |             4228 |       4113 | 1.03x |
+| C -> JS callback (i32, 64 C-loop calls)             |             4237 |       4137 | 1.02x |
+| C -> JS callback (GP Point)                         |           185.85 |     135.25 | 1.37x |
+| C -> JS callback (HFA double4)                      |           336.63 |     359.83 | 0.94x |
+| C -> JS callback (indirect bytes33)                 |           327.52 |     353.40 | 0.93x |
+| C -> JS thread-safe callback (GP Point)             |           205.31 |     134.87 | 1.52x |
+| C -> JS thread-safe callback (HFA double4)          |           348.09 |     360.39 | 0.97x |
+| C -> JS thread-safe callback (indirect bytes33)     |           332.22 |     352.32 | 0.94x |
+| C -> JS callback (indirect bytes33, no field read)  |           178.27 |     351.61 | 0.51x |
+| C -> JS callback (indirect bytes33, one field view) |           322.82 |     373.14 | 0.87x |
+| C -> JS thread-safe callback (i32 host thread)      |           129.05 |      89.98 | 1.43x |
 
 ### Variadic calls
 
@@ -219,8 +233,8 @@ callee, and leave its contents unchanged until every call using it has settled.
 
 | Case                         | node-ctypes (ns) | Koffi (ns) |   Ratio |
 | ---------------------------- | ---------------: | ---------: | ------: |
-| variadic sum (3 integers)    |            77.70 |      89.85 |   0.86x |
-| variadic doubles (10 values) |         375.65 ¹ |   327.87 ¹ | 1.15x ¹ |
+| variadic sum (3 integers)    |            57.03 |      35.53 |   1.61x |
+| variadic doubles (10 values) |           281.85 |      90.45 |   3.12x |
 
 ### Inferred calls
 
@@ -228,26 +242,14 @@ callee, and leave its contents unchanged until every call using it has settled.
 
 | Case                              | node-ctypes (ns) | Koffi (ns) |   Ratio |
 | --------------------------------- | ---------------: | ---------: | ------: |
-| inferred mixed (without argtypes) |         191.52 ¹ |    59.52 ¹ | 3.22x ¹ |
-| declared mixed (argtypes control) |            38.92 |      41.14 |   0.95x |
-| inferred stack (10 integers)      |            88.18 |      57.64 |   1.53x |
-| declared stack (argtypes control) |            68.75 |      57.58 |   1.19x |
+| inferred mixed (without argtypes) |            92.74 |      36.23 |   2.56x |
+| declared mixed (argtypes control) |            38.32 |      36.01 |   1.06x |
+| inferred stack (10 integers)      |            68.70 |      49.93 |   1.38x |
+| declared stack (argtypes control) |            66.91 |      50.04 |   1.34x |
 
-¹ Measured after the CPython alignment in the
-[Unreleased](../CHANGELOG.md#unreleased) changes, on a different machine:
-2026-11-26, native ARM64 Linux under WSL 1 on Windows ARM64, Node.js 26.13.1,
-Koffi 3.3.8, external buffers. Both columns and the ratio come from that run:
-compare its ratio, not its times, with the other rows. Without `argtypes`,
-and for variadic extras, a JavaScript number is now a C `int` as in CPython,
-so these rows pass each double as a `c_double` instance created once outside
-the timed call; the 2.15.5 values (52.81 ns inferred, 6521 / 3029 ns async,
-110.35 ns variadic doubles) measured plain numbers inferred as `double` and
-are not comparable. The charts still show the 2.15.5 values. Run
-`npm run bench:koffi -- --filter "inferred mixed,variadic doubles"` to measure
-them on your machine.
 
 Asynchronous rows include Promise completion; the two libraries use
-different worker pools. Koffi 3.3.8 has no asynchronous entry for variadic
+different worker pools. Koffi 3.4.1 has no asynchronous entry for variadic
 functions, so asynchronous variadic calls are not compared. Structure
 arguments of callbacks are by-value copies with the same field values: ctypes
 instances in node-ctypes, plain objects in Koffi.
