@@ -391,9 +391,23 @@ describe("Node scalar representation and protocol paths", function () {
     assert.equal(c.c_bool.from_param(undefined).value, false);
     const wrapper = c.callback(() => 0, c.c_int, []);
     try {
-      assert.throws(() => c.c_int64.from_param(wrapper), { name: "TypeError", message: "'CFunctionType' object cannot be interpreted as an integer" });
-      assert.throws(() => c.c_double.from_param(wrapper), { name: "TypeError", message: "must be real number, not CFunctionType" });
-      assert.equal(c.c_bool.from_param(wrapper).value, true);
+      let reads = 0;
+      const proxy = new Proxy(wrapper, {
+        get(target, prop) {
+          if (prop === "_as_parameter_") reads++;
+          return Reflect.get(target, prop, target);
+        },
+      });
+      class Record extends c.Structure {
+        static _fields_ = [["x", c.c_int32]];
+      }
+      assert.throws(() => c.c_int64.from_param(proxy), { name: "TypeError", message: "'CFunctionType' object cannot be interpreted as an integer" });
+      assert.throws(() => c.c_double.from_param(proxy), { name: "TypeError", message: "must be real number, not CFunctionType" });
+      assert.equal(c.c_bool.from_param(proxy).value, true);
+      assert.equal(c.c_void_p.from_param(proxy), proxy);
+      assert.throws(() => c.c_char_p.from_param(proxy), { name: "TypeError", message: "'CFunctionType' object cannot be interpreted as ctypes.c_char_p" });
+      assert.throws(() => Record.from_param(proxy), { name: "TypeError", message: "expected Record instance instead of CFunctionType" });
+      assert.equal(reads, 0);
     } finally {
       wrapper.release();
     }

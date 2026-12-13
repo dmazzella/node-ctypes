@@ -42,6 +42,14 @@ describe("Library attribute lookup", function () {
     assert.equal(lib.fixture_scalar_i32(-9), -8);
   });
 
+  it("keeps a cached func signature independent of later edits to its input array", function () {
+    const args = [c.c_int32];
+    const fn = lib.func("fixture_scalar_i32", c.c_int32, args);
+    args.splice(0, 1, c.c_double, c.c_int32);
+    assert.equal(lib.func("fixture_scalar_i32", c.c_int32, [c.c_int32]), fn);
+    assert.deepEqual(fn.argtypes, [c.c_int32]);
+  });
+
   it("keeps different symbol wrappers independent", function () {
     const signed = lib.fixture_scalar_i32;
     const unsigned = lib.fixture_scalar_u32;

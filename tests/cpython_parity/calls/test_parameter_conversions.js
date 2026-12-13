@@ -489,6 +489,12 @@ describe("TestPointerParameters", function () {
     f(q);
     assert.equal(q.contents.value, 42);
     assert.equal(x.value, 5);
+    const slot = c.pointer(x);
+    const alias = c.POINTER(c.c_int32).from_address(c.addressof(slot));
+    f(alias);
+    assert.equal(slot.contents.value, 42);
+    assert.equal(alias.contents.value, 42);
+    assert.equal(x.value, 5);
   });
 
   it("test_pointer_to_pointer_parameter_names_rejected_type", function () {

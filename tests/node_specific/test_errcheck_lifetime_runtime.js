@@ -513,6 +513,83 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
     }
   });
 
+  it("a public hook on a scalar call replaces rather than composes with a raw hook", function (t) {
+    const library = new c.CDLL(fixture);
+    t.after(() => library.close());
+    const fn = library.func("fixture_scalar_i32", c.c_int32, [c.c_int32]);
+    fn._ffi.setErrcheck(() => 303);
+    fn.errcheck = (result) => result + 1;
+    assert.equal(fn(7), 8);
+    assert.equal(fn._ffi.call(7), 303);
+  });
+
+  it("keeps the library active during scalar errcheck and _check_retval_ even on reentry", function (t) {
+    const library = new c.CDLL(fixture);
+    t.after(() => library.close());
+    const checkActive = () => assert.throws(() => library.close(), /calls to its functions are in progress/);
+    class Result extends c.c_int32 {
+      static _check_retval_(n) {
+        checkActive();
+        return n.value;
+      }
+    }
+    const nested = c.CFUNCTYPE(Result, c.c_int32)(["fixture_scalar_i32", library]);
+    const zero = library.fixture_benchmark_zero;
+    zero.errcheck = (n) => {
+      const result = nested(n);
+      checkActive();
+      return result;
+    };
+    assert.equal(zero(), 7);
+    assert.equal(nested(8), 8);
+    const sentinel = new Error("result check failed");
+    zero.errcheck = () => {
+      throw sentinel;
+    };
+    assert.throws(
+      () => zero(),
+      (error) => error === sentinel,
+    );
+    library.close();
+  });
+
+  it("keeps the library active during callable restype on sync, async and callOn", async function (t) {
+    const library = new c.CDLL(fixture);
+    const executor = new c.Executor();
+    t.after(async () => {
+      await executor.close();
+      if (library.loaded) library.close();
+    });
+    const checkActive = () => assert.throws(() => library.close(), /calls to its functions are in progress/);
+    const inner = library.func(
+      "fixture_scalar_i32",
+      (n) => {
+        checkActive();
+        return n * 2;
+      },
+      [c.c_int32],
+    );
+    const outer = library.fixture_benchmark_zero;
+    outer.restype = (n) => {
+      const result = inner(n);
+      checkActive();
+      return result;
+    };
+    assert.equal(outer(), 14);
+    assert.equal(await outer.callAsync(), 14);
+    assert.equal(await outer.callOn(executor), 14);
+    const sentinel = new Error("callable restype failed");
+    outer.restype = () => {
+      checkActive();
+      throw sentinel;
+    };
+    assert.throws(
+      () => outer(),
+      (error) => error === sentinel,
+    );
+    library.close();
+  });
+
   it("checked variadic calls preserve all arguments beyond the inline callback capacity", async function () {
     const fn = lib.func("fixture_variadic_sum", c.c_int32, [c.c_void_p, c.c_int32]);
     const values = [null, 8, 1, 2, 3, 4, 5, 6, 7, 8];

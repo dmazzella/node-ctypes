@@ -475,6 +475,12 @@ class TestPointerParameters(unittest.TestCase):
         f(q)
         self.assertEqual(q.contents.value, 42)
         self.assertEqual(x.value, 5)
+        slot = c.pointer(x)
+        alias = c.POINTER(c.c_int32).from_address(c.addressof(slot))
+        f(alias)
+        self.assertEqual(slot.contents.value, 42)
+        self.assertEqual(alias.contents.value, 42)
+        self.assertEqual(x.value, 5)
 
     def test_pointer_to_pointer_parameter_names_rejected_type(self):
         f = self.lib.fixture_point_to_static

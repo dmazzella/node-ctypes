@@ -118,7 +118,7 @@ std::optional<VariadicValue> SimpleCDataArgument(const Napi::Value& val, size_t 
   if (!code.IsNumber() || !ctor.As<Napi::Object>().Get("_isSimpleCData").ToBoolean()) {
     return std::nullopt;
   }
-  const std::optional<CType> type = ToCType(code.As<Napi::Number>().Int32Value());
+  const std::optional<CType> type = ToCType(code.As<Napi::Number>().DoubleValue());
   if (!type) {
     return std::nullopt;
   }

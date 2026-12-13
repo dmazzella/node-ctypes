@@ -89,6 +89,8 @@ still rejected while that checking runs.
 
 The low-level native handle's `setErrcheck()` API instead passes the native
 handle as `func`, invoked with `.call()`, not a directly callable function.
+When both hooks are set, the public call runs only its public `errcheck`.
+Calling the native handle directly still runs its own hook.
 
 ## Output parameters (`paramflags`)
 

@@ -114,7 +114,9 @@ trailing parameters does not receive them correctly (as in CPython): declare
 every fixed parameter.
 
 `restype` and `argtypes` of a function returned by `lib.func(name, restype,
-argtypes)` are read-only: assigning them throws `TypeError`. Use the library
+argtypes)` are read-only: assigning them throws `TypeError`. The binding
+captures the argument list; editing the original array later changes neither
+the signature nor the types reported by a cached function. Use the library
 attribute (`lib.name.restype = ...`) or a `CFUNCTYPE` prototype to change a
 signature.
 
@@ -209,7 +211,8 @@ const abs = libc.func("abs", c_int32, [StrLen]);
 abs("hello"); // 5
 ```
 
-As in Python, `from_param` receives the argument as passed (also with
+Each step of an `_as_parameter_` chain is read once by the default
+`from_param` methods. As in Python, `from_param` receives the argument as passed (also with
 `CFUNCTYPE` prototypes), its result is converted as the declared type, and
 an error it throws becomes `ArgumentError` (`"argument 1: RangeError: ..."`).
 For `POINTER(T)`, array and `c_void_p` parameters the result is passed

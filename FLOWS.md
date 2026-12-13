@@ -1458,8 +1458,12 @@ parte dalla chiamata C: la preparazione può lanciare anche prima che esista una
   `strerror`, `filename: null`, `function`).
 - `errcheck` è quello acquisito per la chiamata, non quello presente al
   completamento. Nel percorso sync senza adattatori né stringhe (0–3 argomenti),
-  `createCheckedInvoker` invoca `ffiFunc.call(...)` direttamente evitando il
-  round-trip C++ → JS `ApplyErrcheck`. Con `paramflags` riceve il vettore
+  `createCheckedInvoker` può usare l'ingresso `direct` di `_makeCheckedCall()`
+  senza eseguire l'hook raw né il round-trip C++ → JS `ApplyErrcheck`.
+  Durante `restype` callable, `_check_retval_` ed `errcheck` lo stato
+  `ResultScope` condiviso per libreria impedisce `close()` ed è ripristinato
+  anche in caso di rientro o eccezione. Negli altri casi il risultato viene
+  nello scope nativo. Con `paramflags` l'hook riceve il vettore
   costruito per la firma C, inclusi default e out allocati, non la lista
   posizionale o nominata del chiamante. Restituire proprio quel vettore prosegue
   come in assenza di hook: senza out resta il risultato convertito, un out viene
@@ -1730,7 +1734,7 @@ flowchart TD
     ACCESS{"Uso della copia"}
     READ["Refresh dell'intervallo o dell'aggregato; per viste annidate può essere differito"]
     WRITE["Scrittura: modifica il campo e flush verso la memoria nativa"]
-    BITS["Read-modify-write dell'unità o, nel setter generico, dell'aggregato"]
+    BITS["Read-modify-write dell'unità del bitfield"]
     FFI["Vista byte riconosciuta: base nativa più offset"]
     VALUE["Aggregato per valore: refresh prima di leggere i byte"]
     VIEW -->|"Indirizzo NULL"| NIL["null"]
@@ -1757,9 +1761,9 @@ stesso backing si ottiene invece l'indirizzo della copia. Per un puntatore ctype
 La sincronizzazione avviene attraverso gli accessi ctypes e le funzioni di memoria
 previste: non esiste un osservatore continuo delle modifiche C. Il lettore
 scalare aggiorna il campo; una vista annidata può rinviare la lettura, mentre
-`toObject` può aggiornare l'intero aggregato. Il setter veloce di bitfield
-aggiorna e riscrive l'unità; quello generico per bitfield, aggregati annidati
-o array può aggiornare e riscrivere tutta la definizione. Non è atomico rispetto a C.
+`toObject` può aggiornare l'intero aggregato. I setter dei bitfield aggiornano
+e riscrivono l'unità; aggregati annidati, campi promossi e array sincronizzano
+il proprio intervallo senza riscrivere i campi adiacenti. Non è atomico rispetto a C.
 Per un aggregato passato per valore, il converter pubblico aggiorna e copia
 quelli più grandi di un puntatore; nei piccoli mirror il refresh è rinviato al marshaling.
 Un accesso diretto a `_buffer`, a un suo metodo o a una TypedArray sopra la copia

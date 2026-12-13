@@ -326,7 +326,10 @@ when it loads (`EXTERNAL_BUFFERS` is `false`) and keeps the same API:
   and written back after every assignment, so they still see what C writes
   and C sees what JavaScript writes;
 - passed to a C function, `addressof()`, `pointer()`, `memmove()` and
-  `memset()`, such an instance uses the original address;
+  `memset()`, such an instance uses the original address. This includes a
+  pointer slot passed implicitly to a `POINTER(POINTER(T))` output parameter.
+  If another alias changes a `c_void_p` slot, `cast()` and the memory helpers
+  use the new pointer value;
 - the `_buffer` of such an instance is the copy: a typed array or Buffer
   method over it does not read or write native memory. Use the instance
   (`arr[i]`, `s.field`) or `memmove()`.

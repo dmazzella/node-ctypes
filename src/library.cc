@@ -438,13 +438,28 @@ Napi::Value Library::GetSymbol(const Napi::CallbackInfo& info) {
   return Napi::BigInt::New(env, reinterpret_cast<uint64_t>(sym_ptr));
 }
 
+// Gli errcheck brevi terminano in JS dopo il ritorno nativo. Lo stato è condiviso
+// dai binding della stessa libreria, senza trattenere funzioni o hook.
+Napi::Object Library::ResultScope(Napi::Env env) {
+  if (!result_scope_.IsEmpty()) {
+    if (auto scope = result_scope_.Value(); !scope.IsEmpty()) {
+      return scope;
+    }
+  }
+  auto scope = Napi::Object::New(env);
+  scope.DefineProperty(Napi::PropertyDescriptor::Value("active", Napi::Boolean::New(env, false), napi_writable));
+  result_scope_ = Napi::Weak(scope);
+  return scope;
+}
+
 Napi::Value Library::Close(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
 
   // Una chiamata in corso (un callback che chiude la libreria della funzione
   // che lo sta eseguendo, o un callAsync non ancora terminato) userebbe codice
   // scaricato.
-  if (active_calls_ != 0) {
+  const auto scope = result_scope_.IsEmpty() ? Napi::Object{} : result_scope_.Value();
+  if (active_calls_ != 0 || (!scope.IsEmpty() && scope.Get("active").ToBoolean().Value())) {
     Napi::Error::New(env, "Cannot close the library while calls to its functions are in progress")
       .ThrowAsJavaScriptException();
     return env.Undefined();

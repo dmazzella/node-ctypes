@@ -43,6 +43,7 @@ class Library : public Napi::ObjectWrap<Library> {
   // close() è rifiutato finché ce ne sono.
   void BeginCall() noexcept { ++active_calls_; }
   void EndCall() noexcept { --active_calls_; }
+  Napi::Object ResultScope(Napi::Env env);
 
   // Ottiene un puntatore a funzione
   Napi::Value GetFunction(const Napi::CallbackInfo& info);
@@ -67,6 +68,7 @@ class Library : public Napi::ObjectWrap<Library> {
   std::string path_;
   bool is_loaded_;
   uint32_t active_calls_ = 0;
+  Napi::ObjectReference result_scope_;
   std::shared_ptr<LibraryHandle> handle_owner_;
 };
 

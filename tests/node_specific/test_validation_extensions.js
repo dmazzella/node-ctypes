@@ -154,6 +154,9 @@ describe("Input Validation", () => {
   it("native types reject invalid arguments with JS errors", () => {
     assert.throws(() => new StructType().addField("x", 999), /Invalid CType value: 999/);
     assert.throws(() => new ArrayType(999, 2), /Invalid CType value: 999/);
+    for (const code of [CType.INT32 + 0.5, CType.INT32 + 2 ** 32, CType.INT32 - 2 ** 32, NaN, Infinity]) {
+      assert.throws(() => new ArrayType(code, 2), { name: "TypeError", message: /Invalid CType value/ });
+    }
     assert.throws(() => new ArrayType(CType.INT32, -1), RangeError);
     assert.throws(() => new ArrayType(CType.INT32, 1.5), RangeError);
     assert.deepStrictEqual([...new ArrayType(CType.CHAR, 0).create("a")], []);

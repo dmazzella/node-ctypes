@@ -202,6 +202,74 @@ describe("TestAsParameter", function () {
     assert.deepEqual(seen, [2]);
   });
 
+  it("test_from_param_reads_adapter_once", function () {
+    class Record extends c.Structure {
+      static _fields_ = [["value", c.c_int32]];
+    }
+    const Proto = c.CFUNCTYPE(c.c_int32, c.c_int32);
+    for (const T of [c.c_int32, Record, c.c_void_p, c.c_char_p, c.c_wchar_p, Proto]) {
+      const value = T === Proto ? Proto(["fixture_scalar_i32", lib]) : new T();
+      let reads = 0;
+      const adapter = {
+        get _as_parameter_() {
+          return ++reads === 1 ? value : null;
+        },
+      };
+      assert.equal(T.from_param(adapter), value);
+      assert.equal(reads, 1);
+    }
+  });
+
+  it("test_from_param_skips_adapter_on_matching_pointer_subclass", function () {
+    for (const [Base, init] of [
+      [c.c_void_p, 42n],
+      [c.c_char_p, "abc"],
+      [c.c_wchar_p, "abc"],
+    ]) {
+      let reads = 0;
+      class Sub extends Base {
+        get _as_parameter_() {
+          reads++;
+          throw new Error("matching SimpleCData subclass must not read _as_parameter_");
+        }
+      }
+      const instance = new Sub(init);
+      assert.equal(Base.from_param(instance), instance);
+      assert.equal(reads, 0);
+    }
+  });
+
+  it("test_from_param_accepts_callable_adapters_and_rejects_function_pointers", function () {
+    class Record extends c.Structure {
+      static _fields_ = [["value", c.c_int32]];
+    }
+    class Choice extends c.Union {
+      static _fields_ = [["value", c.c_int32]];
+    }
+    const Arr = c.ARRAY(c.c_int32, 2);
+    const Ptr = c.POINTER(c.c_int32);
+    const Proto = c.CFUNCTYPE(c.c_int32, c.c_int32);
+    const fp = Proto(["fixture_scalar_i32", lib]);
+    for (const [T, value] of [
+      [c.c_int32, new c.c_int32(7)],
+      [c.c_void_p, new c.c_void_p(7n)],
+      [c.c_char_p, new c.c_char_p("abc")],
+      [c.c_wchar_p, new c.c_wchar_p("abc")],
+      [Record, new Record(7)],
+      [Choice, new Choice(7)],
+      [Arr, Arr(1, 2)],
+      [Ptr, c.pointer(new c.c_int32(7))],
+      [Proto, fp],
+    ]) {
+      const adapter = () => {};
+      adapter._as_parameter_ = value;
+      assert.equal(T.from_param(adapter), value);
+    }
+    for (const T of [c.c_int32, c.c_char_p, c.c_wchar_p, Record, Choice]) {
+      assert.throws(() => T.from_param(fp), { name: "TypeError", message: /CFunctionType/ });
+    }
+  });
+
   it("test_integer_terminal_read_once", function () {
     let reads = 0;
     const adapter = {

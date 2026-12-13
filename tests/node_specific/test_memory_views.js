@@ -123,6 +123,58 @@ describe("nested class field view ownership", function () {
   class Leaf extends c.Structure {
     static _fields_ = [["n", c.c_int]];
   }
+  it("does not write back siblings changed through another alias while assigning a nested field", function () {
+    class Outer extends c.Structure {
+      static _fields_ = [
+        ["leaf", Leaf],
+        ["sibling", c.c_int],
+      ];
+    }
+    const owner = new Outer(new Leaf(1), 2);
+    const alias = Outer.from_address(c.addressof(owner));
+    alias.leaf = {
+      get n() {
+        owner.sibling = 99;
+        return 17;
+      },
+    };
+    assert.deepEqual([owner.leaf.n, owner.sibling], [17, 99]);
+  });
+
+  it("fromObject assigns promoted fields in structs and unions and ignores unknown keys", function () {
+    for (const make of [c.struct, c.union]) {
+      const def = make({ inner: { anonymous: true, type: c.struct({ x: c.c_int32 }) } });
+      const buffer = Buffer.alloc(def.size);
+      def.fromObject(buffer, { x: 7, missing: 8 });
+      assert.equal(def.get(buffer, "x"), 7);
+      const instance = def.create({ x: 9, missing: 10 });
+      assert.equal(instance.x, 9);
+    }
+  });
+
+  it("reads and writes promoted anonymous fields that shadow an outer field through an address alias", function () {
+    class Inner extends c.Structure {
+      static _fields_ = [["x", c.c_int32]];
+    }
+    class Outer extends c.Structure {
+      static _anonymous_ = ["inner"];
+      static _fields_ = [
+        ["x", c.c_int32],
+        ["inner", Inner],
+      ];
+    }
+    const owner = new Outer();
+    owner._buffer.writeInt32LE(11, 0);
+    owner.inner.x = 22;
+    const alias = Outer.from_address(c.addressof(owner));
+    assert.equal(alias.x, 22);
+    owner.inner.x = 33;
+    assert.equal(alias.x, 33);
+    alias.x = 44;
+    assert.equal(owner.inner.x, 44);
+    assert.equal(owner._buffer.readInt32LE(0), 11);
+  });
+
   class Members extends c.Union {
     static _fields_ = [["leaf", Leaf]];
   }
@@ -171,6 +223,13 @@ describe("nested class field view ownership", function () {
 });
 
 describe("memoryview_at views", function () {
+  it("keeps chained mutators on the live view of native memory", function () {
+    const bytes = Buffer.alloc(4);
+    const view = c.memoryview_at(c.addressof(bytes), 4);
+    assert.equal(view.fill(10).fill(22, 1, 3), view);
+    assert.deepEqual([...bytes], [10, 22, 22, 10]);
+  });
+
   it("a writable view is a Buffer over the instance memory", function () {
     const arr = c.ARRAY(c.c_uint8, 4)(1, 2, 3, 4);
     const view = c.memoryview_at(arr, 4);

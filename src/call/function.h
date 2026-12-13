@@ -375,7 +375,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   // dato N-API della funzione, quindi il percorso caldo evita il napi_unwrap di InstanceMethod.
   // Capacità iniziale secondo la firma: 2, 4, 8, 16 o 32 (kMaxSimpleArgs) slot.
   // napi_get_cb_info scrive undefined negli slot oltre argc.
-  template <size_t Capacity>
+  template <size_t Capacity, bool PublicCheck = false>
   static napi_value FastCall(napi_env env, napi_callback_info info);
   // Funzione d'ingresso (_makeEntry), la funzione restituita all'utente: le
   // chiamate con argomenti che il wrapper JS passerebbe così come sono vanno

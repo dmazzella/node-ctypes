@@ -157,6 +157,22 @@ describe("Executor calls", function () {
     await assert.rejects(threadId.callOn({}), /requires an Executor/);
     await assert.rejects(threadId.callOn(null), /requires an Executor/);
     await assert.rejects(threadId.callOn({ executor: new Executor(), signal: {} }), /AbortSignal/);
+    const executor = new Executor();
+    try {
+      for (const key of ["executor", "signal"]) {
+        const error = new Error(key);
+        const target = {
+          executor,
+          get [key]() {
+            throw error;
+          },
+        };
+        await assert.rejects(threadId.callOn(target), (cause) => cause === error);
+      }
+      assert.strictEqual(executor.completed, 0);
+    } finally {
+      await executor.close();
+    }
   });
 
   it("keep the library loaded until they complete", async function () {

@@ -48,6 +48,26 @@ describe("Native callback ABI", { skip: !existsSync(fixture) && "native fixture 
         return callback;
       }
 
+      it("reads explicitly swapped scalar and array fields and promoted names at their effective offsets", async () => {
+        const BE = c.c_int32.__ctype_be__;
+        const point = caller("fixture_point_callback", c.c_int32, [c.c_int32, c.c_int32]);
+        for (const [type, read, expected] of [
+          [c.struct({ x: BE, y: c.c_int32 }), (p) => p.x, 0x12345678],
+          [c.struct({ x: c.array(BE, 1), y: c.c_int32 }), (p) => p.x[0], 0x12345678],
+          [c.struct({ x: c.c_int32, inner: { anonymous: true, type: c.struct({ x: c.c_int32 }) } }), (p) => p.x, 7],
+        ]) {
+          const cb = make(read, c.c_int32, [type]);
+          assert.equal(safe ? await point.callAsync(cb, 0x78563412, 7) : point(cb, 0x78563412, 7), expected);
+        }
+      });
+
+      it("reports the byte size of a callback array field", async () => {
+        const type = c.struct({ values: c.array(c.c_double, 4) });
+        const cb = make((p) => c.sizeof(p.values), c.c_double, [type]);
+        const invoke = caller("fixture_hfa_f64_4_callback", c.c_double);
+        assert.equal(safe ? await invoke.callAsync(cb) : invoke(cb), 32);
+      });
+
       it("wraps a non-null pointer before constructing an earlier struct argument", async () => {
         const trace = [];
         class Point extends c.Structure {

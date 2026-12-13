@@ -199,6 +199,75 @@ class TestAsParameter(unittest.TestCase):
             fn(Adapter(Child(3, 4)), 2)
         self.assertEqual(seen, [2])
 
+    def test_from_param_reads_adapter_once(self):
+        class Record(c.Structure):
+            _fields_ = [("value", c.c_int32)]
+
+        class Once:
+            reads = 0
+
+            @property
+            def _as_parameter_(self):
+                self.reads += 1
+                return value if self.reads == 1 else None
+
+        proto = c.CFUNCTYPE(c.c_int32, c.c_int32)
+        for t in (c.c_int32, Record, c.c_void_p, c.c_char_p, c.c_wchar_p, proto):
+            value = proto(("fixture_scalar_i32", self.lib)) if t is proto else t()
+            adapter = Once()
+            self.assertIs(t.from_param(adapter), value)
+            self.assertEqual(adapter.reads, 1)
+
+    def test_from_param_skips_adapter_on_matching_pointer_subclass(self):
+        for base, init in (
+            (c.c_void_p, 42),
+            (c.c_char_p, b"abc"),
+            (c.c_wchar_p, "abc"),
+        ):
+            reads = 0
+
+            class Sub(base):
+                @property
+                def _as_parameter_(self):
+                    nonlocal reads
+                    reads += 1
+                    raise AssertionError("matching SimpleCData subclass must not read _as_parameter_")
+
+            instance = Sub(init)
+            self.assertIs(base.from_param(instance), instance)
+            self.assertEqual(reads, 0)
+
+    def test_from_param_accepts_callable_adapters_and_rejects_function_pointers(self):
+        class Record(c.Structure):
+            _fields_ = [("value", c.c_int32)]
+
+        class Choice(c.Union):
+            _fields_ = [("value", c.c_int32)]
+
+        arr_t = c.c_int32 * 2
+        ptr_t = c.POINTER(c.c_int32)
+        proto = c.CFUNCTYPE(c.c_int32, c.c_int32)
+        fp = proto(("fixture_scalar_i32", self.lib))
+        for t, value in (
+            (c.c_int32, c.c_int32(7)),
+            (c.c_void_p, c.c_void_p(7)),
+            (c.c_char_p, c.c_char_p(b"abc")),
+            (c.c_wchar_p, c.c_wchar_p("abc")),
+            (Record, Record(7)),
+            (Choice, Choice(7)),
+            (arr_t, arr_t(1, 2)),
+            (ptr_t, c.pointer(c.c_int32(7))),
+            (proto, fp),
+        ):
+            def adapter():
+                pass
+
+            adapter._as_parameter_ = value
+            self.assertIs(t.from_param(adapter), value)
+        for t in (c.c_int32, c.c_char_p, c.c_wchar_p, Record, Choice):
+            with self.assertRaisesRegex(TypeError, "CFunctionType"):
+                t.from_param(fp)
+
     def test_integer_terminal_read_once(self):
         class Terminal:
             reads = 0

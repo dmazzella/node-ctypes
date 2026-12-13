@@ -48,17 +48,16 @@ enum class CType : int32_t {
 // contengono un long double su ogni piattaforma.
 static_assert(sizeof(long double) <= 16 && alignof(long double) <= 16);
 
-// Verifica se un valore int32 è un CType valido
-[[nodiscard]] constexpr bool IsValidCType(int32_t value) noexcept {
-  return value >= 0 && value < static_cast<int32_t>(CType::CTYPES_COUNT);
-}
-
-// CType dal valore numerico dell'enum (esportato a JS come CType).
-[[nodiscard]] constexpr std::optional<CType> ToCType(int32_t value) noexcept {
-  if (!IsValidCType(value)) {
+// Verifica il Number originale prima di restringerlo: Int32Value tronca le frazioni e riduce modulo 2^32.
+[[nodiscard]] constexpr std::optional<CType> ToCType(double value) noexcept {
+  if (!(value >= 0 && value < static_cast<int32_t>(CType::CTYPES_COUNT))) {
     return std::nullopt;
   }
-  return static_cast<CType>(value);
+  const auto code = static_cast<int32_t>(value);
+  if (code != value) {
+    return std::nullopt;
+  }
+  return static_cast<CType>(code);
 }
 
 // Dimensione di un tipo primitivo (0 per void e per struct/union/array, la cui

@@ -11,7 +11,7 @@ CType CTypeFromJS(const Napi::Value& value) {
   if (!value.IsNumber()) {
     throw Napi::TypeError::New(value.Env(), "Type must be a CType enum value (number)");
   }
-  const int32_t raw = value.As<Napi::Number>().Int32Value();
+  const double raw = value.As<Napi::Number>().DoubleValue();
   const std::optional<CType> type = ToCType(raw);
   if (!type) {
     throw Napi::TypeError::New(value.Env(), std::format("Invalid CType value: {}", raw));

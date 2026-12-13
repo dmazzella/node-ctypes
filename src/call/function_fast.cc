@@ -72,8 +72,21 @@ Napi::Value FFIFunction::FastCheckedCall(const Napi::CallbackInfo& info) {
 }
 
 Napi::Value FFIFunction::MakeCheckedCall(const Napi::CallbackInfo& info) {
-  Napi::Function call = Napi::Function::New<&FFIFunction::FastCheckedCall>(info.Env(), "_callWithErrcheck", this);
-  call.DefineProperty(Napi::PropertyDescriptor::Value("_ffiFunction", Value(), napi_default));
+  const Napi::Env env = info.Env();
+  Napi::Function call = Napi::Function::New<&FFIFunction::FastCheckedCall>(env, "_callWithErrcheck", this);
+  const auto owner = Napi::PropertyDescriptor::Value("_ffiFunction", Value(), napi_default);
+  call.DefineProperty(owner);
+  // Senza stringhe temporanee il wrapper può applicare l'hook pubblico in JS,
+  // evitando un secondo passaggio N-API e senza eseguire l'errcheck raw.
+  if (simple_call_ && arg_types_.size() <= 3 && !has_string_args_) {
+    const auto entry = arg_types_.size() <= 2 ? &FastCall<2, true> : &FastCall<4, true>;
+    const auto direct = napi_fast::NewFunction(env, "call", entry, this);
+    direct.DefineProperty(owner);
+    call.DefineProperty(Napi::PropertyDescriptor::Value("direct", direct));
+    if (library_) {
+      call.DefineProperty(Napi::PropertyDescriptor::Value("scope", library_->ResultScope(env)));
+    }
+  }
   return call;
 }
 
@@ -97,7 +110,7 @@ Napi::Value FFIFunction::InvokeCall(const Args& args, const Napi::Function* errc
 // a CallFromInfo, che rilegge gli argomenti. Fuori da
 // node-addon-api, quindi le eccezioni C++ si convertono qui come in
 // details::WrapCallback (NODE_ADDON_API_CPP_EXCEPTIONS_ALL).
-template <size_t Capacity>
+template <size_t Capacity, bool PublicCheck>
 napi_value FFIFunction::FastCall(napi_env env, napi_callback_info info) {
   return GuardNapiCall(env, [&]() -> napi_value {
     // napi_get_cb_info scrive undefined in tutti gli slot oltre argc: la prima
@@ -111,7 +124,7 @@ napi_value FFIFunction::FastCall(napi_env env, napi_callback_info info) {
     FFIFunction* self = static_cast<FFIFunction*>(data);
     std::unique_ptr<StructExtras> structs;
     const TypedExtras typed = self->TakeTypedExtras(structs, argc);
-    if (self->simple_call_ && argc >= self->arg_types_.size() && self->errcheck_callback_.IsEmpty() &&
+    if (self->simple_call_ && argc >= self->arg_types_.size() && (PublicCheck || self->errcheck_callback_.IsEmpty()) &&
         argc <= kMaxSimpleArgs && typed.structs == nullptr) [[likely]] {
       std::array<napi_value, kMaxSimpleArgs> all;
       napi_value* values = argv.data();
@@ -125,6 +138,9 @@ napi_value FFIFunction::FastCall(napi_env env, napi_callback_info info) {
                                                                     nullptr, nullptr, typed)) [[likely]] {
         return result;
       }
+    }
+    if constexpr (PublicCheck) {
+      return self->InvokeCall<Napi::CallbackInfo, false>(Napi::CallbackInfo(env, info), nullptr, typed);
     }
     if (typed.structs != nullptr) [[unlikely]] {
       return self->StructExtrasCall(env, info, argv, argc, typed);

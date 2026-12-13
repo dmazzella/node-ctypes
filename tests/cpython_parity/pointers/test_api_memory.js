@@ -71,6 +71,41 @@ describe("TestApiCompatibility", function () {
     assert.equal(c.memset(destination, 0, 4), c.addressof(destination));
   });
 
+  it("test_memory_helpers_follow_retargeted_pointer_slot", function () {
+    const a = c.create_string_buffer("A");
+    const b = c.create_string_buffer("B");
+    const slot = new c.c_void_p();
+    const alias = c.c_void_p.from_address(c.addressof(slot));
+    function retarget() {
+      slot.value = c.addressof(a);
+      assert.equal(alias.value, c.addressof(a));
+      slot.value = c.addressof(b);
+      return alias;
+    }
+    assert.equal(c.cast(retarget(), c.c_void_p).value, c.addressof(b));
+    assert.equal(c.string_at(retarget(), 1), "B");
+    assert.equal(c.memoryview_at(retarget(), 1)[0], 66);
+    assert.equal(c.memset(retarget(), 90, 1), c.addressof(b));
+    assert.equal(b.value, "Z");
+    assert.equal(c.memmove(retarget(), c.create_string_buffer("Y"), 1), c.addressof(b));
+    assert.deepEqual([a.value, b.value], ["A", "Y"]);
+  });
+
+  it("test_memoryview_at_resolves_adapter_once", function () {
+    const first = c.create_string_buffer("A");
+    const second = c.create_string_buffer("B");
+    let reads = 0;
+    const adapter = {
+      get _as_parameter_() {
+        return ++reads === 1 ? first : second;
+      },
+    };
+    const view = c.memoryview_at(adapter, 1);
+    assert.equal(reads, 1);
+    view[0] = 90;
+    assert.deepEqual([first.value, second.value], ["Z", "B"]);
+  });
+
   it("test_buffer_and_array_instance_alignment", function () {
     assert.equal(c.alignment(c.create_string_buffer(5)), 1);
     assert.equal(c.alignment(c.create_unicode_buffer(5)), c.sizeof(c.c_wchar));

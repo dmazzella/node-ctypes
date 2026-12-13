@@ -5,6 +5,87 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.18.2] - 2026-12-13
+
+Hardening and parity fixes across checked call lifetimes, mirror mode, `_as_parameter_` /
+`from_param` resolution, callback struct views, native `CType` validation, and TypeScript
+definitions.
+
+### Fixed
+
+- **Public `errcheck`, `_check_retval_`, and callable `restype` call-scope lifetime**
+  ([`src/library.h`](./src/library.h), [`src/library.cc`](./src/library.cc),
+  [`src/call/function.h`](./src/call/function.h),
+  [`src/call/function_fast.cc`](./src/call/function_fast.cc),
+  [`lib/call/invocation.js`](./lib/call/invocation.js),
+  [`lib/call/results.js`](./lib/call/results.js), [`FLOWS.md`](./FLOWS.md),
+  [`guides/errors.md`](./guides/errors.md)):
+  - Added per-library `Library::ResultScope` and `FastCall<Capacity, PublicCheck>` so fast
+    synchronous scalar calls with public `errcheck`, custom `_check_retval_`, or plain JS
+    callable `restype` reject `library.close()` (including across reentry and exceptions) and
+    replace rather than compose with a raw `_ffi.setErrcheck()` hook.
+- **Single-read `_as_parameter_` & `from_param` CPython parity**
+  ([`lib/cdata/SimpleCData.js`](./lib/cdata/SimpleCData.js),
+  [`lib/cdata/primitives.js`](./lib/cdata/primitives.js),
+  [`lib/cdata/aggregates/Structure.js`](./lib/cdata/aggregates/Structure.js),
+  [`lib/call/funcptr.js`](./lib/call/funcptr.js),
+  [`lib/cdata/memoryview.js`](./lib/cdata/memoryview.js),
+  [`lib/cdata/pointer-ops.js`](./lib/cdata/pointer-ops.js),
+  [`lib/call/invocation.js`](./lib/call/invocation.js),
+  [`lib/call/arguments/scalar.js`](./lib/call/arguments/scalar.js)):
+  - Default `from_param` methods and `memoryview_at()` now read each `_as_parameter_` step at
+    most once, skip `_as_parameter_` on matching `SimpleCData` subclasses and function pointers
+    (including `callback()` wrappers), and accept callable JS adapters with `_as_parameter_`
+    across `SimpleCData`, pointer types, `Structure`, and `Union`.
+  - Direct multi-argument call paths (`2`–`3` args) no longer replay earlier scalar `_reader`
+    hooks when a later argument requires argument owners.
+- **Mirror mode (`NODE_CTYPES_NO_EXTERNAL_BUFFERS=1`) synchronization and pointer aliasing**
+  ([`lib/memory/mirror.js`](./lib/memory/mirror.js),
+  [`lib/memory/ownership.js`](./lib/memory/ownership.js),
+  [`lib/call/arguments/pointer.js`](./lib/call/arguments/pointer.js),
+  [`lib/call/arguments/string.js`](./lib/call/arguments/string.js),
+  [`lib/cdata/buffer-ops.js`](./lib/cdata/buffer-ops.js),
+  [`lib/cdata/memoryview.js`](./lib/cdata/memoryview.js),
+  [`lib/cdata/pointer-ops.js`](./lib/cdata/pointer-ops.js),
+  [`guides/memory.md`](./guides/memory.md)):
+  - Consolidated `pointerValue()` with mirror refresh so `cast()`, `string_at()`,
+    `memoryview_at()`, `memset()`, `memmove()`, and pointer/string arguments follow retargeted
+    `c_void_p` / `c_char_p` / `c_wchar_p` slots; implicit `POINTER(POINTER(T))` slots now pass
+    their native mirror address.
+  - Scoped `syncDefinition` `get`/`set` to skip whole-record refresh/flush on nested fields,
+    arrays, and promoted/clashing anonymous fields so getter side effects on siblings are not
+    overwritten.
+  - Chained mutator methods on mirrored `memoryview_at()` proxies (`fill()`, `reverse()`,
+    `sort()`, `swap*()`, `copyWithin()`) now return the live proxy instead of the underlying
+    buffer copy.
+- **Callback struct views, promoted anonymous fields, and `CDLL.func()` / `callOn()` hardening**
+  ([`lib/cdata/scalar-io.js`](./lib/cdata/scalar-io.js),
+  [`lib/cdata/aggregates/wrap.js`](./lib/cdata/aggregates/wrap.js),
+  [`lib/cdata/aggregates/array.js`](./lib/cdata/aggregates/array.js),
+  [`lib/cdata/operations.js`](./lib/cdata/operations.js),
+  [`lib/cdata/aggregates/fields.js`](./lib/cdata/aggregates/fields.js),
+  [`lib/cdata/aggregates/struct-factory.js`](./lib/cdata/aggregates/struct-factory.js),
+  [`lib/cdata/aggregates/union-factory.js`](./lib/cdata/aggregates/union-factory.js),
+  [`lib/call/library.js`](./lib/call/library.js),
+  [`lib/call/executor.js`](./lib/call/executor.js), [`guides/callbacks.md`](./guides/callbacks.md),
+  [`guides/functions.md`](./guides/functions.md)):
+  - Callback struct views now respect explicitly swapped scalar/array fields (`__ctype_be__`),
+    read promoted anonymous fields shadowing outer names at their effective offset, and report
+    byte size on `sizeof(arg.arrayField)` without materializing a lazy `Buffer`.
+  - Unified `fromObject()` and aligned `union.create()` to handle promoted `_anonymous_` fields
+    and ignore unknown keys.
+  - `CDLL.func()` defensively copies `argTypes` so later mutations to the input array do not
+    alter cached signatures; `callOn()` converts throwing `target.executor` / `target.signal`
+    getters into rejected Promises.
+- **Strict native `CType` validation & TypeScript `addressof()` signature**
+  ([`src/types/c_types.h`](./src/types/c_types.h), [`src/types/types.cc`](./src/types/types.cc),
+  [`src/call/function_marshal.cc`](./src/call/function_marshal.cc),
+  [`lib/index.d.ts`](./lib/index.d.ts), [`tests/types/typings.ts`](./tests/types/typings.ts)):
+  - `ToCType(double)` rejects non-integer, out-of-range, `NaN`, `Infinity`, and `2^32`-wrapped
+    values instead of narrowing through `Int32Value()`.
+  - Tightened `addressof()` TypeScript typings to accept memory views, ctypes instances, and
+    function pointers while rejecting raw numeric/`bigint` addresses.
+
 ## [2.18.1] - 2026-12-07
 
 ### Fixed

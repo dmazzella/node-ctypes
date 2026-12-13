@@ -37,6 +37,7 @@ import {
   type FFIType,
   memmove,
   memset,
+  addressof,
   byref,
   ArgumentError,
   LibraryLoader,
@@ -253,6 +254,12 @@ check(expectType<undefined>()(wintypes.VARIANT_BOOL.__ctype_be__));
 abs({ _as_parameter_: { _as_parameter_: -7 } });
 check(expectType<bigint>()(memmove(Buffer.alloc(4), Buffer.alloc(4), 4)));
 check(expectType<bigint>()(memset(Buffer.alloc(4), 0, 4)));
+check(expectType<bigint>()(addressof(new c_int32())));
+check(expectType<bigint>()(addressof(abs)));
+// @ts-expect-error a numeric address is not an object with storage
+addressof(42);
+// @ts-expect-error a BigInt address is not an object with storage
+addressof(42n);
 check(expectType<CArgObject<"int32">>()(byref(new c_int32())));
 const offsetReference = byref(new c_int32(), 4);
 void offsetReference;

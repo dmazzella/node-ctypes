@@ -642,6 +642,30 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       }
     });
 
+    it("does not replay earlier scalar readers when a later argument needs owners", async function () {
+      let reads = 0;
+      class First extends c_int32 {
+        static _reader(buf, offset) {
+          reads++;
+          return c_int32._reader(buf, offset);
+        }
+      }
+      const value = new First(7);
+      const adapter = { _as_parameter_: 3 };
+      const two = lib.func("fixture_bool_byte_sum", c_uint8, [c_int32, c_int32]);
+      const three = lib.func("fixture_inferred_mixed", ctypes.c_double, [c_int32, ctypes.c_double, c_int32]);
+      for (const [fn, args, result] of [
+        [two, [value, adapter], 10],
+        [three, [value, 1.5, adapter], 322],
+      ]) {
+        reads = 0;
+        assert.strictEqual(fn(...args), result);
+        assert.strictEqual(reads, 1);
+        assert.strictEqual(await fn.callAsync(...args), result);
+        assert.strictEqual(reads, 2);
+      }
+    });
+
     it("captures from_param adapters per binding and preserves original errcheck arguments", async function () {
       const Point = ctypes.struct({ x: c_int32, y: c_int32 });
       Point.from_param = function (value) {

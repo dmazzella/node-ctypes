@@ -66,6 +66,44 @@ class TestApiCompatibility(unittest.TestCase):
         self.assertEqual(c.memmove(destination, source, 4), c.addressof(destination))
         self.assertEqual(c.memset(destination, 0, 4), c.addressof(destination))
 
+    def test_memory_helpers_follow_retargeted_pointer_slot(self):
+        a = c.create_string_buffer(b"A")
+        b = c.create_string_buffer(b"B")
+        slot = c.c_void_p()
+        alias = c.c_void_p.from_address(c.addressof(slot))
+
+        def retarget():
+            slot.value = c.addressof(a)
+            self.assertEqual(alias.value, c.addressof(a))
+            slot.value = c.addressof(b)
+            return alias
+
+        self.assertEqual(c.cast(retarget(), c.c_void_p).value, c.addressof(b))
+        self.assertEqual(c.string_at(retarget(), 1), b"B")
+        self.assertEqual(c.memoryview_at(retarget(), 1)[0], 66)
+        self.assertEqual(c.memset(retarget(), 90, 1), c.addressof(b))
+        self.assertEqual(b.value, b"Z")
+        self.assertEqual(c.memmove(retarget(), c.create_string_buffer(b"Y"), 1), c.addressof(b))
+        self.assertEqual((a.value, b.value), (b"A", b"Y"))
+
+    def test_memoryview_at_resolves_adapter_once(self):
+        first = c.create_string_buffer(b"A")
+        second = c.create_string_buffer(b"B")
+
+        class Adapter:
+            reads = 0
+
+            @property
+            def _as_parameter_(self):
+                self.reads += 1
+                return first if self.reads == 1 else second
+
+        adapter = Adapter()
+        view = c.memoryview_at(adapter, 1)
+        self.assertEqual(adapter.reads, 1)
+        view[0] = 90
+        self.assertEqual((first.value, second.value), (b"Z", b"B"))
+
     def test_buffer_and_array_instance_alignment(self):
         self.assertEqual(c.alignment(c.create_string_buffer(5)), 1)
         self.assertEqual(c.alignment(c.create_unicode_buffer(5)), c.sizeof(c.c_wchar))

@@ -2676,13 +2676,13 @@ export function memoryview_at(ptr: MemoryTarget | string, size: IntegerArgument,
 export function resize(obj: { readonly _buffer: Buffer } | PointerInstance<any> | ArrayBufferView, size: IntegerArgument): void;
 
 /**
- * Get the address of a buffer as BigInt.
+ * Get the address of memory, a ctypes instance or a function pointer as BigInt.
  *
  * Python equivalent: `ctypes.addressof`
  *
  * @category Memory
  */
-export function addressof(ptr: ArrayBufferView | ArrayBuffer | { readonly _buffer: Buffer } | PointerInstance | bigint | number): bigint;
+export function addressof(ptr: ArrayBufferView | ArrayBuffer | { readonly _buffer: Buffer } | PointerInstance | Extract<FunctionPointerInstance, Function>): bigint;
 
 /**
  * Memory argument of {@link memmove} / {@link memset}: a buffer (any typed
