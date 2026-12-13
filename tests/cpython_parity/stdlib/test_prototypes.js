@@ -120,7 +120,8 @@ describe("CharPointersTestCase", function () {
     assert.equal(func(new c_char_p(null)), null);
     assert.equal(func(new c_char_p(Buffer.from("123"))), "123");
     assert.equal(func(create_string_buffer(Buffer.from("123"))), "123");
-    const ca = new c_char(Buffer.from("a"));
+    // The result is a C string, so the scalar passed by reference needs a trailing NUL.
+    const ca = c_char.from_buffer(create_string_buffer(Buffer.from("a")));
     assert.equal(func(pointer(ca)).charCodeAt(0), "a".charCodeAt(0));
     assert.equal(func(byref(ca)).charCodeAt(0), "a".charCodeAt(0));
   });
@@ -135,7 +136,7 @@ describe("CharPointersTestCase", function () {
     assert.equal(func(new c_char_p(null)), null);
     assert.equal(func(new c_char_p(Buffer.from("123"))), "123");
     assert.equal(func(create_string_buffer(Buffer.from("123"))), "123");
-    const ca = new c_char(Buffer.from("a"));
+    const ca = c_char.from_buffer(create_string_buffer(Buffer.from("a")));
     assert.equal(func(pointer(ca)).charCodeAt(0), "a".charCodeAt(0));
     assert.equal(func(byref(ca)).charCodeAt(0), "a".charCodeAt(0));
   });
@@ -150,7 +151,7 @@ describe("CharPointersTestCase", function () {
     assert.equal(func(new c_char_p(Buffer.from("123"))), "123");
     assert.equal(func(new c_char_p(null)), null);
     assert.equal(func(create_string_buffer(Buffer.from("123"))), "123");
-    const ca = new c_char(Buffer.from("a"));
+    const ca = c_char.from_buffer(create_string_buffer(Buffer.from("a")));
     assert.equal(func(pointer(ca)).charCodeAt(0), "a".charCodeAt(0));
     assert.equal(func(byref(ca)).charCodeAt(0), "a".charCodeAt(0));
     func(byref(new c_int()));
@@ -194,7 +195,7 @@ describe("WCharPointersTestCase", function () {
     assert.equal(func(new c_wchar_p(null)), null);
     assert.equal(func(new c_wchar_p("123")), "123");
     assert.equal(func(create_unicode_buffer("123")), "123");
-    const ca = new c_wchar("a");
+    const ca = c_wchar.from_buffer(create_unicode_buffer("a"));
     assert.equal(func(pointer(ca))[0], "a");
     assert.equal(func(byref(ca))[0], "a");
   });
@@ -208,7 +209,7 @@ describe("WCharPointersTestCase", function () {
     assert.equal(func(new c_wchar_p(null)), null);
     assert.equal(func(new c_wchar_p("123")), "123");
     assert.equal(func(create_unicode_buffer("123")), "123");
-    const ca = new c_wchar("a");
+    const ca = c_wchar.from_buffer(create_unicode_buffer("a"));
     assert.equal(func(pointer(ca))[0], "a");
     assert.equal(func(byref(ca))[0], "a");
   });

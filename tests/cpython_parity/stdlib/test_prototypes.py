@@ -91,7 +91,8 @@ class CharPointersTestCase(unittest.TestCase):
         self.assertIsNone(func(c_char_p(None)))
         self.assertEqual(func(c_char_p(b"123")), b"123")
         self.assertEqual(func(create_string_buffer(b"123")), b"123")
-        ca = c_char(b"a")
+        # The result is a C string, so the scalar passed by reference needs a trailing NUL.
+        ca = c_char.from_buffer(create_string_buffer(b"a"))
         self.assertEqual(ord(b"a"), func(pointer(ca))[0])
         self.assertEqual(ord(b"a"), func(byref(ca))[0])
 
@@ -104,7 +105,7 @@ class CharPointersTestCase(unittest.TestCase):
         self.assertIsNone(func(c_char_p(None)))
         self.assertEqual(func(c_char_p(b"123")), b"123")
         self.assertEqual(func(create_string_buffer(b"123")), b"123")
-        ca = c_char(b"a")
+        ca = c_char.from_buffer(create_string_buffer(b"a"))
         self.assertEqual(ord(b"a"), func(pointer(ca))[0])
         self.assertEqual(ord(b"a"), func(byref(ca))[0])
 
@@ -117,7 +118,7 @@ class CharPointersTestCase(unittest.TestCase):
         self.assertEqual(func(c_char_p(b"123")), b"123")
         self.assertIsNone(func(c_char_p(None)))
         self.assertEqual(func(create_string_buffer(b"123")), b"123")
-        ca = c_char(b"a")
+        ca = c_char.from_buffer(create_string_buffer(b"a"))
         self.assertEqual(ord(b"a"), func(pointer(ca))[0])
         self.assertEqual(ord(b"a"), func(byref(ca))[0])
         func(byref(c_int()))
@@ -157,7 +158,7 @@ class WCharPointersTestCase(unittest.TestCase):
         self.assertIsNone(func(c_wchar_p(None)))
         self.assertEqual(func(c_wchar_p("123")), "123")
         self.assertEqual(func(create_unicode_buffer("123")), "123")
-        ca = c_wchar("a")
+        ca = c_wchar.from_buffer(create_unicode_buffer("a"))
         self.assertEqual("a", func(pointer(ca))[0])
         self.assertEqual("a", func(byref(ca))[0])
 
@@ -170,7 +171,7 @@ class WCharPointersTestCase(unittest.TestCase):
         self.assertIsNone(func(c_wchar_p(None)))
         self.assertEqual(func(c_wchar_p("123")), "123")
         self.assertEqual(func(create_unicode_buffer("123")), "123")
-        ca = c_wchar("a")
+        ca = c_wchar.from_buffer(create_unicode_buffer("a"))
         self.assertEqual("a", func(pointer(ca))[0])
         self.assertEqual("a", func(byref(ca))[0])
 
