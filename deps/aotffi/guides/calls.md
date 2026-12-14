@@ -47,11 +47,13 @@ void example_forward_call() {
 - `args[i]` points to the storage of argument `i`. By-value aggregates requiring indirect caller copies are copied into aligned private scratch space before the call, so callee mutations never alias the caller's object.
 - `ret` must point to writable storage of the required size and alignment (`ReturnStorageSize` for scalars, `GetSize()` / `GetAlignment()` for aggregates).
 - Passing `ret == nullptr` executes the function and discards its result. If the ABI requires a hidden result pointer (`kSretGp0` or `kSretX8`), `ExecuteCall` supplies aligned temporary storage automatically.
-- **Scratch & system errors**: calls whose stack image + indirect copies + discarded `sret` storage fit in `1024` bytes run on stack scratch with zero heap allocations. Larger or over-aligned calls fall back to `ExecuteCallLargeScratch`, which uses `detail::PreserveSystemErrors` so `errno` and Windows `GetLastError()` are preserved across the temporary heap allocation.
+- **Scratch & system errors**: calls whose stack image + indirect copies + discarded `sret` storage fit in `kInlineCallScratchBytes` (`1024`) bytes run on stack scratch with zero heap allocations. Larger or over-aligned calls fall back to `ExecuteCallLargeScratch`, which uses `detail::PreserveSystemErrors` so `errno` and Windows `GetLastError()` are preserved across the temporary heap allocation.
+- **Caller-supplied reusable scratch**: callers invoking large or over-aligned signatures repeatedly can query `GetCallScratchRequirement(sig, ret)` and pass a reusable `std::span<uint8_t>` to the 5-argument `ExecuteCall(sig, fn, ret, args, scratch)` overload (supplying at least `req.bytes + req.alignment` bytes when the buffer base is not already `req.alignment`-aligned). **Precondition**: `scratch` must be disjoint from `ret` and every argument buffer referenced by `args`.
+- **Signature reuse & aggregate summaries**: `ClassifyCallStatus` and `ClassifyCallbackStatus` reuse existing `args` vector capacity via `ResetKeepingCapacity()` (retaining up to 64 elements by default) while leaving the signature non-executable on any error. Consumers needing standalone aggregate ABI summaries (HFA / SysV eightbytes / Win64 / memory) can call `SummarizeAggregate(TypeDesc, AbiKind)`.
 
 ## Fast path: `DirectCallFrame`
 
-For scalar/pointer signatures (`<= 32` arguments, host ABI), `CanDirectFrame()` enables writing 64-bit integer words or `float`/`double` values straight into `DirectCallFrame` offsets without building a `void**` array (`ret` must provide at least 8 bytes for non-`void` returns; narrow integral returns are sign/zero-extended into `aotffi::AbiWord` identically to `ExecuteCall`):
+For scalar/pointer/string/wide-string signatures (`<= 32` arguments, host ABI, including `TypeKind::kWString`), `CanDirectFrame()` enables writing 64-bit integer words or `float`/`double` values straight into `DirectCallFrame` offsets without building a `void**` array (`ret` must provide at least 8 bytes for non-`void` returns; narrow integral returns are sign/zero-extended into `aotffi::AbiWord` identically to `ExecuteCall`):
 
 ```cpp
 #include <cassert>

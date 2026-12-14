@@ -283,211 +283,101 @@ enum class AggregateShape : uint8_t {
   }
 }
 
-struct AArch64HfaWalk {
-  bool valid = true;
-  bool all_float = true;
-  bool all_double = true;
-  size_t leaf_count = 0;
-
-  void AddLeaf(CType type, size_t repeat) noexcept {
-    if (type == CType::CTYPES_LONGDOUBLE && sizeof(long double) != 8) {
-      valid = false;
-      return;
-    }
-    if (type == CType::CTYPES_FLOAT) {
-      all_double = false;
-    } else if (type == CType::CTYPES_DOUBLE || type == CType::CTYPES_LONGDOUBLE) {
-      all_float = false;
-    } else {
-      all_float = false;
-      all_double = false;
-    }
-    leaf_count += repeat;
+[[nodiscard]] inline bool ContainsUnion(const aotffi::StructLayout& layout) noexcept {
+  if (layout.IsUnion()) {
+    return true;
   }
-
-  void Walk(const auto& info) {
-    if (info.IsUnion() || info.HasEffectiveMemoryClass()) {
-      valid = false;
-      return;
+  for (const auto& field : layout.GetFields()) {
+    if (field.struct_type && ContainsUnion(*field.struct_type)) {
+      return true;
     }
-    for (const auto& field : info.GetFields()) {
-      if (!valid) {
-        return;
-      }
-      if (field.array_type) {
-        const auto& array = *field.array_type;
-        if (array.GetCount() == 0) {
-          valid = false;
-          return;
-        }
-        if (const auto elem = array.GetElementStruct()) {
-          for (size_t i = 0; i < array.GetCount() && valid; i++) {
-            Walk(*elem);
-          }
-        } else {
-          AddLeaf(static_cast<CType>(array.GetElementType()), array.GetCount());
-        }
-      } else if (field.struct_type) {
-        Walk(*field.struct_type);
-      } else {
-        AddLeaf(static_cast<CType>(field.type), 1);
+    if (field.array_type) {
+      if (const auto elem = field.array_type->GetElementStruct(); elem && ContainsUnion(*elem)) {
+        return true;
       }
     }
   }
-};
-
-enum class SysvClass : uint8_t { kNone, kSse, kInteger, kMemory };
-
-constexpr SysvClass MergeSysv(SysvClass a, SysvClass b) noexcept {
-  if (a == b || b == SysvClass::kNone) {
-    return a;
-  }
-  if (a == SysvClass::kNone) {
-    return b;
-  }
-  if (a == SysvClass::kMemory || b == SysvClass::kMemory) {
-    return SysvClass::kMemory;
-  }
-  if (a == SysvClass::kInteger || b == SysvClass::kInteger) {
-    return SysvClass::kInteger;
-  }
-  return SysvClass::kSse;
+  return false;
 }
 
-struct SysvWalk {
-  bool valid = true;
-  std::array<SysvClass, 2> slots{SysvClass::kNone, SysvClass::kNone};
-
-  void AddLeaf(CType type, size_t offset, size_t leaf_size) noexcept {
-    if (type == CType::CTYPES_LONGDOUBLE || offset % CTypeAlignment(type) != 0) {
-      valid = false;
-      return;
-    }
-    const SysvClass cls =
-      (type == CType::CTYPES_FLOAT || type == CType::CTYPES_DOUBLE) ? SysvClass::kSse : SysvClass::kInteger;
-    for (size_t slot = offset / 8; slot < 2 && slot * 8 < offset + leaf_size; slot++) {
-      slots[slot] = MergeSysv(slots[slot], cls);
-    }
-  }
-
-  void Walk(const auto& info, size_t base) {
-    if (info.IsUnion() || info.HasEffectiveMemoryClass() || base % info.GetAlignment() != 0) {
-      valid = false;
-      return;
-    }
-    for (const auto& field : info.GetFields()) {
-      if (!valid) {
-        return;
-      }
-      const size_t offset = base + field.offset;
-      if (field.array_type) {
-        const auto& array = *field.array_type;
-        if (array.GetCount() == 0) {
-          valid = false;
-          return;
-        }
-        const size_t elem_size = array.GetSize() / array.GetCount();
-        for (size_t i = 0; i < array.GetCount() && valid; i++) {
-          if (const auto elem = array.GetElementStruct()) {
-            Walk(*elem, offset + i * elem_size);
-          } else {
-            AddLeaf(static_cast<CType>(array.GetElementType()), offset + i * elem_size, elem_size);
-          }
-        }
-      } else if (field.struct_type) {
-        Walk(*field.struct_type, offset);
-      } else {
-        AddLeaf(static_cast<CType>(field.type), offset, field.size);
-      }
-    }
-  }
-};
-
-[[nodiscard]] inline AggregateShape ClassifyAggregate(const auto* info, [[maybe_unused]] bool for_arg) {
+[[nodiscard]] inline AggregateShape ClassifyAggregate(const aotffi::StructLayout* info, [[maybe_unused]] bool for_arg) {
   if constexpr (kAbi == Abi::None) {
     return AggregateShape::kNone;
   }
-  if (info == nullptr || !info->IsFinalized() || info->IsUnion() || info->HasEffectiveMemoryClass()) {
+  if (info == nullptr || !info->IsFinalized() || info->HasEffectiveMemoryClass() || ContainsUnion(*info)) {
     return AggregateShape::kNone;
   }
-  const size_t size = info->GetSize();
-  const size_t align = info->GetAlignment();
-  if (size == 0 || size > kMaxDirectAggregateSize || align > 8) {
+  const aotffi::AggregateSummary s = aotffi::SummarizeAggregate(aotffi::TypeDesc::Struct(*info));
+  if (s.abi_class == aotffi::AggregateAbiClass::kInvalid || s.memory_class || s.size == 0 ||
+      s.size > kMaxDirectAggregateSize || s.align > 8) {
     return AggregateShape::kNone;
   }
 
   if constexpr (kAbi == Abi::Win64) {
-    return size <= 16 ? ClassifySmallGp(size) : ClassifyIndirect(size);
+    return s.size <= 16 ? ClassifySmallGp(s.size) : ClassifyIndirect(s.size);
   } else if constexpr (kAbi == Abi::AArch64) {
-    AArch64HfaWalk walk;
-    walk.Walk(*info);
-    if (!walk.valid) {
-      return AggregateShape::kNone;
-    }
-    if (walk.all_float && walk.leaf_count >= 1 && walk.leaf_count <= 4) {
-      if (size == walk.leaf_count * 4 && align == 4) {
+    if (s.abi_class == aotffi::AggregateAbiClass::kAArch64Hfa) {
+      if (s.hfa_elem_size == 4 && s.hfa_count >= 1 && s.hfa_count <= 4 && s.size == s.hfa_count * 4 && s.align == 4) {
         constexpr std::array<AggregateShape, 4> kHfaF{AggregateShape::kHfaF1, AggregateShape::kHfaF2,
                                                       AggregateShape::kHfaF3, AggregateShape::kHfaF4};
-        return kHfaF[walk.leaf_count - 1];
+        return kHfaF[s.hfa_count - 1];
       }
-      return AggregateShape::kNone;
-    }
-    if (walk.all_double && walk.leaf_count >= 1 && walk.leaf_count <= 4) {
-      if (size == walk.leaf_count * 8 && align == 8) {
+      if (s.hfa_elem_size == 8 && s.hfa_count >= 1 && s.hfa_count <= 4 && s.size == s.hfa_count * 8 && s.align == 8) {
         constexpr std::array<AggregateShape, 4> kHfaD{AggregateShape::kHfaD1, AggregateShape::kHfaD2,
                                                       AggregateShape::kHfaD3, AggregateShape::kHfaD4};
-        return kHfaD[walk.leaf_count - 1];
+        return kHfaD[s.hfa_count - 1];
       }
       return AggregateShape::kNone;
     }
-    return size <= 16 ? ClassifySmallGp(size) : ClassifyIndirect(size);
+    if (s.abi_class == aotffi::AggregateAbiClass::kSmallGp) {
+      return ClassifySmallGp(s.size);
+    }
+    if (s.abi_class == aotffi::AggregateAbiClass::kMemory) {
+      return ClassifyIndirect(s.size);
+    }
+    return AggregateShape::kNone;
   } else if constexpr (kAbi == Abi::SysV) {
-    if (size > 16) {
-      return ClassifyIndirect(size);
+    if (s.abi_class == aotffi::AggregateAbiClass::kMemory) {
+      return s.size > 16 ? ClassifyIndirect(s.size) : AggregateShape::kNone;
     }
-    SysvWalk walk;
-    walk.Walk(*info, 0);
-    if (!walk.valid) {
-      return AggregateShape::kNone;
+    const auto e0 = s.eb0;
+    const auto e1 = s.eb1;
+    if (s.size == 4) {
+      return e0 == aotffi::EightbyteMode::kSse  ? AggregateShape::kHfaF1
+             : e0 == aotffi::EightbyteMode::kGp ? AggregateShape::kBytes4
+                                                : AggregateShape::kNone;
     }
-    const SysvClass s0 = walk.slots[0];
-    const SysvClass s1 = walk.slots[1];
-    if (size == 4) {
-      return s0 == SysvClass::kSse       ? AggregateShape::kHfaF1
-             : s0 == SysvClass::kInteger ? AggregateShape::kBytes4
-                                         : AggregateShape::kNone;
+    if (s.size == 8) {
+      return e0 == aotffi::EightbyteMode::kSse  ? AggregateShape::kHfaD1
+             : e0 == aotffi::EightbyteMode::kGp ? AggregateShape::kBytes8
+                                                : AggregateShape::kNone;
     }
-    if (size == 8) {
-      return s0 == SysvClass::kSse       ? AggregateShape::kHfaD1
-             : s0 == SysvClass::kInteger ? AggregateShape::kBytes8
-                                         : AggregateShape::kNone;
-    }
-    if (size == 12) {
-      if (s0 == SysvClass::kInteger && s1 == SysvClass::kInteger) {
+    if (s.size == 12) {
+      if (e0 == aotffi::EightbyteMode::kGp && e1 == aotffi::EightbyteMode::kGp) {
         return AggregateShape::kBytes12;
       }
-      if (s0 == SysvClass::kSse && s1 == SysvClass::kSse) {
+      if (e0 == aotffi::EightbyteMode::kSse && e1 == aotffi::EightbyteMode::kSse) {
         return AggregateShape::kSysvSse12;
       }
-      if (s0 == SysvClass::kInteger && s1 == SysvClass::kSse) {
+      if (e0 == aotffi::EightbyteMode::kGp && e1 == aotffi::EightbyteMode::kSse) {
         return AggregateShape::kSysvGS12;
       }
-      if (s0 == SysvClass::kSse && s1 == SysvClass::kInteger) {
+      if (e0 == aotffi::EightbyteMode::kSse && e1 == aotffi::EightbyteMode::kGp) {
         return AggregateShape::kSysvSG12;
       }
       return AggregateShape::kNone;
     }
-    if (size == 16) {
-      if (s0 == SysvClass::kInteger && s1 == SysvClass::kInteger) {
+    if (s.size == 16) {
+      if (e0 == aotffi::EightbyteMode::kGp && e1 == aotffi::EightbyteMode::kGp) {
         return AggregateShape::kBytes16;
       }
-      if (s0 == SysvClass::kInteger && s1 == SysvClass::kSse) {
+      if (e0 == aotffi::EightbyteMode::kGp && e1 == aotffi::EightbyteMode::kSse) {
         return AggregateShape::kSysvGD;
       }
-      if (s0 == SysvClass::kSse && s1 == SysvClass::kInteger) {
+      if (e0 == aotffi::EightbyteMode::kSse && e1 == aotffi::EightbyteMode::kGp) {
         return AggregateShape::kSysvDG;
       }
-      if (s0 == SysvClass::kSse && s1 == SysvClass::kSse) {
+      if (e0 == aotffi::EightbyteMode::kSse && e1 == aotffi::EightbyteMode::kSse) {
         return AggregateShape::kHfaD2;
       }
     }

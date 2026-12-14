@@ -701,6 +701,110 @@ void TestVariadicLongDouble() {
   CheckVariadicLongDouble("nine-prefix-pairs", std::make_index_sequence<9>{});
 }
 
+void TestExternalScratchExecuteCall() {
+  using K = TypeKind;
+
+  // 1. Zero-scratch signature accepts empty span
+  {
+    const TypeDesc types[] = {{K::kInt32}, {K::kInt32}};
+    CallSignature sig;
+    AOTFFI_CHECK(ClassifyCall({K::kInt32}, types, 2, false, sig));
+    const auto req = GetCallScratchRequirement(sig, nullptr);
+    AOTFFI_CHECK(req.bytes == 0);
+    int32_t x = 11, y = 31;
+    AotTestPoint pt{x, y};
+    StructLayout pt_layout;
+    pt_layout.AddField(K::kInt32);
+    pt_layout.AddField(K::kInt32);
+    pt_layout.Finalize();
+    const TypeDesc pt_arg[] = {TypeDesc::Struct(pt_layout)};
+    AOTFFI_CHECK(ClassifyCall({K::kInt32}, pt_arg, 1, false, sig));
+    AOTFFI_CHECK(GetCallScratchRequirement(sig, nullptr).bytes == 0);
+    void* args[] = {&pt};
+    int64_t ret = 0;
+    ExecuteCall(sig, reinterpret_cast<void*>(&aot_c_point_sum), &ret, args, std::span<uint8_t>{});
+    AOTFFI_CHECK(static_cast<int32_t>(ret) == 42);
+  }
+
+  // 2. Two aliased 4097B by-value copies + discarded indirect return via caller scratch
+  {
+    StructLayout layout;
+    layout.AddArrayField(std::make_shared<ArrayLayout>(K::kUint8, sizeof(AotTestBytes4097::b)));
+    layout.Finalize();
+    const TypeDesc agg = TypeDesc::Struct(layout);
+    const TypeDesc types[] = {agg, agg, {K::kPointer}, {K::kPointer}};
+    CallSignature sig;
+    AOTFFI_CHECK(ClassifyCall(agg, types, 4, false, sig));
+
+    AotTestBytes4097 source{};
+    for (size_t i = 0; i < sizeof(source.b); ++i) {
+      source.b[i] = static_cast<uint8_t>(7 + 19 * i);
+    }
+    AotVisitCopiesFn* visit = [](uint8_t* left, uint8_t* right, uint8_t* original, size_t n) {
+      AOTFFI_CHECK(n == sizeof(AotTestBytes4097::b));
+      AOTFFI_CHECK(left != right && left != original && right != original);
+      for (size_t i = 0; i < n; ++i) {
+        left[i] ^= 0x55;
+        right[i] ^= 0xa3;
+        original[i] = left[i];
+      }
+    };
+    AotTestBytes4097 ref = source;
+    const AotTestBytes4097 expected = aot_c_visit_pair4097(ref, ref, ref.b, visit);
+
+    uint8_t* original = source.b;
+    void* args[] = {&source, &source, &original, &visit};
+    AotTestBytes4097 out{};
+
+    const auto req_out = GetCallScratchRequirement(sig, &out);
+    AOTFFI_CHECK(req_out.bytes > kInlineCallScratchBytes);
+    // Undersized / empty scratch must throw std::invalid_argument
+    AOTFFI_CHECK(test::Throws<std::invalid_argument>(
+      [&] { ExecuteCall(sig, reinterpret_cast<void*>(&aot_c_visit_pair4097), &out, args, std::span<uint8_t>{}); }));
+    std::vector<uint8_t> too_small(req_out.bytes - 1);
+    AOTFFI_CHECK(test::Throws<std::invalid_argument>(
+      [&] { ExecuteCall(sig, reinterpret_cast<void*>(&aot_c_visit_pair4097), &out, args, too_small); }));
+
+    std::vector<uint8_t> scratch(req_out.bytes + req_out.alignment);
+    ExecuteCall(sig, reinterpret_cast<void*>(&aot_c_visit_pair4097), &out, args, scratch);
+    AOTFFI_CHECK(std::ranges::equal(source.b, ref.b) && std::ranges::equal(out.b, expected.b));
+
+    // Discarded return (ret == nullptr) requires larger scratch including indirect return tail
+    const auto req_discard = GetCallScratchRequirement(sig, nullptr);
+    AOTFFI_CHECK(req_discard.bytes > req_out.bytes);
+    scratch.resize(req_discard.bytes + req_discard.alignment);
+    (void)aot_c_visit_pair4097(ref, ref, ref.b, visit);
+    ExecuteCall(sig, reinterpret_cast<void*>(&aot_c_visit_pair4097), nullptr, args, scratch);
+    AOTFFI_CHECK(std::ranges::equal(source.b, ref.b));
+  }
+
+  // 3. Discarded 64-byte aligned indirect return + errno/GLE preservation
+  {
+    StructLayout layout;
+    layout.AddArrayField(std::make_shared<ArrayLayout>(K::kUint64, 256));
+    layout.SetMinimumAlignment(alignof(AotTestAlignedResult));
+    layout.Finalize();
+    CallSignature sig;
+    const TypeDesc arg{K::kPointer};
+    AOTFFI_CHECK(ClassifyCall(TypeDesc::Struct(layout), {&arg, 1}, 1, false, sig));
+    const auto req = GetCallScratchRequirement(sig, nullptr);
+    AOTFFI_CHECK(req.bytes > kInlineCallScratchBytes);
+    std::vector<uint8_t> scratch(req.bytes + req.alignment);
+    std::array<uint32_t, 2> observed{};
+    auto* p = observed.data();
+    void* args[] = {&p};
+    errno = EDOM;
+#ifdef _WIN32
+    SetLastError(29);
+#endif
+    ExecuteCall(sig, reinterpret_cast<void*>(&aot_c_aligned_result), nullptr, args, scratch);
+#ifdef _WIN32
+    AOTFFI_CHECK(GetLastError() == 73 && observed[1] == 29);
+#endif
+    AOTFFI_CHECK(errno == ERANGE && observed[0] == EDOM);
+  }
+}
+
 constexpr test::Group groups[] = {
   {"aggregate-boundaries", TestAggregateBoundaries},
   {"scalars-and-direct-frame", TestScalarsAndDirectFrame},
@@ -711,6 +815,7 @@ constexpr test::Group groups[] = {
   {"aliased-value-copies", TestAliasedValueCopies},
   {"discarded-aligned-result", TestDiscardedAlignedResult},
   {"variadic-long-double", TestVariadicLongDouble},
+  {"external-scratch", TestExternalScratchExecuteCall},
 };
 
 }  // namespace

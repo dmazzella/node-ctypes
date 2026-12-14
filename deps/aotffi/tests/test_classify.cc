@@ -960,6 +960,152 @@ void TestCallbackAggregateClassification() {
   }
 }
 
+void TestSummarizeAggregate() {
+  using K = TypeKind;
+  // Invalid / non-aggregate / null / empty
+  AOTFFI_CHECK(SummarizeAggregate(TypeDesc{K::kInt32}).abi_class == AggregateAbiClass::kInvalid);
+  const std::shared_ptr<StructLayout> null_layout;
+  AOTFFI_CHECK(SummarizeAggregate(TypeDesc::Struct(null_layout)).abi_class == AggregateAbiClass::kInvalid);
+  StructLayout empty;
+  AOTFFI_CHECK(SummarizeAggregate(TypeDesc::Struct(empty)).abi_class == AggregateAbiClass::kInvalid);
+
+  // Nested HFA float[3] (12B, align 4)
+  auto inner_f2 = std::make_shared<StructLayout>();
+  inner_f2->AddField(K::kFloat);
+  inner_f2->AddField(K::kFloat);
+  StructLayout hfa3;
+  hfa3.AddField(K::kStruct, inner_f2);
+  hfa3.AddField(K::kFloat);
+  hfa3.Finalize();
+
+  // SysV mixed 16B: { int32_t; double; } -> eb0=GP, eb1=SSE
+  StructLayout mixed16;
+  mixed16.AddField(K::kInt32);
+  mixed16.AddField(K::kDouble);
+  mixed16.Finalize();
+
+  // Packed unaligned struct { uint8_t; uint32_t at offset 1 } -> SysV MEMORY, AArch64 SmallGp, Win64 Memory (5B)
+  StructLayout packed5;
+  packed5.AddField(K::kUint8, nullptr, 1);
+  packed5.AddField(K::kUint32, nullptr, 1);
+  packed5.Finalize();
+  AOTFFI_CHECK(packed5.GetSize() == 5 && packed5.GetAlignment() == 1);
+
+  // Nested union { float; int32_t } + float -> 8B GP on SysV/AArch64/Win64
+  auto inner_u = std::make_shared<StructLayout>(true);
+  inner_u->AddField(K::kFloat);
+  inner_u->AddField(K::kInt32);
+  StructLayout nested_union;
+  nested_union.AddField(K::kUnion, inner_u);
+  nested_union.AddField(K::kFloat);
+  nested_union.Finalize();
+
+  // Over-aligned 32B HFA double[4]
+  StructLayout ov32;
+  ov32.SetMinimumAlignment(32);
+  ov32.AddArrayField(std::make_shared<ArrayLayout>(K::kDouble, 4));
+  ov32.Finalize();
+
+  // Linux ARM64 fp128 HFA (long double[2] = 32B, hfa_elem_size=16)
+  StructLayout ld2(false, AbiKind::kLinuxArm64);
+  ld2.AddField(K::kLongDouble);
+  ld2.AddField(K::kLongDouble);
+  ld2.Finalize();
+  const auto s_ld2 = SummarizeAggregate(TypeDesc::Struct(ld2), AbiKind::kLinuxArm64);
+  AOTFFI_CHECK(s_ld2.abi_class == AggregateAbiClass::kAArch64Hfa && s_ld2.hfa_count == 2 && s_ld2.hfa_elem_size == 16);
+
+  for (AbiKind abi :
+       {AbiKind::kWin64, AbiKind::kSysV, AbiKind::kLinuxArm64, AbiKind::kAppleArm64, AbiKind::kWinArm64}) {
+    const bool is_arm64 = (abi == AbiKind::kLinuxArm64 || abi == AbiKind::kAppleArm64 || abi == AbiKind::kWinArm64);
+
+    const auto s_hfa3 = SummarizeAggregate(TypeDesc::Struct(hfa3), abi);
+    AOTFFI_CHECK(s_hfa3.size == 12 && s_hfa3.align == 4 && !s_hfa3.is_union);
+    if (is_arm64) {
+      AOTFFI_CHECK(s_hfa3.abi_class == AggregateAbiClass::kAArch64Hfa && s_hfa3.hfa_count == 3 &&
+                   s_hfa3.hfa_elem_size == 4);
+    } else if (abi == AbiKind::kSysV) {
+      AOTFFI_CHECK(s_hfa3.abi_class == AggregateAbiClass::kSysvMixed && s_hfa3.eb0 == EightbyteMode::kSse &&
+                   s_hfa3.eb1 == EightbyteMode::kSse);
+    } else {
+      AOTFFI_CHECK(s_hfa3.abi_class == AggregateAbiClass::kMemory);
+    }
+
+    const auto s_mixed = SummarizeAggregate(TypeDesc::Struct(mixed16), abi);
+    AOTFFI_CHECK(s_mixed.size == 16 && s_mixed.align == 8);
+    if (abi == AbiKind::kSysV) {
+      AOTFFI_CHECK(s_mixed.abi_class == AggregateAbiClass::kSysvMixed && s_mixed.eb0 == EightbyteMode::kGp &&
+                   s_mixed.eb1 == EightbyteMode::kSse);
+    } else if (is_arm64) {
+      AOTFFI_CHECK(s_mixed.abi_class == AggregateAbiClass::kSmallGp);
+    } else {
+      AOTFFI_CHECK(s_mixed.abi_class == AggregateAbiClass::kMemory);
+    }
+
+    const auto s_packed = SummarizeAggregate(TypeDesc::Struct(packed5), abi);
+    AOTFFI_CHECK(s_packed.size == 5 && s_packed.align == 1);
+    if (is_arm64) {
+      AOTFFI_CHECK(s_packed.abi_class == AggregateAbiClass::kSmallGp);
+    } else {
+      AOTFFI_CHECK(s_packed.abi_class == AggregateAbiClass::kMemory);
+    }
+
+    const auto s_nu = SummarizeAggregate(TypeDesc::Struct(nested_union), abi);
+    AOTFFI_CHECK(s_nu.size == 8 && s_nu.align == 4 && s_nu.abi_class == AggregateAbiClass::kSmallGp);
+
+    const auto s_ov32 = SummarizeAggregate(TypeDesc::Struct(ov32), abi);
+    AOTFFI_CHECK(s_ov32.size == 32 && s_ov32.align == 32);
+    if (is_arm64) {
+      AOTFFI_CHECK(s_ov32.abi_class == AggregateAbiClass::kAArch64Hfa && s_ov32.hfa_count == 4 &&
+                   s_ov32.hfa_elem_size == 8);
+    } else {
+      AOTFFI_CHECK(s_ov32.abi_class == AggregateAbiClass::kMemory);
+    }
+  }
+}
+
+void TestSignatureCapacityReuse() {
+  using K = TypeKind;
+  const TypeDesc args4[] = {{K::kInt32}, {K::kWString}, {K::kDouble}, {K::kPointer}};
+
+  CallSignature call;
+  AOTFFI_CHECK(ClassifyCallStatus({K::kInt64}, args4, 4, false, call) == ClassifyStatus::kOk);
+  const auto* const call_buf = call.args.data();
+  const size_t call_cap = call.args.capacity();
+  AOTFFI_CHECK(call_buf != nullptr && call_cap >= 4);
+
+  // Reclassifying with <= capacity reuses the buffer without reallocation
+  for (int i = 0; i < 16; ++i) {
+    AOTFFI_CHECK(ClassifyCallStatus({K::kInt32}, args4, 4, false, call) == ClassifyStatus::kOk);
+    AOTFFI_CHECK(call.args.data() == call_buf && call.args.capacity() == call_cap);
+  }
+
+  // Failed classification invalidates executable state while preserving normal capacity
+  AOTFFI_CHECK(ClassifyCallStatus({K::kInt32}, args4, 99, true, call) == ClassifyStatus::kInvalidVariadicCount);
+  AOTFFI_CHECK(!call.prepared && !call.IsHostExecutable() && !call.CanDirectFrame() && call.args.empty());
+  AOTFFI_CHECK(call.args.capacity() == call_cap);
+
+  // Pathologically large signature shrinks back when reclassified with fewer args
+  std::vector<TypeDesc> huge(256, TypeDesc{K::kInt32});
+  AOTFFI_CHECK(ClassifyCallStatus({K::kVoid}, huge, huge.size(), false, call) == ClassifyStatus::kOk);
+  AOTFFI_CHECK(call.args.capacity() >= 256);
+  AOTFFI_CHECK(ClassifyCallStatus({K::kInt32}, args4, 4, false, call) == ClassifyStatus::kOk);
+  AOTFFI_CHECK(call.args.capacity() <= 64);
+
+  // Same for CallbackSignature
+  CallbackSignature cb;
+  AOTFFI_CHECK(ClassifyCallbackStatus(K::kInt64, args4, cb) == ClassifyStatus::kOk);
+  const auto* const cb_buf = cb.args.data();
+  const size_t cb_cap = cb.args.capacity();
+  AOTFFI_CHECK(cb_buf != nullptr && cb_cap >= 4);
+  for (int i = 0; i < 16; ++i) {
+    AOTFFI_CHECK(ClassifyCallbackStatus(K::kInt32, args4, cb) == ClassifyStatus::kOk);
+    AOTFFI_CHECK(cb.args.data() == cb_buf && cb.args.capacity() == cb_cap);
+  }
+  AOTFFI_CHECK(ClassifyCallbackStatus(K::kInt32, args4, cb, static_cast<AbiKind>(255)) == ClassifyStatus::kInvalidAbi);
+  AOTFFI_CHECK(!cb.prepared && !cb.IsHostExecutable() && cb.args.empty());
+  AOTFFI_CHECK(cb.args.capacity() == cb_cap);
+}
+
 constexpr test::Group groups[] = {
   {"win64", TestWin64Rules},
   {"sysv-alignment", TestSysvNoClassAndAlignment},
@@ -976,6 +1122,8 @@ constexpr test::Group groups[] = {
   {"status", TestClassifyStatus},
   {"type-desc-and-format", TestTypeDescAndFormat},
   {"callback-aggregate-returns", TestCallbackAggregateClassification},
+  {"summarize-aggregate", TestSummarizeAggregate},
+  {"signature-capacity-reuse", TestSignatureCapacityReuse},
 };
 
 }  // namespace

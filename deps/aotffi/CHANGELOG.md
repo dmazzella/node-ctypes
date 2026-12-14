@@ -5,6 +5,28 @@ All notable changes to `aotffi` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Binary ABI layout of `CallFrame`, `CallbackFrame`, `CallSignature`, and `CallbackSignature` is unchanged from `0.2.0`.
+
+### Added
+
+- **Shared aggregate ABI classification** ([`include/aotffi/classify.h`](./include/aotffi/classify.h), [`src/classify.cc`](./src/classify.cc)):
+  - Added `AggregateAbiClass`, `AggregateSummary`, and `SummarizeAggregate(TypeDesc, AbiKind)` so consumers can query AArch64 HFA, SysV eightbyte classes, and Win64/memory classification directly without duplicating ABI rules.
+- **Reusable caller-supplied call scratch** ([`include/aotffi/call.h`](./include/aotffi/call.h)):
+  - Exported `kInlineCallScratchBytes` (`1024`), `CallScratchRequirement`, `GetCallScratchRequirement(sig, ret)`, and the 5-argument `ExecuteCall(sig, fn, ret, args, std::span<uint8_t> scratch)` overload to avoid per-call heap allocations on large (> 1 KiB) or over-aligned aggregate calls.
+- **Signature vector capacity reuse** ([`include/aotffi/classify.h`](./include/aotffi/classify.h), [`src/classify.cc`](./src/classify.cc)):
+  - Added `CallSignature::ResetKeepingCapacity(max_retained_capacity = 64)` and `CallbackSignature::ResetKeepingCapacity(max_retained_capacity = 64)` and used them inside `ClassifyCallStatus` / `ClassifyCallbackStatus`.
+- **Optional native microbenchmarks** ([`CMakeLists.txt`](./CMakeLists.txt), [`benchmarks/bench_aotffi.cc`](./benchmarks/bench_aotffi.cc)):
+  - Added `-DAOTFFI_BUILD_BENCHMARKS=ON` (`OFF` by default) building `aotffi_bench`.
+
+### Changed
+
+- **Wide strings on `DirectCallFrame`** ([`include/aotffi/types.h`](./include/aotffi/types.h)):
+  - Included `TypeKind::kWString` in `IsSimpleArgumentType()`, enabling `DirectCallFrame` for signatures with `wchar_t*` arguments.
+- **`DispatchCallbackHeap` error preservation & scratch skip** ([`src/callback.cc`](./src/callback.cc)):
+  - Wrapped heap-dispatched callback allocations/handler/deallocation with `detail::PreserveSystemErrors` (restoring `errno` / `GetLastError()` across normal returns, exceptions, and OOM) and skipped allocating `heap_scratch` when `sig.scratch_bytes == 0`.
+
 ## [0.2.0] - 2026-12-06
 
 ABI-breaking pre-1.0 minor bump (`CallbackFrame` expanded from `224 B` to `288 B` and

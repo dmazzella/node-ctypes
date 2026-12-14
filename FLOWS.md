@@ -758,10 +758,15 @@ layout senza un analogo limite di dimensione; un ritorno struct richiede il buff
 riutilizzabile, non può superare 64 byte e non può essere allineato oltre 16
 (`kInlineReturnAlignment`, l'allineamento dello storage di ritorno sullo stack di
 `SimpleCall`). Un `c_wchar_p` dichiarato passa in
-`SimpleCall` solo come stringa JS che entra (convertita in `wchar_t` come `Call()`)
-negli stessi 512 byte inline, `null` o `undefined`; memoria, indirizzi e stringhe più
-lunghe passano a `Call()`, e una firma con WSTRING non ha funzione d'ingresso
-(`_makeEntry`). Per un argomento struct la vista deve
+`SimpleCall` sia come stringa JS corta (convertita in `wchar_t` negli stessi 512 byte
+inline) sia come stringa JS più lunga nello scratch riutilizzabile (`scratch_.strings` via
+`CopyWideToScratch` e `long_string_hints_`), oltre a `null` o `undefined`; una firma con
+WSTRING ha ora la funzione d'ingresso (`_makeEntry`) e il percorso `DirectCallFrame`.
+Oggetti, viste e valori non stringa/nullish vengono rinviati al wrapper JS (anche su
+chiamata rientrante, tramite `NeedsEntryFallback`, sia per `c_char_p` sia per
+`c_wchar_p`). Per aggregati con scratch di chiamata > 1 KiB (`call_scratch`), lo scratch
+viene preparato prima di `SwapInErrorState` e rilasciato subito dopo `CaptureErrorState`
+quando supera la soglia di ritenzione (`256 KiB`). Per un argomento struct la vista deve
 fornire dati non nulli e sufficienti, non necessariamente essere un Buffer: fino a
 16 byte (`ARG_SLOT_SIZE`) i byte sono copiati nello slot, oltre si usa l'indirizzo
 della vista per il marshalling **per valore**. Il passaggio via registri, stack o

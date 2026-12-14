@@ -345,6 +345,7 @@ inline void StoreNarrowIntegerValue(TypeKind type,
     case TypeKind::kDouble:
     case TypeKind::kPointer:
     case TypeKind::kString:
+    case TypeKind::kWString:
     case TypeKind::kWChar:
     case TypeKind::kBool:
     case TypeKind::kChar:

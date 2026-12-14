@@ -139,6 +139,25 @@ struct CallSignature {
   [[nodiscard]] AOTFFI_ALWAYS_INLINE uint8_t* DirectAt(DirectCallFrame& df, size_t index) const noexcept {
     return reinterpret_cast<uint8_t*>(&df) + direct.offsets[index];
   }
+  void ResetKeepingCapacity(size_t max_retained_capacity = 64) noexcept {
+    abi = kHostAbi;
+    ret = {};
+    args.clear();
+    if (args.capacity() > max_retained_capacity) {
+      args.shrink_to_fit();
+    }
+    stack_size = 0;
+    stack_align = 16;
+    indirect_copy_bytes = 0;
+    max_indirect_align = 16;
+    frame_flags = 0;
+    sse_count = 0;
+    direct.enabled = false;
+    direct.narrow_int_ret = false;
+    direct.needs_gp_zero = false;
+    direct.win64_fp_mask = 0;
+    prepared = false;
+  }
 };
 
 struct CallbackSignature {
@@ -181,6 +200,20 @@ struct CallbackSignature {
   }
 
   [[nodiscard]] constexpr bool IsHostExecutable() const noexcept { return prepared && abi == kHostAbi; }
+  void ResetKeepingCapacity(size_t max_retained_capacity = 64) noexcept {
+    abi = kHostAbi;
+    ret = {};
+    return_kind = CbReturnKind::kVoid;
+    return_type = TypeKind::kVoid;
+    args.clear();
+    if (args.capacity() > max_retained_capacity) {
+      args.shrink_to_fit();
+    }
+    scratch_bytes = 0;
+    max_scratch_align = 16;
+    sequential_gp_args = false;
+    prepared = false;
+  }
 };
 
 enum class ClassifyStatus : uint8_t {
@@ -254,6 +287,30 @@ enum class ClassifyStatus : uint8_t {
                                     std::span<const TypeDesc> args,
                                     CallbackSignature& out,
                                     AbiKind abi = kHostAbi);
+
+// Lightweight ABI summary of a single aggregate (struct, union, or array) derived
+// from the same classification rules as ClassifyCall / ClassifyCallback.
+enum class AggregateAbiClass : uint8_t {
+  kInvalid,     // Empty, non-aggregate, or invalid descriptor for the target ABI
+  kMemory,      // Passed/returned in memory or by indirect pointer
+  kSmallGp,     // <= 16B integer/GP register aggregate
+  kSysvMixed,   // SysV x86-64 <= 16B aggregate with SSE or NO_CLASS eightbytes
+  kAArch64Hfa,  // AArch64 HFA: hfa_count (1..4) elements of hfa_elem_size (4, 8, 16)
+};
+
+struct AggregateSummary {
+  AggregateAbiClass abi_class = AggregateAbiClass::kInvalid;
+  size_t size = 0;
+  size_t align = 1;
+  EightbyteMode eb0 = EightbyteMode::kNone;
+  EightbyteMode eb1 = EightbyteMode::kNone;
+  uint8_t hfa_count = 0;
+  uint8_t hfa_elem_size = 0;
+  bool is_union = false;
+  bool memory_class = false;
+};
+
+[[nodiscard]] AggregateSummary SummarizeAggregate(TypeDesc desc, AbiKind abi = kHostAbi);
 
 namespace detail {
 

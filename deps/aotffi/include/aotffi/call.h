@@ -302,6 +302,22 @@ AOTFFI_NOINLINE inline void ExecuteCallLargeScratch(const CallSignature& sig,
   errors.Capture();
 }
 
+inline constexpr size_t kInlineCallScratchBytes = 1024;
+
+struct CallScratchRequirement {
+  size_t bytes = 0;
+  size_t alignment = 16;
+};
+
+[[nodiscard]] inline CallScratchRequirement GetCallScratchRequirement(const CallSignature& sig,
+                                                                      const void* ret = nullptr) noexcept {
+  const size_t total = detail::CallScratchSize(sig, ret);
+  if (total == 0) {
+    return {.bytes = 0, .alignment = 16};
+  }
+  return {.bytes = total, .alignment = std::max<size_t>(sig.max_indirect_align, 16)};
+}
+
 inline void ExecuteCall(const CallSignature& sig, void* fn, void* ret, void** args) {
   if (!sig.IsHostExecutable()) [[unlikely]] {
     throw std::logic_error("CallSignature is not prepared for the host ABI");
@@ -324,15 +340,55 @@ inline void ExecuteCall(const CallSignature& sig, void* fn, void* ret, void** ar
     std::memset(frame.ret_fp[0], 0, 16);
   }
 
-  static constexpr size_t kInlineScratchBytes = 1024;
   const size_t total_scratch = detail::CallScratchSize(sig, ret);
-  if (total_scratch > kInlineScratchBytes) [[unlikely]] {
+  if (total_scratch > kInlineCallScratchBytes) [[unlikely]] {
     ExecuteCallLargeScratch(sig, frame, fn, ret, args);
     return;
   }
 
-  alignas(16) uint8_t inline_scratch[kInlineScratchBytes];
+  alignas(16) uint8_t inline_scratch[kInlineCallScratchBytes];
   detail::CallWithScratch(sig, frame, fn, ret, args, inline_scratch);
+}
+
+// Caller-supplied scratch overload for large/over-aligned calls (> kInlineCallScratchBytes).
+// Precondition: `scratch` must satisfy `GetCallScratchRequirement(sig, ret)` and must not
+// overlap `ret` or any argument storage referenced by `args`.
+AOTFFI_NOINLINE inline void ExecuteCall(const CallSignature& sig,
+                                        void* fn,
+                                        void* ret,
+                                        void** args,
+                                        std::span<uint8_t> scratch) {
+  if (!sig.IsHostExecutable()) [[unlikely]] {
+    throw std::logic_error("CallSignature is not prepared for the host ABI");
+  }
+  if (fn == nullptr) [[unlikely]] {
+    throw std::invalid_argument("Target function pointer is null");
+  }
+  const CallScratchRequirement req = GetCallScratchRequirement(sig, ret);
+  uint8_t* aligned_base = nullptr;
+  if (req.bytes > 0) {
+    void* p = scratch.data();
+    size_t space = scratch.size();
+    if (p == nullptr || !std::align(req.alignment, req.bytes, p, space)) [[unlikely]] {
+      throw std::invalid_argument("Caller scratch buffer is too small or insufficiently aligned");
+    }
+    aligned_base = static_cast<uint8_t*>(p);
+  }
+  CallFrame frame;
+  std::memset(frame.gp, 0, sizeof(frame.gp));
+  if ((sig.frame_flags & kFlagUseFp) != 0) {
+    std::memset(frame.fp, 0, sizeof(frame.fp));
+  }
+  frame.stack_data = nullptr;
+  frame.stack_size = 0;
+  frame.stack_align = sig.stack_align;
+  frame.indirect_ret = 0;
+  frame.flags = sig.frame_flags;
+  frame.sse_count = sig.sse_count;
+  if ((sig.frame_flags & kFlagRetX87) != 0) [[unlikely]] {
+    std::memset(frame.ret_fp[0], 0, 16);
+  }
+  detail::CallWithScratch(sig, frame, fn, ret, args, {aligned_base, req.bytes});
 }
 
 AOTFFI_ALWAYS_INLINE void InitDirectFrame(const CallSignature& sig, DirectCallFrame& df) noexcept {

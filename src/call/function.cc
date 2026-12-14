@@ -1,3 +1,5 @@
+#include <aotffi/format.h>
+
 #include "addon.h"
 #include "call/function_marshal.h"
 #include "types/array.h"
@@ -116,6 +118,7 @@ Napi::Function FFIFunction::GetClass(Napi::Env env) {
                        InstanceMethod("_setEntryDefer", &FFIFunction::SetEntryDefer),
                        InstanceMethod("_cloneAtAddress", &FFIFunction::CloneAtAddress),
                        InstanceMethod("_installFastAsync", &FFIFunction::InstallFastAsync),
+                       InstanceMethod("_inspectPlan", &FFIFunction::InspectPlan),
                        InstanceMethod("_setStructExtras", &FFIFunction::SetStructExtras),
                        InstanceMethod("_registerStructExtras", &FFIFunction::RegisterStructExtras),
                        InstanceMethod("setErrcheck", &FFIFunction::SetErrcheck),
@@ -132,6 +135,27 @@ Napi::Value FFIFunction::GetLastErrorCaptured(const Napi::CallbackInfo& info) {
 
 Napi::Value FFIFunction::GetErrnoCaptured(const Napi::CallbackInfo& info) {
   return Napi::Number::New(info.Env(), last_errno_);
+}
+
+// Diagnostica interna del piano di dispatch idoneo alla firma (fixed,
+// direct_frame o general); chiamate rientranti e asincrone passano comunque da
+// ExecuteCall.
+Napi::Value FFIFunction::InspectPlan(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  Napi::Object out = Napi::Object::New(env);
+  const std::string_view path = native_plan_.prepared ? native_plan_.plan.PathName() : std::string_view{"unprepared"};
+  out.Set("path", Napi::String::New(env, path.data(), path.size()));
+  out.Set("simpleCall", Napi::Boolean::New(env, simple_call_));
+  out.Set("directFrame", Napi::Boolean::New(env, native_plan_.plan.signature.CanDirectFrame()));
+  out.Set("hasFixedInvoker", Napi::Boolean::New(env, native_plan_.plan.fixed != nullptr));
+  out.Set("hasNativeEntry", Napi::Boolean::New(env, !entry_fallback_.IsEmpty()));
+  out.Set("stackSize", Napi::Number::New(env, static_cast<double>(native_plan_.plan.signature.stack_size)));
+  out.Set("indirectCopyBytes",
+          Napi::Number::New(env, static_cast<double>(native_plan_.plan.signature.indirect_copy_bytes)));
+  out.Set("signature", native_plan_.plan.signature.prepared
+                         ? Napi::String::New(env, aotffi::FormatSignature(native_plan_.plan.signature))
+                         : Napi::String::New(env, ""));
+  return out;
 }
 
 Napi::Value FFIFunction::CloneAtAddress(const Napi::CallbackInfo& info) {
@@ -198,6 +222,7 @@ FFIFunction::FFIFunction(const Napi::CallbackInfo& info)
     struct_as_buffer_ = src.struct_as_buffer_;
     scalar_as_buffer_ = src.scalar_as_buffer_;
     has_string_args_ = src.has_string_args_;
+    needs_large_scratch_ = src.needs_large_scratch_;
     if (arg_types_.size() > MAX_INLINE_ARGS) {
       scratch_.arg_storage.resize(arg_types_.size() * ARG_SLOT_SIZE);
       scratch_.arg_values.resize(arg_types_.size());
@@ -376,6 +401,7 @@ bool FFIFunction::PrepareCall(Napi::Env env) {
                                    return_struct_info_->GetAlignment() <= kInlineReturnAlignment
                                : return_type_ != CType::CTYPES_ARRAY && return_type_ != CType::CTYPES_UNION;
   simple_call_ = arg_types_.size() <= kMaxSimpleArgs && simple_return;
+  needs_large_scratch_ = native_plan_.plan.NeedsExternalScratch(&return_type_);
   has_string_args_ = false;
   // c_wchar_p dichiarato: SimpleCall converte le stringhe corte (il resto passa a Call()).
   for (size_t i = 0; i < arg_types_.size(); i++) {
@@ -723,7 +749,7 @@ ExtraCallCache* FFIFunction::AcquireExtraCall(size_t argc,
   ExtraCallCache& entry = *target;
   entry.valid = false;
   entry.prepared = false;
-  entry.plan = {};
+  entry.plan.ResetKeepingCapacity();
   entry.total_args = argc;
   entry.extra_types_overflow.clear();
   entry.extra_structs.assign(extra_structs.begin(), extra_structs.end());
@@ -976,13 +1002,25 @@ Napi::Value FFIFunction::CallArguments(const FunctionArguments& info,
   // ---- Buffer del valore restituito --------------------------------
   SelectReturnPtr(ctx);
 
-  // La cattura degli errori resta sul thread che esegue la chiamata.
+  // La cattura degli errori resta sul thread che esegue la chiamata; prepara lo
+  // scratch > 1 KiB prima di SwapInErrorState per non toccare errno/GetLastError.
+  std::span<uint8_t> call_scratch;
+  if (ctx.plan->NeedsExternalScratch(ctx.return_ptr)) [[unlikely]] {
+    call_scratch = ctx.plan->PrepareScratchSlow(ctx.return_ptr, ctx.scratch->call_scratch);
+  }
   const uint64_t epoch = CallbackEpoch();
   const CTypesAddon::ScopelessCallbacks scopeless(addon_);
   ForeignFault fault;
   const SavedErrorState saved_errors = SwapInErrorState();
-  InvokeForeign(fault, [&] { ctx.plan->Invoke(fn_ptr_, ctx.return_ptr, ctx.arg_values); });
+  if (!call_scratch.empty()) [[unlikely]] {
+    InvokeForeign(fault, [&] { ctx.plan->InvokeWithScratch(fn_ptr_, ctx.return_ptr, ctx.arg_values, call_scratch); });
+  } else {
+    InvokeForeign(fault, [&] { ctx.plan->Invoke(fn_ptr_, ctx.return_ptr, ctx.arg_values); });
+  }
   CaptureErrorState(saved_errors);
+  if (!call_scratch.empty()) [[unlikely]] {
+    ctx.scratch->TrimCallScratch();
+  }
   ThrowIfForeignFault(env, fault);
   if (CallbackEpoch() != epoch) [[unlikely]] {
     ThrowIfArgumentDetached(info, [&](size_t i) {

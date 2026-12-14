@@ -312,17 +312,35 @@ napi_value FFIFunction::FastEntry(napi_env env, napi_callback_info info) noexcep
         }
       }
       // Nessun argomento da convertire in JS (chiamata rientrante) e nessun
-      // oggetto tra gli argomenti non ancora esaminati: il percorso nativo
-      // generale, come dal wrapper.
+      // argomento che richieda il wrapper JS (oggetti, o valori non stringa/
+      // nullish per c_char_p / c_wchar_p): il percorso nativo generale.
       if (!needs_js) {
         const Napi::CallbackInfo call(env, info);
-        if (!HasObjectArgument(call)) {
+        if (!self->NeedsEntryFallback(call)) {
           return self->CallFromInfo(call);
         }
       }
     }
     return self->CallEntryFallback(env, info);
   });
+}
+
+bool FFIFunction::NeedsEntryFallback(const Napi::CallbackInfo& info) const {
+  const size_t argc = info.Length();
+  const size_t declared = arg_types_.size();
+  for (size_t i = 0; i < argc; i++) {
+    const Napi::Value val = info[i];
+    const napi_valuetype kind = val.Type();
+    if (kind == napi_object || kind == napi_function) {
+      return true;
+    }
+    if (i < declared && (arg_types_[i] == CType::CTYPES_STRING || arg_types_[i] == CType::CTYPES_WSTRING)) {
+      if (kind != napi_string && kind != napi_null && kind != napi_undefined) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 // Il wrapper JS con this e argomenti della chiamata.
@@ -350,10 +368,6 @@ napi_value FFIFunction::CallEntryFallback(napi_env env, napi_callback_info info)
 Napi::Value FFIFunction::MakeEntry(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (!simple_call_ || info.Length() < 1 || !info[0].IsFunction()) {
-    return env.Undefined();
-  }
-  // c_wchar_p: solo il wrapper JS converte i suoi argomenti (vedi SimpleCall).
-  if (std::ranges::find(arg_types_, CType::CTYPES_WSTRING) != arg_types_.end()) {
     return env.Undefined();
   }
   const Napi::Function fallback = info[0].As<Napi::Function>();
@@ -429,27 +443,112 @@ void FFIFunction::InstallFastCall(Napi::Env env) {
   }
 }
 
-// c_wchar_p di SimpleCall: la stringa come wchar_t terminato nel buffer
-// inline da `string_offset` (allineato), convertita come Call() (Utf16ToWide,
-// senza controllare i NUL interni, che il wrapper JS lascia passare per un
-// argomento dichiarato); null e undefined sono NULL. false, senza effetti,
-// per il resto: memoria, indirizzi e stringhe che non ci stanno vanno a Call().
-CTYPES_NOINLINE bool FFIFunction::InlineWideArgument(const Napi::Value& val, uint8_t* slot, size_t& string_offset) {
-  const size_t offset = (string_offset + alignof(wchar_t) - 1) & ~(alignof(wchar_t) - 1);
-  const size_t capacity = offset < kInlineStringBufferSize ? (kInlineStringBufferSize - offset) / sizeof(wchar_t) : 0;
-  // Le unità UTF-16 sono almeno quanti i wchar_t che ne derivano.
-  std::array<char16_t, kInlineStringBufferSize / sizeof(wchar_t)> units;
-  bool is_string = false;
-  if (const std::optional<size_t> copied =
-        napi_fast::TryCopyUtf16IfString(val, std::span(units).first(capacity), is_string)) {
-    wchar_t* const dest = reinterpret_cast<wchar_t*>(inline_strings_.data() + offset);
-    const size_t written = Utf16ToWide(std::u16string_view(units.data(), *copied), std::span(dest, capacity));
-    string_offset = offset + (written + 1) * sizeof(wchar_t);
-    StoreArgument(slot, static_cast<void*>(dest));
+CTYPES_NOINLINE bool FFIFunction::CopyWideToScratch(const Napi::Value& val,
+                                                    size_t arg_index,
+                                                    uint8_t* slot,
+                                                    size_t& heap_offset,
+                                                    uint32_t& long_strings) {
+  if (heap_offset == 0) {
+    scratch_.Reset();
+  }
+  const std::optional<size_t> utf16_len = napi_fast::Utf16LengthIfString(val);
+  if (!utf16_len) {
+    return false;
+  }
+  const size_t aligned = (heap_offset + alignof(wchar_t) - 1) & ~(alignof(wchar_t) - 1);
+  constexpr size_t kPerUnitBytes =
+    sizeof(wchar_t) == sizeof(char16_t) ? sizeof(wchar_t) : sizeof(wchar_t) + sizeof(char16_t);
+  if (*utf16_len >= (std::numeric_limits<size_t>::max() - aligned) / kPerUnitBytes) [[unlikely]] {
+    return false;
+  }
+  const size_t wide_bytes = (*utf16_len + 1) * sizeof(wchar_t);
+  std::vector<char>& buffer = scratch_.strings;
+  if constexpr (sizeof(wchar_t) == sizeof(char16_t)) {
+    const size_t needed = aligned + wide_bytes;
+    if (buffer.size() < needed) {
+      buffer.reserve(needed);
+      buffer.resize(needed);
+    }
+    auto* const dest = reinterpret_cast<char16_t*>(buffer.data() + aligned);
+    const size_t copied = napi_fast::CopyUtf16Exact(val.As<Napi::String>(), std::span(dest, *utf16_len + 1));
+    static_assert(sizeof(aligned) == sizeof(void*));
+    if ((copied + 1) * sizeof(wchar_t) <= kInlineStringBufferSize) {
+      long_string_hints_ &= ~(1u << arg_index);
+    } else {
+      long_string_hints_ |= 1u << arg_index;
+    }
+    memcpy(slot, &aligned, sizeof(aligned));
+    long_strings |= 1u << arg_index;
+    heap_offset = aligned + (copied + 1) * sizeof(wchar_t);
+    return true;
+  } else {
+    const size_t units_offset = aligned + wide_bytes;
+    const size_t needed = units_offset + (*utf16_len + 1) * sizeof(char16_t);
+    if (buffer.size() < needed) {
+      buffer.reserve(needed);
+      buffer.resize(needed);
+    }
+    auto* const units = reinterpret_cast<char16_t*>(buffer.data() + units_offset);
+    const size_t copied = napi_fast::CopyUtf16Exact(val.As<Napi::String>(), std::span(units, *utf16_len + 1));
+    auto* const dest = reinterpret_cast<wchar_t*>(buffer.data() + aligned);
+    const size_t written = Utf16ToWide(std::u16string_view(units, copied), std::span(dest, *utf16_len + 1));
+    static_assert(sizeof(aligned) == sizeof(void*));
+    if ((copied + 1) * sizeof(wchar_t) <= kInlineStringBufferSize) {
+      long_string_hints_ &= ~(1u << arg_index);
+    } else {
+      long_string_hints_ |= 1u << arg_index;
+    }
+    memcpy(slot, &aligned, sizeof(aligned));
+    long_strings |= 1u << arg_index;
+    heap_offset = aligned + (written + 1) * sizeof(wchar_t);
     return true;
   }
+}
+
+// c_wchar_p di SimpleCall: stringa corta in inline_strings_ o stringa lunga in
+// scratch_.strings (senza rientro nel wrapper JS); null e undefined sono NULL.
+// false, senza effetti, per oggetti/Buffer/numeri che vanno al wrapper JS / Call().
+CTYPES_NOINLINE bool FFIFunction::InlineWideArgument(const Napi::Value& val,
+                                                     size_t arg_index,
+                                                     uint8_t* slot,
+                                                     size_t& string_offset,
+                                                     size_t& heap_offset,
+                                                     uint32_t& long_strings) {
+  if ((long_string_hints_ & (1u << arg_index)) != 0) {
+    if (CopyWideToScratch(val, arg_index, slot, heap_offset, long_strings)) {
+      return true;
+    }
+    const napi_valuetype kind = val.Type();
+    if (kind != napi_null && kind != napi_undefined) {
+      return false;
+    }
+    StoreArgument(slot, static_cast<void*>(nullptr));
+    return true;
+  }
+  const size_t offset = (string_offset + alignof(wchar_t) - 1) & ~(alignof(wchar_t) - 1);
+  const size_t capacity = offset < kInlineStringBufferSize ? (kInlineStringBufferSize - offset) / sizeof(wchar_t) : 0;
+  wchar_t* const dest = reinterpret_cast<wchar_t*>(inline_strings_.data() + offset);
+  bool is_string = false;
+  if constexpr (sizeof(wchar_t) == sizeof(char16_t)) {
+    if (const std::optional<size_t> copied =
+          napi_fast::TryCopyUtf16IfString(val, std::span(reinterpret_cast<char16_t*>(dest), capacity), is_string)) {
+      string_offset = offset + (*copied + 1) * sizeof(wchar_t);
+      StoreArgument(slot, static_cast<void*>(dest));
+      return true;
+    }
+  } else {
+    // Le unità UTF-16 sono almeno quanti i wchar_t che ne derivano.
+    std::array<char16_t, kInlineStringBufferSize / sizeof(wchar_t)> units;
+    if (const std::optional<size_t> copied =
+          napi_fast::TryCopyUtf16IfString(val, std::span(units).first(capacity), is_string)) {
+      const size_t written = Utf16ToWide(std::u16string_view(units.data(), *copied), std::span(dest, capacity));
+      string_offset = offset + (written + 1) * sizeof(wchar_t);
+      StoreArgument(slot, static_cast<void*>(dest));
+      return true;
+    }
+  }
   if (is_string) {
-    return false;
+    return CopyWideToScratch(val, arg_index, slot, heap_offset, long_strings);
   }
   const napi_valuetype kind = val.Type();
   if (kind != napi_null && kind != napi_undefined) {
@@ -866,17 +965,13 @@ bool FFIFunction::SimpleCall(const Args& info,
         // quindi staccare la vista durante un callback non la invalida.
         continue;
       }
-      // c_wchar_p: una stringa corta nel buffer inline, null e undefined; il
-      // resto passa a Call(). La funzione d'ingresso lascia la conversione al JS.
+      // c_wchar_p: stringa corta in inline_strings_ o lunga in scratch_.strings;
+      // null e undefined sono NULL; oggetti/Buffer/numeri tornano al wrapper JS / Call().
       if (type == CType::CTYPES_WSTRING) [[unlikely]] {
-        if constexpr (Entry) {
-          return defer();
-        } else {
-          if (!InlineWideArgument(val, slot, string_offset)) {
-            return false;
-          }
-          continue;
+        if (!InlineWideArgument(val, i, slot, string_offset, heap_offset, long_strings)) {
+          return Entry ? defer() : false;
         }
+        continue;
       }
       // Puntatori e stringhe con il minimo di chiamate a V8 (napi_typeof è
       // una sequenza di test, e per gli oggetti tra i più lenti): per
@@ -1016,6 +1111,12 @@ bool FFIFunction::SimpleCall(const Args& info,
   // Valore restituito: primitivo, o i byte di una struct fino a kMaxSimpleStructReturn.
   alignas(kInlineReturnAlignment) std::array<std::byte, kMaxSimpleStructReturn> return_storage{};
   void* const return_value = return_storage.data();
+  std::span<uint8_t> call_scratch;
+  if (needs_large_scratch_ || (cache_entry != nullptr && cache_entry->plan.NeedsExternalScratch(return_value)))
+    [[unlikely]] {
+    const abi::CallPlan& plan = cache_entry != nullptr ? cache_entry->plan : native_plan_.plan;
+    call_scratch = plan.PrepareScratchSlow(return_value, scratch_.call_scratch);
+  }
   const uint64_t epoch = CallbackEpoch();
   const CTypesAddon::ScopelessCallbacks scopeless(addon_);
   const SavedErrorState saved_errors = SwapInErrorState();
@@ -1033,6 +1134,9 @@ bool FFIFunction::SimpleCall(const Args& info,
         memcpy(cache_entry->plan.signature.DirectAt(df, i), values[i], sizeof(uint64_t));
       }
       aotffi::InvokeDirectFrame(cache_entry->plan.signature, df, fn_ptr_, return_value);
+    } else if (!call_scratch.empty()) [[unlikely]] {
+      const abi::CallPlan& plan = cache_entry != nullptr ? cache_entry->plan : native_plan_.plan;
+      plan.InvokeWithScratch(fn_ptr_, return_value, values.data(), call_scratch);
     } else if (cache_entry != nullptr) {
       cache_entry->plan.Invoke(fn_ptr_, return_value, values.data());
     } else {
@@ -1040,6 +1144,9 @@ bool FFIFunction::SimpleCall(const Args& info,
     }
   });
   CaptureErrorState(saved_errors);
+  if (!call_scratch.empty()) [[unlikely]] {
+    scratch_.TrimCallScratch();
+  }
   ThrowIfForeignFault(env, fault);
   if (CallbackEpoch() != epoch && memory_args != 0) [[unlikely]] {
     ThrowIfArgumentDetached(info, memory_args);

@@ -526,7 +526,7 @@ CTYPES_NOINLINE napi_value FFIFunction::CoreDirectEntrySlow(napi_env env, napi_c
       }
       if (!extra_needs_js) {
         const Napi::CallbackInfo call(env, info);
-        if (!HasObjectArgument(call)) {
+        if (!self->NeedsEntryFallback(call)) {
           return self->CallFromInfo(call);
         }
       }

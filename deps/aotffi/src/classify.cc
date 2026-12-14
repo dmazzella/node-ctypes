@@ -818,7 +818,7 @@ ClassifyStatus ClassifyCallStatus(TypeDesc result,
                                   bool is_variadic,
                                   CallSignature& out,
                                   AbiKind abi) {
-  out = {};
+  out.ResetKeepingCapacity();
   if (!IsValidAbiKind(abi)) {
     return ClassifyStatus::kInvalidAbi;
   }
@@ -842,7 +842,17 @@ ClassifyStatus ClassifyCallStatus(TypeDesc result,
   }
   out.abi = abi;
   size_t total_arg_bytes = 0;
+  bool all_simple_args = args.size() <= kMaxDirectFrameArgs;
   for (const TypeDesc& arg : args) {
+    if (arg.struct_info == nullptr && arg.array_info == nullptr && IsSimpleArgumentType(arg.type)) [[likely]] {
+      if (all_simple_args) [[likely]] {
+        total_arg_bytes += 16;
+      } else if (!AddChecked(total_arg_bytes, 16, total_arg_bytes) || total_arg_bytes > kMaxFfiByteTotal) {
+        return ClassifyStatus::kLayoutOverflow;
+      }
+      continue;
+    }
+    all_simple_args = false;
     if (!ValidateDescForFfi(arg, false, abi)) {
       return ClassifyStatus::kInvalidArgumentType;
     }
@@ -857,10 +867,11 @@ ClassifyStatus ClassifyCallStatus(TypeDesc result,
   }
   if (!ClassifyArguments(args, named_args, is_variadic, abi, initial_ngrn, out.args, out.stack_size, out.stack_align,
                          out.indirect_copy_bytes, out.max_indirect_align, out.frame_flags, out.sse_count)) {
+    out.ResetKeepingCapacity();
     return ClassifyStatus::kLayoutOverflow;
   }
 
-  if (abi == kHostAbi && std::endian::native == std::endian::little && args.size() <= kMaxDirectFrameArgs &&
+  if (all_simple_args && abi == kHostAbi && std::endian::native == std::endian::little &&
       result.struct_info == nullptr && result.array_info == nullptr && result.type != TypeKind::kLongDouble &&
       (out.ret.kind == ReturnKind::kVoid || out.ret.kind == ReturnKind::kScalarInt ||
        out.ret.kind == ReturnKind::kScalarFp32 || out.ret.kind == ReturnKind::kScalarFp64) &&
@@ -869,10 +880,6 @@ ClassifyStatus ClassifyCallStatus(TypeDesc result,
     bool gp_zero = false;
     uint8_t fp_mask = 0;
     for (size_t i = 0; i < args.size(); ++i) {
-      if (args[i].struct_info != nullptr || args[i].array_info != nullptr || !IsSimpleArgumentType(args[i].type)) {
-        ok = false;
-        break;
-      }
       const ArgPlacement& op = out.args[i];
       size_t offset = 0;
       switch (op.kind) {
@@ -938,7 +945,7 @@ ClassifyStatus ClassifyCallbackStatus(TypeDesc result,
                                       std::span<const TypeDesc> args,
                                       CallbackSignature& out,
                                       AbiKind abi) {
-  out = {};
+  out.ResetKeepingCapacity();
   if (!IsValidAbiKind(abi)) {
     return ClassifyStatus::kInvalidAbi;
   }
@@ -1005,6 +1012,7 @@ ClassifyStatus ClassifyCallbackStatus(TypeDesc result,
   uint32_t unused_sse = 0;
   if (!ClassifyArguments(args, args.size(), false, abi, initial_ngrn, out.args, unused_stack, unused_stack_align,
                          unused_indirect, unused_indirect_align, unused_flags, unused_sse)) {
+    out.ResetKeepingCapacity();
     return ClassifyStatus::kLayoutOverflow;
   }
 
@@ -1023,6 +1031,7 @@ ClassifyStatus ClassifyCallbackStatus(TypeDesc result,
       max_scratch_align = std::max(max_scratch_align, slot_align);
       scratch = AlignUp(scratch, slot_align);
       if (!AddChecked(scratch, AlignUp(op.size, 16), scratch)) {
+        out.ResetKeepingCapacity();
         return ClassifyStatus::kLayoutOverflow;
       }
     }
@@ -1051,6 +1060,59 @@ bool ClassifyCallback(TypeDesc result, std::span<const TypeDesc> args, CallbackS
 
 bool ClassifyCallback(TypeKind result, std::span<const TypeDesc> args, CallbackSignature& out, AbiKind abi) {
   return ClassifyCallbackStatus(TypeDesc{.type = result}, args, out, abi) == ClassifyStatus::kOk;
+}
+
+AggregateSummary SummarizeAggregate(TypeDesc desc, AbiKind abi) {
+  AggregateSummary out{};
+  if (!IsValidAbiKind(abi) || !IsAggregateDesc(desc) || !ValidateDescForFfi(desc, false, abi)) {
+    return out;
+  }
+  out.size = DescSize(desc, abi);
+  out.align = DescAlignment(desc, abi);
+  out.is_union = (desc.struct_info != nullptr && desc.struct_info->IsUnion());
+  out.memory_class = (desc.struct_info != nullptr && HasNestedMemoryClass(*desc.struct_info)) ||
+                     (desc.array_info != nullptr && HasNestedMemoryClass(*desc.array_info));
+  if (out.size == 0) {
+    return out;
+  }
+  if (abi == AbiKind::kWin64) {
+    out.abi_class = (out.size == 1 || out.size == 2 || out.size == 4 || out.size == 8) ? AggregateAbiClass::kSmallGp
+                                                                                       : AggregateAbiClass::kMemory;
+    return out;
+  }
+  if (abi == AbiKind::kSysV) {
+    const SysvAggregateResult sysv = ClassifySysvAggregate(desc);
+    if (sysv.empty) {
+      return out;
+    }
+    if (sysv.in_memory || sysv.x87_pair) {
+      out.abi_class = AggregateAbiClass::kMemory;
+      return out;
+    }
+    const auto to_mode = [](SysvClass c) noexcept -> EightbyteMode {
+      if (c == SysvClass::kSse) {
+        return EightbyteMode::kSse;
+      }
+      if (c == SysvClass::kInteger) {
+        return EightbyteMode::kGp;
+      }
+      return EightbyteMode::kNone;
+    };
+    out.eb0 = to_mode(sysv.classes[0]);
+    out.eb1 = sysv.num_eightbytes > 1 ? to_mode(sysv.classes[1]) : EightbyteMode::kNone;
+    const bool all_gp = (out.eb0 == EightbyteMode::kGp) && (sysv.num_eightbytes == 1 || out.eb1 == EightbyteMode::kGp);
+    out.abi_class = all_gp ? AggregateAbiClass::kSmallGp : AggregateAbiClass::kSysvMixed;
+    return out;
+  }
+  const HfaInfo hfa = ClassifyAArch64Hfa(desc);
+  if (hfa.valid) {
+    out.abi_class = AggregateAbiClass::kAArch64Hfa;
+    out.hfa_count = hfa.count;
+    out.hfa_elem_size = hfa.elem_size;
+    return out;
+  }
+  out.abi_class = out.size <= 16 ? AggregateAbiClass::kSmallGp : AggregateAbiClass::kMemory;
+  return out;
 }
 
 }  // namespace aotffi

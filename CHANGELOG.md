@@ -5,6 +5,89 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.18.3] - 2026-12-14
+
+`aotffi` runtime optimizations and hardening: wide-string (`c_wchar_p`)
+`DirectCallFrame` and native entry fast paths, reusable external scratch for
+large by-value aggregates (> 1 KiB), `DispatchCallbackHeap` error preservation
+and conditional scratch allocation, signature capacity reuse, shared aggregate
+ABI summaries, and internal dispatch-path diagnostics.
+
+### Performance
+
+- **Wide strings (`c_wchar_p`) on `DirectCallFrame` and native entry**
+  ([`deps/aotffi/include/aotffi/types.h`](./deps/aotffi/include/aotffi/types.h),
+  [`lib/call/arguments/string.js`](./lib/call/arguments/string.js),
+  [`src/runtime/napi_fast.h`](./src/runtime/napi_fast.h),
+  [`src/call/function.h`](./src/call/function.h),
+  [`src/call/function_fast.cc`](./src/call/function_fast.cc),
+  [`FLOWS.md`](./FLOWS.md)): enable `TypeKind::kWString` in
+  `aotffi::IsSimpleArgumentType()`, `_makeEntry`, and `SimpleCall`, with direct
+  UTF-16 copies on Windows (`CopyUtf16Exact`) and reusable scratch storage
+  (`CopyWideToScratch` + `long_string_hints_`) for wide strings exceeding the
+  512-byte inline buffer (**−14% to −37%** per call on `c_wchar_p` paths).
+- **Reusable caller-supplied scratch for large by-value aggregates (> 1 KiB)**
+  ([`deps/aotffi/include/aotffi/call.h`](./deps/aotffi/include/aotffi/call.h),
+  [`src/abi/call_plan.h`](./src/abi/call_plan.h),
+  [`src/call/function.h`](./src/call/function.h),
+  [`src/call/function.cc`](./src/call/function.cc),
+  [`src/call/function_fast.cc`](./src/call/function_fast.cc)): export
+  `kInlineCallScratchBytes`, `GetCallScratchRequirement()`, and 5-argument
+  `ExecuteCall(..., std::span<uint8_t> scratch)` and reuse `CallScratch::call_scratch`
+  (prepared before `SwapInErrorState()` and trimmed above 256 KiB immediately
+  after `CaptureErrorState()`), reducing > 1 KiB aggregate calls by **−10% to −13%**
+  without affecting <= 1 KiB hot paths.
+- **Signature vector capacity reuse and faster scalar classification**
+  ([`deps/aotffi/include/aotffi/classify.h`](./deps/aotffi/include/aotffi/classify.h),
+  [`deps/aotffi/src/classify.cc`](./deps/aotffi/src/classify.cc),
+  [`src/abi/call_plan.h`](./src/abi/call_plan.h),
+  [`src/call/function.cc`](./src/call/function.cc)): add
+  `ResetKeepingCapacity()` (retaining up to 64 slots) to `CallSignature`,
+  `CallbackSignature`, and `CallPlan` for `ExtraCallCache` reuse (**−33% to −39%**
+  on reused classifications) and fast-path simple scalar validation in
+  `ClassifyCallStatus()`.
+
+### Fixed
+
+- **`DispatchCallbackHeap` error preservation and conditional scratch**
+  ([`deps/aotffi/src/callback.cc`](./deps/aotffi/src/callback.cc),
+  [`deps/aotffi/tests/test_callbacks.cc`](./deps/aotffi/tests/test_callbacks.cc)):
+  preserve `errno` / `GetLastError()` across heap-dispatched callback
+  allocations, handler returns/throws, OOM errors, and vector deallocation, and
+  skip allocating `heap_scratch` when `sig.scratch_bytes == 0`.
+- **Reentrant string parameter validation on native entry**
+  ([`src/call/function.h`](./src/call/function.h),
+  [`src/call/function_fast.cc`](./src/call/function_fast.cc),
+  [`src/call/function_fast_scalars.cc`](./src/call/function_fast_scalars.cc),
+  [`src/call/function_marshal.h`](./src/call/function_marshal.h)): replace
+  `HasObjectArgument()` with `FFIFunction::NeedsEntryFallback()` so non-string /
+  non-nullish primitives passed to `c_char_p` or `c_wchar_p` during reentrant
+  callbacks or `errcheck` always defer to the JS wrapper and raise CPython
+  `ArgumentError`.
+
+### Changed
+
+- **Unified aggregate ABI classification**
+  ([`deps/aotffi/include/aotffi/classify.h`](./deps/aotffi/include/aotffi/classify.h),
+  [`deps/aotffi/src/classify.cc`](./deps/aotffi/src/classify.cc),
+  [`src/abi/call_fixed.h`](./src/abi/call_fixed.h),
+  [`deps/aotffi/tests/test_classify.cc`](./deps/aotffi/tests/test_classify.cc)):
+  add `aotffi::SummarizeAggregate()` and replace duplicated AArch64 HFA / SysV
+  eightbyte walkers in `src/abi/call_fixed.h` while preserving exact baseline
+  fixed-invoker eligibility (including nested-union exclusion via `ContainsUnion()`).
+
+### Added
+
+- **Dispatch-path diagnostics and optional native `aotffi` microbenchmarks**
+  ([`src/abi/call_plan.h`](./src/abi/call_plan.h),
+  [`src/call/function.cc`](./src/call/function.cc),
+  [`tests/node_specific/test_dispatch_paths.js`](./tests/node_specific/test_dispatch_paths.js),
+  [`deps/aotffi/CMakeLists.txt`](./deps/aotffi/CMakeLists.txt),
+  [`deps/aotffi/benchmarks/bench_aotffi.cc`](./deps/aotffi/benchmarks/bench_aotffi.cc)):
+  add internal `_inspectPlan()` diagnostics (zero hot-path overhead, public API
+  unchanged) and optional `-DAOTFFI_BUILD_BENCHMARKS=ON` (`OFF` by default)
+  native microbenchmarks.
+
 ## [2.18.2] - 2026-12-13
 
 Checked-call lifetime and `ResultScope` hardening, mirror-mode synchronization
@@ -3715,7 +3798,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.18.2...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.18.3...HEAD
+[2.18.3]: https://github.com/dmazzella/node-ctypes/compare/v2.18.2...v2.18.3
 [2.18.2]: https://github.com/dmazzella/node-ctypes/compare/v2.18.1...v2.18.2
 [2.18.1]: https://github.com/dmazzella/node-ctypes/compare/v2.18.0...v2.18.1
 [2.18.0]: https://github.com/dmazzella/node-ctypes/compare/v2.17.3...v2.18.0

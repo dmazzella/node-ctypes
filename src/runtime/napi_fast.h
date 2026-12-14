@@ -74,6 +74,26 @@ inline constexpr size_t kMaxUtf8CharBytes = 4;
   return copied;
 }
 
+// Lunghezza UTF-16 di una stringa (in unità di codice, senza terminatore):
+// std::nullopt se il valore non è una stringa.
+[[nodiscard]] inline std::optional<size_t> Utf16LengthIfString(const Napi::Value& value) {
+  size_t length = 0;
+  const napi_status status = napi_get_value_string_utf16(value.Env(), value, nullptr, 0, &length);
+  if (status == napi_string_expected) {
+    return std::nullopt;
+  }
+  NAPI_THROW_IF_FAILED(value.Env(), status, std::nullopt);
+  return length;
+}
+
+// Copia una stringa UTF-16 in un buffer già dimensionato (>= length + 1).
+[[nodiscard]] inline size_t CopyUtf16Exact(const Napi::String& str, std::span<char16_t> dst) {
+  size_t copied = 0;
+  const napi_status status = napi_get_value_string_utf16(str.Env(), str, dst.data(), dst.size(), &copied);
+  NAPI_THROW_IF_FAILED(str.Env(), status, 0);
+  return copied;
+}
+
 // Lunghezza UTF-8 di una stringa, senza terminatore, con una sola chiamata:
 // std::nullopt se il valore non è una stringa.
 [[nodiscard]] inline std::optional<size_t> Utf8LengthIfString(const Napi::Value& value) {

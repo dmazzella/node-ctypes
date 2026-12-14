@@ -16,27 +16,46 @@
 #include "c_fixture.h"
 #include "test_runner.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #ifdef AOTFFI_TEST_WRAP_NEW
 namespace {
 thread_local unsigned allocations_until_failure = 0;
-}
+thread_local unsigned wrapped_allocations = 0;
+thread_local int clobber_errno_on_alloc = 0;
+}  // namespace
 
 // Solo in questo eseguibile ELF: il contatore seleziona un'allocazione del thread senza esaurire la memoria.
 extern "C" void* __real__Znwm(size_t size);
 extern "C" void* __wrap__Znwm(size_t size) {
+  ++wrapped_allocations;
   if (allocations_until_failure != 0 && --allocations_until_failure == 0) {
     throw std::bad_alloc{};
   }
-  return __real__Znwm(size);
+  void* const p = __real__Znwm(size);
+  if (clobber_errno_on_alloc != 0) {
+    errno = clobber_errno_on_alloc;
+  }
+  return p;
 }
 extern "C" void* __real__ZnwmSt11align_val_tRKSt9nothrow_t(size_t, std::align_val_t, const std::nothrow_t&) noexcept;
 extern "C" void* __wrap__ZnwmSt11align_val_tRKSt9nothrow_t(size_t size,
                                                            std::align_val_t align,
                                                            const std::nothrow_t& tag) noexcept {
+  ++wrapped_allocations;
   if (allocations_until_failure != 0 && --allocations_until_failure == 0) {
     return nullptr;
   }
-  return __real__ZnwmSt11align_val_tRKSt9nothrow_t(size, align, tag);
+  void* const p = __real__ZnwmSt11align_val_tRKSt9nothrow_t(size, align, tag);
+  if (p != nullptr && clobber_errno_on_alloc != 0) {
+    errno = clobber_errno_on_alloc;
+  }
+  return p;
 }
 #endif
 
@@ -575,13 +594,134 @@ void TestSpilledIndirectArgument() {
   AOTFFI_CHECK(aot_c_drive_spilled_bytes(reinterpret_cast<AotSpilledBytesFn*>(code)) == 33 * (5 + 101) / 2 - 19);
 }
 
+void TestDispatchHeapPreservesErrors() {
+  struct ScopedClobber {
+#ifdef AOTFFI_TEST_WRAP_NEW
+    explicit ScopedClobber(int code) noexcept { clobber_errno_on_alloc = code; }
+    ~ScopedClobber() noexcept { clobber_errno_on_alloc = 0; }
+#else
+    explicit ScopedClobber(int) noexcept {}
+#endif
+  };
+
+  struct State {
+    int seen_errno = 0;
+    int set_errno = 0;
+    bool should_throw = false;
+#ifdef _WIN32
+    DWORD seen_gle = 0;
+    DWORD set_gle = 0;
+#endif
+  };
+
+  const ScopedClobber clobber(EAGAIN);
+
+  // 1. 20 scalar arguments (heap_ptrs only, sig.scratch_bytes == 0)
+  {
+    test::BeginCase("heap-20-scalars-error-preservation");
+    std::array<TypeDesc, 20> args;
+    std::fill_n(args.begin(), 10, TypeDesc{TypeKind::kInt32});
+    std::fill_n(args.begin() + 10, 10, TypeDesc{TypeKind::kDouble});
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback(TypeKind::kInt64, args, sig));
+    AOTFFI_CHECK(sig.scratch_bytes == 0);
+
+    State state;
+    SlotHandle slot;
+    void* code = nullptr;
+    const CallbackHandler handler = [](void* ret, void**, void* raw) {
+      auto* s = static_cast<State*>(raw);
+      s->seen_errno = errno;
+#ifdef _WIN32
+      s->seen_gle = ::GetLastError();
+#endif
+      if (s->should_throw) {
+        throw std::runtime_error("heap-handler-boom");
+      }
+      errno = s->set_errno;
+#ifdef _WIN32
+      ::SetLastError(s->set_gle);
+#endif
+      StoreReturnWord(ret, int64_t{91});
+    };
+    AOTFFI_CHECK(CreateCallbackSlot({.sig = std::move(sig), .handler = handler, .context = &state}, slot, code));
+    auto* fn = reinterpret_cast<AotTwentyArgsFn*>(code);
+
+    // Normal return: handler sees entry EDOM (not EAGAIN) and caller gets ERANGE
+    state = {.seen_errno = 0, .set_errno = ERANGE, .should_throw = false};
+#ifdef _WIN32
+    state.set_gle = 23456u;
+    ::SetLastError(12345u);
+#endif
+    errno = EDOM;
+    AOTFFI_CHECK(aot_c_invoke_cb_20_args(fn, 1) == 91);
+    AOTFFI_CHECK(state.seen_errno == EDOM && errno == ERANGE);
+#ifdef _WIN32
+    AOTFFI_CHECK(state.seen_gle == 12345u && ::GetLastError() == 23456u);
+#endif
+
+    // Exception path: handler sees EDOM, return zeroed, caller recovers EDOM (not EAGAIN)
+    state = {.seen_errno = 0, .set_errno = ERANGE, .should_throw = true};
+#ifdef _WIN32
+    ::SetLastError(12345u);
+#endif
+    errno = EDOM;
+    AOTFFI_CHECK(aot_c_invoke_cb_20_args(fn, 1) == 0);
+    AOTFFI_CHECK(state.seen_errno == EDOM && errno == EDOM);
+#ifdef _WIN32
+    AOTFFI_CHECK(state.seen_gle == 12345u && ::GetLastError() == 12345u);
+#endif
+  }
+
+#ifndef _MSC_VER
+  // 2. Over-aligned 32-byte HFA argument (heap_ptrs + heap_scratch)
+  {
+    test::BeginCase("heap-overaligned32-scratch-error-preservation");
+    StructLayout ov32;
+    ov32.SetMinimumAlignment(32);
+    ov32.AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kDouble, 4));
+    ov32.Finalize();
+
+    const TypeDesc args[] = {TypeDesc::From<int32_t>(), TypeDesc::Struct(ov32)};
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback(TypeKind::kDouble, args, sig));
+    AOTFFI_CHECK(sig.scratch_bytes > 0 && sig.max_scratch_align == 32);
+
+    State state;
+    SlotHandle slot;
+    void* code = nullptr;
+    AOTFFI_CHECK(CreateCallbackSlot({.sig = std::move(sig),
+                                     .handler =
+                                       [](void* ret, void** argv, void* raw) {
+                                         auto* s = static_cast<State*>(raw);
+                                         s->seen_errno = errno;
+                                         AOTFFI_CHECK((reinterpret_cast<uintptr_t>(argv[1]) & 31u) == 0);
+                                         if (s->should_throw) {
+                                           throw std::runtime_error("heap-scratch-boom");
+                                         }
+                                         errno = s->set_errno;
+                                         const double res = 7.5;
+                                         std::memcpy(ret, &res, sizeof(res));
+                                       },
+                                     .context = &state},
+                                    slot, code));
+    auto* fn = reinterpret_cast<double (*)(int32_t, AotTestOverAligned32Hfa)>(code);
+
+    state = {.seen_errno = 0, .set_errno = ERANGE, .should_throw = false};
+    errno = EDOM;
+    AOTFFI_CHECK(aot_c_invoke_cb_overaligned32_hfa(fn, 3, 1.0) == 7.5);
+    AOTFFI_CHECK(state.seen_errno == EDOM && errno == ERANGE);
+
+    state = {.seen_errno = 0, .set_errno = ERANGE, .should_throw = true};
+    errno = EDOM;
+    AOTFFI_CHECK(aot_c_invoke_cb_overaligned32_hfa(fn, 3, 1.0) == 0.0);
+    AOTFFI_CHECK(state.seen_errno == EDOM && errno == EDOM);
+  }
+#endif
+}
+
 #ifdef AOTFFI_TEST_WRAP_NEW
 void TestDispatchAllocationFailure() {
-  std::array<TypeDesc, 20> args;
-  std::fill_n(args.begin(), 10, TypeDesc{TypeKind::kInt32});
-  std::fill_n(args.begin() + 10, 10, TypeDesc{TypeKind::kDouble});
-  CallbackSignature sig;
-  AOTFFI_CHECK(ClassifyCallback(TypeKind::kInt64, args, sig));
   struct State {
     unsigned calls = 0, errors = 0;
   };
@@ -590,29 +730,84 @@ void TestDispatchAllocationFailure() {
     ++static_cast<State*>(ctx)->errors;
     errno = EDOM;
   };
-  for (bool with_hook : {true, false}) {
-    test::BeginCase(with_hook ? "with-error-hook" : "without-error-hook");
-    State state;
-    SlotHandle slot;
-    void* code = nullptr;
-    AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
-    AOTFFI_CHECK(ActivateCallbackSlot(slot, {.sig = sig,
-                                             .handler =
-                                               [](void* ret, void**, void* ctx) {
-                                                 ++static_cast<State*>(ctx)->calls;
-                                                 StoreReturnWord(ret, int64_t{47});
-                                               },
-                                             .context = &state,
-                                             .on_error = with_hook ? hook : nullptr}));
-    auto* fn = reinterpret_cast<AotTwentyArgsFn*>(code);
-    for (unsigned ordinal : {1u, 2u}) {
-      test::SetSample(ordinal);
+
+  // 1. 20 scalar args: sig.scratch_bytes == 0 -> only heap_ptrs allocates (exactly 1 allocation)
+  {
+    std::array<TypeDesc, 20> args;
+    std::fill_n(args.begin(), 10, TypeDesc{TypeKind::kInt32});
+    std::fill_n(args.begin() + 10, 10, TypeDesc{TypeKind::kDouble});
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback(TypeKind::kInt64, args, sig));
+    AOTFFI_CHECK(sig.scratch_bytes == 0);
+
+    for (bool with_hook : {true, false}) {
+      test::BeginCase(with_hook ? "scalars-with-error-hook" : "scalars-without-error-hook");
+      State state;
+      SlotHandle slot;
+      void* code = nullptr;
+      AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
+      AOTFFI_CHECK(ActivateCallbackSlot(slot, {.sig = sig,
+                                               .handler =
+                                                 [](void* ret, void**, void* ctx) {
+                                                   ++static_cast<State*>(ctx)->calls;
+                                                   StoreReturnWord(ret, int64_t{47});
+                                                 },
+                                               .context = &state,
+                                               .on_error = with_hook ? hook : nullptr}));
+      auto* fn = reinterpret_cast<AotTwentyArgsFn*>(code);
       errno = ERANGE;
-      allocations_until_failure = ordinal;
+      allocations_until_failure = 1;
       const auto failed = aot_c_invoke_cb_20_args(fn, 3);
       AOTFFI_CHECK(allocations_until_failure == 0 && errno == ERANGE && failed == 0);
-      AOTFFI_CHECK(state.calls == ordinal - 1 && state.errors == (with_hook ? ordinal : 0));
-      AOTFFI_CHECK(aot_c_invoke_cb_20_args(fn, 3) == 47 && state.calls == ordinal);
+      AOTFFI_CHECK(state.calls == 0 && state.errors == (with_hook ? 1u : 0u));
+
+      wrapped_allocations = 0;
+      AOTFFI_CHECK(aot_c_invoke_cb_20_args(fn, 3) == 47 && state.calls == 1);
+      AOTFFI_CHECK(wrapped_allocations == 1);
+    }
+  }
+
+  // 2. Over-aligned 32-byte HFA: sig.scratch_bytes > 0 -> exercises both heap_ptrs (1) and heap_scratch (2) OOM
+  {
+    StructLayout ov32;
+    ov32.SetMinimumAlignment(32);
+    ov32.AddArrayField(std::make_shared<ArrayLayout>(TypeKind::kDouble, 4));
+    ov32.Finalize();
+
+    const TypeDesc args[] = {TypeDesc::From<int32_t>(), TypeDesc::Struct(ov32)};
+    CallbackSignature sig;
+    AOTFFI_CHECK(ClassifyCallback(TypeKind::kDouble, args, sig));
+    AOTFFI_CHECK(sig.scratch_bytes > 0 && sig.max_scratch_align == 32);
+
+    for (bool with_hook : {true, false}) {
+      test::BeginCase(with_hook ? "scratch-with-error-hook" : "scratch-without-error-hook");
+      State state;
+      SlotHandle slot;
+      void* code = nullptr;
+      AOTFFI_CHECK(AllocateCallbackSlot(slot, code));
+      AOTFFI_CHECK(ActivateCallbackSlot(slot, {.sig = sig,
+                                               .handler =
+                                                 [](void* ret, void** argv, void* ctx) {
+                                                   ++static_cast<State*>(ctx)->calls;
+                                                   AOTFFI_CHECK((reinterpret_cast<uintptr_t>(argv[1]) & 31u) == 0);
+                                                   const double res = 19.25;
+                                                   std::memcpy(ret, &res, sizeof(res));
+                                                 },
+                                               .context = &state,
+                                               .on_error = with_hook ? hook : nullptr}));
+      auto* fn = reinterpret_cast<double (*)(int32_t, AotTestOverAligned32Hfa)>(code);
+      for (unsigned ordinal : {1u, 2u}) {
+        test::SetSample(ordinal);
+        errno = ERANGE;
+        allocations_until_failure = ordinal;
+        const double failed = aot_c_invoke_cb_overaligned32_hfa(fn, 3, 1.5);
+        AOTFFI_CHECK(allocations_until_failure == 0 && errno == ERANGE && failed == 0.0);
+        AOTFFI_CHECK(state.calls == ordinal - 1 && state.errors == (with_hook ? ordinal : 0u));
+
+        wrapped_allocations = 0;
+        AOTFFI_CHECK(aot_c_invoke_cb_overaligned32_hfa(fn, 3, 1.5) == 19.25 && state.calls == ordinal);
+        AOTFFI_CHECK(wrapped_allocations == 2);
+      }
     }
   }
 }
@@ -1004,6 +1199,7 @@ constexpr test::Group groups[] = {
   {"spilled-indirect-argument", TestSpilledIndirectArgument},
   {"pool-stats", TestCallbackPoolStats},
   {"struct-returns", TestCallbackAggregateReturns},
+  {"dispatch-heap-preserves-errors", TestDispatchHeapPreservesErrors},
 #ifdef AOTFFI_TEST_WRAP_NEW
   {"dispatch-allocation-failure", TestDispatchAllocationFailure},
 #endif

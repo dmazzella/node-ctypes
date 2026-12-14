@@ -310,3 +310,8 @@ if(AOTFFI_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
 endif()
+
+option(AOTFFI_BUILD_BENCHMARKS "Build optional native C++ aotffi microbenchmarks" OFF)
+if(AOTFFI_BUILD_BENCHMARKS)
+    add_subdirectory(benchmarks)
+endif()

@@ -106,7 +106,7 @@ void Scalar(const char* name,
   CallSignature call;
   CallbackSignature cb;
   AOTFFI_CHECK(ClassifyCall({kind}, types, 4, false, call));
-  if (kind != K::kWString && kind != K::kLongDouble) {
+  if (kind != K::kLongDouble) {
     AOTFFI_CHECK(call.CanDirectFrame());
   }
   AOTFFI_CHECK(ClassifyCallback(kind, types, cb));

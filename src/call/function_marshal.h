@@ -174,15 +174,6 @@ inline void* PointerArg(const Napi::Value& val, napi_valuetype kind, CType type)
   return kind == napi_object || kind == napi_function;
 }
 
-[[nodiscard]] inline bool HasObjectArgument(const Napi::CallbackInfo& info) {
-  for (size_t i = 0; i < info.Length(); i++) {
-    if (IsObjectLike(info[i])) {
-      return true;
-    }
-  }
-  return false;
-}
-
 enum class NumericKind { Integer, Real };
 
 [[noreturn]] inline void ThrowNotNumeric(const Napi::Value& val, NumericKind kind) {

@@ -298,17 +298,15 @@ AOTFFI_NOINLINE uint32_t DispatchCallbackHeap(const SlotEntry* entry,
                                               size_t zero_bytes,
                                               const uint8_t* agg_buf) noexcept {
   const CallbackSignature& sig = entry->sig;
-  const int saved_errno_on_err = errno;
-#ifdef _WIN32
-  const DWORD saved_gle_on_err = ::GetLastError();
-#endif
+  PreserveSystemErrors errors;
   try {
-    const size_t align_req = std::max<size_t>(sig.max_scratch_align, 16);
     std::vector<void*> heap_ptrs(sig.args.size(), nullptr);
-    std::vector<uint8_t> heap_scratch(sig.scratch_bytes + align_req, 0);
-    void* scratch_cursor = heap_scratch.data();
-    size_t scratch_rem = heap_scratch.size();
+    std::vector<uint8_t> heap_scratch;
+    void* scratch_cursor = nullptr;
+    size_t scratch_rem = 0;
     if (sig.scratch_bytes > 0) {
+      const size_t align_req = std::max<size_t>(sig.max_scratch_align, 16);
+      heap_scratch.assign(sig.scratch_bytes + align_req, 0);
       void* p = heap_scratch.data();
       size_t space = heap_scratch.size();
       scratch_cursor = std::align(align_req, sig.scratch_bytes, p, space);
@@ -316,15 +314,11 @@ AOTFFI_NOINLINE uint32_t DispatchCallbackHeap(const SlotEntry* entry,
     }
     alignas(16) uint64_t dummy_zero = 0;
     FillCallbackArgPointers(sig, frame, heap_ptrs.data(), scratch_cursor, scratch_rem, dummy_zero);
+    errors.Restore();
     InvokeHandlerNoexcept(entry, ret_ptr, zero_bytes, heap_ptrs.data());
+    errors.Capture();
     if (agg_buf != nullptr) [[unlikely]] {
       FinalizeCompositeReturn(sig.ret, frame, agg_buf);
-    }
-
-    {
-      const PreserveSystemErrors saved;
-      auto release_ptrs = std::move(heap_ptrs);
-      auto release_scratch = std::move(heap_scratch);
     }
   } catch (...) {
     ZeroReturnStorage(ret_ptr, zero_bytes);
@@ -332,12 +326,9 @@ AOTFFI_NOINLINE uint32_t DispatchCallbackHeap(const SlotEntry* entry,
       FinalizeCompositeReturn(sig.ret, frame, agg_buf);
     }
     if (entry->on_error != nullptr) {
+      errors.Restore();
       entry->on_error(entry->context, "out of memory");
     }
-#ifdef _WIN32
-    ::SetLastError(saved_gle_on_err);
-#endif
-    errno = saved_errno_on_err;
   }
   return static_cast<uint32_t>(sig.return_kind);
 }

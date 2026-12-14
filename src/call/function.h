@@ -84,6 +84,18 @@ struct CallScratch {
   std::vector<void*> arg_values;
   std::vector<std::vector<uint8_t>> large_args;  // struct/array > ARG_SLOT_SIZE
   std::vector<uint8_t> return_buffer;            // struct/array > sizeof(ReturnValue)
+  std::vector<uint8_t> call_scratch;             // scratch riutilizzabile per chiamate aotffi > 1 KiB
+
+  // Soglia di ritenzione per call_scratch (staging interno di ExecuteCall, mai
+  // referenziato dopo il ritorno): tiene caldi gli aggregati fino a 256 KiB e
+  // rilascia subito i picchi più grandi al termine della chiamata.
+  static constexpr size_t kMaxRetainedCallScratch = 256 * 1024;
+
+  void TrimCallScratch() noexcept {
+    if (call_scratch.capacity() > kMaxRetainedCallScratch) {
+      std::vector<uint8_t>{}.swap(call_scratch);
+    }
+  }
 
   void Reset() {
     // CallContext conta i byte usati; lo storage resta inizializzato per non azzerarlo di nuovo.
@@ -91,6 +103,7 @@ struct CallScratch {
       strings.clear();
       strings.shrink_to_fit();
     }
+    TrimCallScratch();
     string_fixups.clear();
     large_args.clear();
   }
@@ -266,6 +279,9 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   Napi::Value SetEntryDefer(const Napi::CallbackInfo& info);
   Napi::Value CloneAtAddress(const Napi::CallbackInfo& info);
   Napi::Value InstallFastAsync(const Napi::CallbackInfo& info);
+  // Diagnostica interna per test (senza contatori sul percorso caldo): restituisce
+  // la scelta tra invoker fisso, frame diretto e piano generale.
+  Napi::Value InspectPlan(const Napi::CallbackInfo& info);
 
   // ==========================================================================
   // CallContext — mutable state shared tra le fasi di Call().
@@ -448,6 +464,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   template <size_t Count>
   CTYPES_NOINLINE static napi_value MixedEntrySlow(napi_env env, napi_callback_info info) noexcept;
   napi_value CallEntryFallback(napi_env env, napi_callback_info info);
+  [[nodiscard]] bool NeedsEntryFallback(const Napi::CallbackInfo& info) const;
   Napi::Value CallFromInfo(const Napi::CallbackInfo& info, TypedExtras typed = {});
   static Napi::Value FastCheckedCall(const Napi::CallbackInfo& info);
   static napi_value FastCallAsync(napi_env env, napi_callback_info info);
@@ -471,6 +488,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   bool simple_call_ = false;
   bool has_string_args_ = false;
   bool has_explicit_name_ = false;
+  bool needs_large_scratch_ = false;
   // Percorso veloce delle firme semplici; false (senza effetti) se un
   // argomento richiede Call() (per esempio una chiamata rientrante).
   // Entry: dalla funzione d'ingresso, false anche per un oggetto o una
@@ -499,9 +517,21 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   // Copia una stringa lunga in scratch_.strings da heap_offset; std::nullopt
   // se il valore non è una stringa.
   [[nodiscard]] std::optional<size_t> CopyStringToScratch(const Napi::Value& val, size_t heap_offset);
-  // c_wchar_p di SimpleCall in inline_strings_ da string_offset (aggiornato);
-  // false se l'argomento richiede Call().
-  [[nodiscard]] bool InlineWideArgument(const Napi::Value& val, uint8_t* slot, size_t& string_offset);
+  // Copia una stringa wide lunga in scratch_.strings (allineata a wchar_t);
+  // false se il valore non è una stringa.
+  [[nodiscard]] bool CopyWideToScratch(const Napi::Value& val,
+                                       size_t arg_index,
+                                       uint8_t* slot,
+                                       size_t& heap_offset,
+                                       uint32_t& long_strings);
+  // c_wchar_p di SimpleCall in inline_strings_ o scratch_.strings;
+  // false se l'argomento richiede Call() / wrapper JS.
+  [[nodiscard]] bool InlineWideArgument(const Napi::Value& val,
+                                        size_t arg_index,
+                                        uint8_t* slot,
+                                        size_t& string_offset,
+                                        size_t& heap_offset,
+                                        uint32_t& long_strings);
   template <typename Args, bool HasErrcheck = true>
     requires(std::same_as<Args, Napi::CallbackInfo> || std::same_as<Args, FunctionArguments>)
   Napi::Value InvokeCall(const Args& info, const Napi::Function* errcheck, TypedExtras typed = {});
