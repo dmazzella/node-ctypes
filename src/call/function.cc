@@ -870,17 +870,13 @@ Napi::Value FFIFunction::CallArguments(const FunctionArguments& info,
   // Una chiamata rientrante (da un callback durante la chiamata a questa
   // stessa funzione) non può toccare i buffer della chiamata esterna: usa
   // stringhe e scratch propri, sullo stack di questo frame.
-  struct NestedCallState {
-    CallScratch scratch;
-    alignas(16) std::array<char, kInlineStringBufferSize> strings;
-  };
-  std::optional<NestedCallState> nested;
+  std::optional<CallScratch> nested_scratch;
+  alignas(16) std::array<char, kInlineStringBufferSize> nested_strings;
   CallScratch* scratch = &scratch_;
   char* inline_strings = inline_strings_.data();
   if (call_depth_ != 0) [[unlikely]] {
-    NestedCallState& state = nested.emplace();
-    scratch = &state.scratch;
-    inline_strings = state.strings.data();
+    scratch = &nested_scratch.emplace();
+    inline_strings = nested_strings.data();
   }
   const CountScope depth_scope(&call_depth_);
   scratch->Reset();
