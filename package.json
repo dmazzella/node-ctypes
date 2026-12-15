@@ -45,8 +45,8 @@
     "docs:serve": "typedoc && npx serve docs"
   },
   "devDependencies": {
-    "@types/node": "^25.9.9",
-    "cmake-js": "^8.0.0",
+    "@types/node": "^26.6.12",
+    "cmake-js": "^9.0.0",
     "node-addon-api": "^8.9.2",
     "typedoc": "^0.28.20",
     "typescript": "~6.0.3"
