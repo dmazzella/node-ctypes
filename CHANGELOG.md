@@ -5,6 +5,90 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.18.4] - 2026-12-21
+
+Node-API v10 hot-path optimizations, mirror-mode callback snapshot acceleration,
+and aggregate/teardown hardening: `EscapableHandleScope`-free
+`FunctionReference` invocations, Smi fast paths for narrow-integer callbacks,
+single-call `TypedArray`/`Buffer` view extraction, internalized `"_buffer"`
+property lookups, zero-Proxy `Uint8Array` callback snapshots in mirror mode, and
+4-byte LLP64 `c_long`/`c_ulong` & detached-buffer fixes.
+
+### Performance
+
+- **Scope-reusing `FunctionReference` calls (`CallRefInScope`)**
+  ([`src/runtime/napi_fast.h`](./src/runtime/napi_fast.h),
+  [`src/call/function_marshal.cc`](./src/call/function_marshal.cc),
+  [`src/call/function_async.cc`](./src/call/function_async.cc),
+  [`src/callback/callback.cc`](./src/callback/callback.cc)): invoke persistent
+  codecs, `errcheck` hooks, and callback buffer allocators directly within the
+  caller's active `HandleScope` without opening/escaping/closing a redundant
+  `EscapableHandleScope` (**−13.5% to −19.2%** cumulatively with internalized
+  `"_buffer"` lookups on native record marshalling; **−4% to −7%** on aggregate
+  calls and callbacks).
+- **Smi fast paths for narrow-integer (`i8`/`u8`/`i16`/`u16`) callbacks and
+  `CToJS`** ([`src/types/types.cc`](./src/types/types.cc),
+  [`src/callback/callback.cc`](./src/callback/callback.cc)): use
+  `napi_fast::Int32` / `Uint32` instead of `double`-backed `Napi::Number::New`
+  in `CToJS`, inline `CTYPES_INT8..UINT16` and `CTYPES_BOOL` in
+  `SimpleCallbackArgToJS`, and resolve exact integer callback return values in
+  `StoreNumberResult` without crossing translation units (**−3.5% to −8.0%**
+  across `C -> JS` and `JS -> C` scalar callbacks).
+- **Single-call `Buffer` / `TypedArray` extraction and internalized `"_buffer"`
+  property key** ([`src/runtime/napi_fast.h`](./src/runtime/napi_fast.h),
+  [`src/addon.h`](./src/addon.h), [`src/addon.cc`](./src/addon.cc),
+  [`src/call/function_marshal.cc`](./src/call/function_marshal.cc),
+  [`src/types/struct.h`](./src/types/struct.h),
+  [`src/types/struct.cc`](./src/types/struct.cc)): replace multi-call
+  `IsBuffer()` + `As<Napi::Buffer<uint8_t>>()` / `As<Napi::Uint8Array>()` sequences
+  with single-call `napi_get_typedarray_info` helpers (`TryBufferBytes`,
+  `TypedArrayBytes`) and cache an internalized per-environment `"_buffer"` key
+  via `node_api_create_property_key_latin1` (**−39.2%** on `readValue`,
+  **−32.3%** on `writeValue`, **−12% to −16%** on `readCString`, and **−24% to
+  −28%** cumulatively on `StructType` field accessors).
+- **Zero-Proxy `Uint8Array` callback snapshot pool in mirror mode**
+  ([`lib/call/callback/callback.js`](./lib/call/callback/callback.js),
+  [`lib/call/callback/conversions.js`](./lib/call/callback/conversions.js),
+  [`lib/cdata/aggregates/array.js`](./lib/cdata/aggregates/array.js)): enable
+  the native C++ `Uint8Array` snapshot pool, `StructCallbackView`, and
+  `FastArrayView` for functional `struct()`/`union()` callback arguments when
+  `NODE_CTYPES_NO_EXTERNAL_BUFFERS=1` is active (**−45.0% to −48.4%** on
+  mirror-mode aggregate callbacks).
+
+### Fixed
+
+- **4-byte LLP64 `c_long`/`c_ulong` direct reads, callback `union()` view
+  parity, and detached-buffer guards**
+  ([`lib/cdata/scalar-io.js`](./lib/cdata/scalar-io.js),
+  [`lib/cdata/aggregates/wrap.js`](./lib/cdata/aggregates/wrap.js),
+  [`lib/cdata/aggregates/array.js`](./lib/cdata/aggregates/array.js),
+  [`lib/call/arguments/aggregate.js`](./lib/call/arguments/aggregate.js),
+  [`lib/cdata/aggregates/union-factory.js`](./lib/cdata/aggregates/union-factory.js),
+  [`src/types/struct.cc`](./src/types/struct.cc)): return `BigInt` for 4-byte
+  `c_long`/`c_ulong` in `directBytesReader()`, throw `TypeError` when reading
+  from a detached `StructCallbackView`/`FastArrayView` or detached zero-length
+  `StructType` buffer, report dynamic `byteLength` on `FastArrayView`, expose
+  `"UnionInstance"` as `Symbol.toStringTag` on `union()` callback views, allow
+  forwarding `StructCallbackView` instances to `Structure`-typed parameters,
+  unwrap `StructCallbackView` in `union().toObject()`, and define `_buffer` on
+  `StructType.create()` as an own data property (`DefineOwnDataProperty`) immune
+  to `Object.prototype` setters.
+- **Worker termination and closing-environment safety in callbacks and async
+  completions** ([`src/runtime/napi_fast.h`](./src/runtime/napi_fast.h),
+  [`src/callback/callback.cc`](./src/callback/callback.cc),
+  [`src/call/function_async.cc`](./src/call/function_async.cc)): detect
+  `napi_cannot_run_js` directly without re-entering JS error handlers or warning
+  emitters when an environment can no longer execute JavaScript, and guard async
+  `Promise` rejections against mid-hook `worker.terminate()`.
+
+### Changed
+
+- **Node-API target upgraded to `NAPI_VERSION=10`**
+  ([`CMakeLists.txt`](./CMakeLists.txt)): align compile-time Node-API version
+  with the existing `node >= 24.0.0` runtime requirement (Node-API v10 is stable
+  across all Node 24+ and 26+ targets) to use `napi_cannot_run_js` and
+  `node_api_create_property_key_latin1` directly.
+
 ## [2.18.3] - 2026-12-14
 
 `aotffi` runtime optimizations and hardening: wide-string (`c_wchar_p`)
@@ -3798,7 +3882,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.18.3...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.18.4...HEAD
+[2.18.4]: https://github.com/dmazzella/node-ctypes/compare/v2.18.3...v2.18.4
 [2.18.3]: https://github.com/dmazzella/node-ctypes/compare/v2.18.2...v2.18.3
 [2.18.2]: https://github.com/dmazzella/node-ctypes/compare/v2.18.1...v2.18.2
 [2.18.1]: https://github.com/dmazzella/node-ctypes/compare/v2.18.0...v2.18.1
