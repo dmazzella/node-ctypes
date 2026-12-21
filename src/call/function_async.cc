@@ -674,9 +674,15 @@ void FFIFunction::PreparedCall::Complete(Napi::Env env, bool open_scope) {
     if (!cached_handler.IsEmpty()) {
       napi_value raw_out = nullptr;
       const napi_value raw_result = result;
-      if (!napi_fast::CallFunction(env, napi_fast::Undefined(env), cached_handler, 1, &raw_result, raw_out)) {
-        deferred_.Reject(env.IsExceptionPending() ? env.GetAndClearPendingException().Value()
-                                                  : Napi::Error::New(env, "Result handler failed").Value());
+      const napi_status call_status =
+        napi_fast::CallFunctionStatus(env, napi_fast::Undefined(env), cached_handler, 1, &raw_result, raw_out);
+      if (call_status != napi_ok) {
+        const bool pending = env.IsExceptionPending();
+        const Napi::Value err_val = pending ? env.GetAndClearPendingException().Value() : Napi::Value();
+        if (call_status == napi_cannot_run_js || napi_fast::CannotRunJs(env)) {
+          return;
+        }
+        deferred_.Reject(pending ? err_val : Napi::Error::New(env, "Result handler failed").Value());
         return;
       }
       deferred_.Resolve(Napi::Value(env, raw_out));
@@ -687,20 +693,24 @@ void FFIFunction::PreparedCall::Complete(Napi::Env env, bool open_scope) {
     if (!errcheck_ref_.IsEmpty()) {
       try {
         if (result_handler_) {
-          result = errcheck_ref_.Call({result});
+          result = napi_fast::CallRefInScope(env, errcheck_ref_, {result});
         } else {
           Napi::Value args_array = args_ref_.IsEmpty() ? Napi::Array::New(env, 0) : args_ref_.Value();
-          result = errcheck_ref_.Call({result, ffi_function_->Value(), args_array});
+          result = napi_fast::CallRefInScope(env, errcheck_ref_, {result, ffi_function_->Value(), args_array});
         }
       } catch (const Napi::Error& e) {
-        deferred_.Reject(e.Value());
+        if (!napi_fast::CannotRunJs(env)) {
+          deferred_.Reject(e.Value());
+        }
         return;
       }
     }
 
     deferred_.Resolve(result);
   } catch (const Napi::Error& e) {
-    deferred_.Reject(e.Value());
+    if (!napi_fast::CannotRunJs(env)) {
+      deferred_.Reject(e.Value());
+    }
   }
 }
 
@@ -728,12 +738,20 @@ void FFIFunction::CallWorker::OnOK() {
   } catch (const Napi::Error& error) {
     OnError(error);
   } catch (const std::exception& error) {
-    OnError(Napi::Error::New(Env(), error.what()));
+    if (!napi_fast::CannotRunJs(Env())) {
+      OnError(Napi::Error::New(Env(), error.what()));
+    }
   }
 }
 
 void FFIFunction::CallWorker::OnError(const Napi::Error& error) {
-  call_.Reject(error.Value());
+  if (napi_fast::CannotRunJs(Env())) {
+    return;
+  }
+  try {
+    call_.Reject(error.Value());
+  } catch (...) {
+  }
 }
 
 }  // namespace ctypes

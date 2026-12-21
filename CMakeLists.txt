@@ -170,7 +170,7 @@ target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_20)
 # Napi::Error vuoto fuori dal callback e il processo termina (std::terminate).
 target_compile_definitions(
     ${PROJECT_NAME}
-    PRIVATE NAPI_VERSION=9
+    PRIVATE NAPI_VERSION=10
             NAPI_CPP_EXCEPTIONS
             NODE_ADDON_API_CPP_EXCEPTIONS_ALL
             NODE_API_SWALLOW_UNTHROWABLE_EXCEPTIONS)

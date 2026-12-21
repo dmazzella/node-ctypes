@@ -28,6 +28,7 @@ class StructType : public Napi::ObjectWrap<StructType> {
   void EnsureMutable(Napi::Env env) const;
   Napi::Value ReadBuffer(const Napi::Buffer<uint8_t>& buffer);
   std::shared_ptr<StructInfo> struct_info_;
+  const Napi::Reference<Napi::Value>* buffer_key_ = nullptr;
   bool is_union_;
 };
 

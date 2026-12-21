@@ -1,5 +1,7 @@
 #include "types/struct.h"
 
+#include "addon.h"
+#include "runtime/napi_fast.h"
 #include "types/array.h"
 
 namespace ctypes {
@@ -12,6 +14,14 @@ size_t ReadAlignment(Napi::Value alignment) {
     }
   }
   throw Napi::RangeError::New(alignment.Env(), "alignment must be a power of two between 1 and 32768");
+}
+
+Napi::Value ReadStructBytes(Napi::Env env, StructInfo& struct_info, uint8_t* data, size_t length) {
+  if (length < struct_info.GetSize()) {
+    throw Napi::RangeError::New(env, "Buffer too small for struct");
+  }
+  struct_info.Finalize();
+  return struct_info.StructToJS(env, data);
 }
 }  // namespace
 // ============================================================================
@@ -32,6 +42,9 @@ Napi::Function StructType::GetClass(Napi::Env env) {
 
 StructType::StructType(const Napi::CallbackInfo& info) : Napi::ObjectWrap<StructType>(info) {
   info.This().As<Napi::Object>().TypeTag(&kTypeTag);
+  if (const auto* addon = info.Env().GetInstanceData<CTypesAddon>()) {
+    buffer_key_ = &addon->key_buffer;
+  }
 
   // Opzionale: { union: true, alignment: N, memoryClass: true, hasAddressFields: true }
   is_union_ = false;
@@ -139,9 +152,10 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
 
   // Crea oggetto JS con accessor per ogni campo
   Napi::Object obj = Napi::Object::New(env);
+  const Napi::Reference<Napi::Value>* const buffer_key = buffer_key_;
 
-  // Aggiungi campo dati interno (nascosto)
-  obj.Set("_buffer", buffer);
+  // Aggiungi campo dati interno (proprietà propria: non invoca setter su Object.prototype)
+  napi_fast::DefineOwnDataProperty(env, obj, buffer_key, "_buffer", buffer);
 
   // Per ogni campo, aggiungi getter/setter. Il Buffer è letto da `_buffer` a
   // ogni accesso: un Napi::Buffer catturato sarebbe un handle valido solo
@@ -152,17 +166,22 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
     // Memoria del campo nel Buffer `_buffer` dell'istanza: TypeError se non è
     // un Buffer abbastanza grande (anche perché staccato).
     auto field_bytes = [](Napi::Env env, const Napi::Value& value, size_t offset, size_t size) -> uint8_t* {
-      if (!value.IsBuffer()) {
+      uint8_t* data = nullptr;
+      size_t length = 0;
+      if (!napi_fast::TryBufferBytes(value, data, length) || (length == 0 && IsUnusableEmptyMemory(value)) ||
+          offset > length || size > length - offset) {
         throw Napi::TypeError::New(env, "Invalid struct buffer");
       }
-      const auto buffer = value.As<Napi::Buffer<uint8_t>>();
-      if (buffer.Length() < offset + size) {
-        throw Napi::TypeError::New(env, "Invalid struct buffer");
-      }
-      return buffer.Data() + offset;
+      return data + offset;
     };
-    auto field_data = [field_bytes](const Napi::CallbackInfo& info, size_t offset, size_t size) -> uint8_t* {
-      return field_bytes(info.Env(), info.This().As<Napi::Object>().Get("_buffer"), offset, size);
+    auto field_data = [field_bytes, buffer_key](const Napi::CallbackInfo& info, size_t offset,
+                                                size_t size) -> uint8_t* {
+      const Napi::Env env = info.Env();
+      const Napi::Value self = info.This();
+      if (!self.IsObject()) {
+        throw Napi::TypeError::New(env, "Invalid struct instance");
+      }
+      return field_bytes(env, napi_fast::GetProperty(env, self, buffer_key, "_buffer"), offset, size);
     };
 
     // Getter
@@ -182,18 +201,22 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
     // Setter: il valore è convertito in una copia del campo e scritto dopo. La
     // conversione può eseguire JS (getter, valueOf) che stacca il Buffer: il
     // puntatore al campo si rilegge dal Buffer solo a conversione finita.
-    auto setter = [field_bytes, offset = field.offset, size = field.size, type = field.type,
+    auto setter = [field_bytes, buffer_key, offset = field.offset, size = field.size, type = field.type,
                    struct_type = field.struct_type, array_type = field.array_type, name = field.name,
                    overlaps =
                      is_union_ && struct_info_->HasAddressFields()](const Napi::CallbackInfo& info) -> Napi::Value {
       Napi::Env env = info.Env();
+      const Napi::Value self = info.This();
+      if (!self.IsObject()) {
+        throw Napi::TypeError::New(env, "Invalid struct instance");
+      }
       if (info.Length() == 0) {
         return env.Undefined();
       }
       const Napi::Value value = info[0];
       // Un primitivo per un campo scalare si converte senza eseguire JS.
       if (!struct_type && !array_type && !value.IsObject()) {
-        const auto buffer = info.This().As<Napi::Object>().Get("_buffer");
+        const auto buffer = napi_fast::GetProperty(env, self, buffer_key, "_buffer");
         const std::span dest(field_bytes(env, buffer, offset, size), size);
         if (JSToC(value, type, dest) < 0) {
           throw Napi::TypeError::New(env, std::format("Cannot assign field '{}'", name));
@@ -218,15 +241,24 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
                                       : size > kInlineStage  ? heap_stage.data()
                                                              : inline_stage.data(),
                                       size);
-      const Napi::Value buffer = info.This().As<Napi::Object>().Get("_buffer");
-      std::memcpy(target.data(), field_bytes(env, buffer, offset, size), size);
+      const Napi::Value buffer = napi_fast::GetProperty(env, self, buffer_key, "_buffer");
+      uint8_t* const current = field_bytes(env, buffer, offset, size);
+      if (size > 0) {
+        std::memcpy(target.data(), current, size);
+      }
       if (struct_type) {
-        if (value.IsBuffer()) {
-          const auto src = value.As<Napi::Buffer<uint8_t>>();
-          if (src.Length() < size) {
+        uint8_t* src_data = nullptr;
+        size_t src_length = 0;
+        if (napi_fast::TryBufferBytes(value, src_data, src_length)) {
+          if (src_length == 0) {
+            ThrowIfUnusableEmptyMemory(value);
+          }
+          if (src_length < size) {
             throw Napi::RangeError::New(env, std::format("Buffer too small for field '{}'", name));
           }
-          std::memcpy(target.data(), src.Data(), size);
+          if (size > 0) {
+            std::memcpy(target.data(), src_data, size);
+          }
           if (!owned_stage.IsEmpty()) {
             RecordRawWrite(owned_stage, target, value, true);
           }
@@ -245,18 +277,23 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
         throw Napi::TypeError::New(env, std::format("Cannot assign field '{}'", name));
       }
       // Lo stesso oggetto resta un Buffer: basta rileggerne memoria e lunghezza.
-      const auto after = buffer.As<Napi::Buffer<uint8_t>>();
-      if (after.Length() < offset + size) {
+      uint8_t* after_data = nullptr;
+      size_t after_length = 0;
+      if (!napi_fast::TryBufferBytes(buffer, after_data, after_length) ||
+          (after_length == 0 && IsUnusableEmptyMemory(buffer)) || offset > after_length ||
+          size > after_length - offset) {
         throw Napi::TypeError::New(env, "Invalid struct buffer");
       }
-      const std::span dest(after.Data() + offset, size);
-      std::memcpy(dest.data(), target.data(), size);
+      const std::span dest(after_data + offset, size);
+      if (size > 0) {
+        std::memcpy(dest.data(), target.data(), size);
+      }
       if (!owned_stage.IsEmpty()) {
-        RecordRawWrite(after, dest, owned_stage, true);
+        RecordRawWrite(buffer.As<Napi::Buffer<uint8_t>>(), dest, owned_stage, true);
       } else if (IsPointerStorage(type)) {
-        RecordRawWrite(after, dest, value, false);
+        RecordRawWrite(buffer.As<Napi::Buffer<uint8_t>>(), dest, value, false);
       } else if (overlaps) {
-        RecordRawWrite(after, dest, env.Null(), false);
+        RecordRawWrite(buffer.As<Napi::Buffer<uint8_t>>(), dest, env.Null(), false);
       }
       return env.Undefined();
     };
@@ -270,23 +307,23 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
 }
 
 Napi::Value StructType::ReadBuffer(const Napi::Buffer<uint8_t>& buffer) {
-  if (buffer.Length() < struct_info_->GetSize()) {
-    throw Napi::RangeError::New(buffer.Env(), "Buffer too small for struct");
-  }
-  struct_info_->Finalize();
-  return struct_info_->StructToJS(buffer.Env(), buffer.Data());
+  return ReadStructBytes(buffer.Env(), *struct_info_, buffer.Data(), buffer.Length());
 }
 
 Napi::Value StructType::Read(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
+  uint8_t* data = nullptr;
+  size_t length = 0;
 
-  if (info.Length() < 1 || !info[0].IsBuffer()) {
+  if (info.Length() < 1 || !napi_fast::TryBufferBytes(info[0], data, length)) {
     Napi::TypeError::New(env, "Expected a Buffer").ThrowAsJavaScriptException();
     return env.Undefined();
   }
+  if (length == 0) {
+    ThrowIfUnusableEmptyMemory(info[0]);
+  }
 
-  Napi::Buffer<uint8_t> buffer = info[0].As<Napi::Buffer<uint8_t>>();
-  return ReadBuffer(buffer);
+  return ReadStructBytes(env, *struct_info_, data, length);
 }
 
 Napi::Value StructType::ToObject(const Napi::CallbackInfo& info) {
@@ -298,19 +335,25 @@ Napi::Value StructType::ToObject(const Napi::CallbackInfo& info) {
   }
 
   Napi::Value arg = info[0];
+  uint8_t* data = nullptr;
+  size_t length = 0;
 
   // Se è un buffer, convertilo direttamente
-  if (arg.IsBuffer()) {
-    Napi::Buffer<uint8_t> buffer = arg.As<Napi::Buffer<uint8_t>>();
-    return ReadBuffer(buffer);
+  if (napi_fast::TryBufferBytes(arg, data, length)) {
+    if (length == 0) {
+      ThrowIfUnusableEmptyMemory(arg);
+    }
+    return ReadStructBytes(env, *struct_info_, data, length);
   }
 
-  // Se è un oggetto con _buffer, estrai il buffer — single Get()
+  // Se è un oggetto con _buffer, estrai il buffer — single GetProperty()
   if (arg.IsObject()) {
-    Napi::Value bufferVal = arg.As<Napi::Object>().Get("_buffer");
-    if (bufferVal.IsBuffer()) {
-      Napi::Buffer<uint8_t> buffer = bufferVal.As<Napi::Buffer<uint8_t>>();
-      return ReadBuffer(buffer);
+    Napi::Value bufferVal = napi_fast::GetProperty(env, arg, buffer_key_, "_buffer");
+    if (napi_fast::TryBufferBytes(bufferVal, data, length)) {
+      if (length == 0) {
+        ThrowIfUnusableEmptyMemory(bufferVal);
+      }
+      return ReadStructBytes(env, *struct_info_, data, length);
     }
   }
 

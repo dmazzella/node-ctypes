@@ -164,6 +164,74 @@ inline std::atomic<bool> buffer_info_checks_type{true};
   return data;
 }
 
+// Puntatore e lunghezza in byte di un Buffer / Uint8Array (equivalente a
+// value.IsBuffer() + value.As<Napi::Buffer<uint8_t>>(), ma in una sola
+// chiamata napi_get_typedarray_info invece di tre). In Node.js napi_is_buffer
+// verifica v8::Value::IsUint8Array(), quindi coincide con napi_uint8_array.
+[[nodiscard]] inline bool TryBufferBytes(const Napi::Value& value, uint8_t*& data, size_t& length) {
+  if (value.IsEmpty()) [[unlikely]] {
+    return false;
+  }
+  napi_typedarray_type type{};
+  void* raw_data = nullptr;
+  size_t elem_length = 0;
+  const napi_status status =
+    napi_get_typedarray_info(value.Env(), value, &type, &elem_length, &raw_data, nullptr, nullptr);
+  if (status != napi_ok || type != napi_uint8_array) {
+    return false;
+  }
+  data = static_cast<uint8_t*>(raw_data);
+  length = elem_length;
+  return true;
+}
+
+// Puntatore e lunghezza in byte di un TypedArray (equivalente a
+// value.As<Napi::Uint8Array>() senza NODE_ADDON_API_ENABLE_TYPE_CHECK_ON_AS,
+// che costruisce TypedArrayOf<uint8_t> senza restringere _type, ma in una
+// sola chiamata napi_get_typedarray_info invece di due).
+[[nodiscard]] inline bool TypedArrayBytes(const Napi::Value& value, uint8_t*& data, size_t& byte_length) {
+  const Napi::Env env = value.Env();
+  if (value.IsEmpty()) [[unlikely]] {
+    NAPI_THROW(Napi::Error::New(env, "Invalid argument"), false);
+  }
+  napi_typedarray_type type{};
+  void* raw_data = nullptr;
+  size_t elem_length = 0;
+  const napi_status status = napi_get_typedarray_info(env, value, &type, &elem_length, &raw_data, nullptr, nullptr);
+  NAPI_THROW_IF_FAILED(env, status, false);
+  size_t element_size = 0;
+  switch (type) {
+    case napi_int8_array:
+    case napi_uint8_array:
+    case napi_uint8_clamped_array:
+      element_size = 1;
+      break;
+    case napi_int16_array:
+    case napi_uint16_array:
+#ifdef NODE_API_HAS_FLOAT16_ARRAY
+    case napi_float16_array:
+#endif
+      element_size = 2;
+      break;
+    case napi_int32_array:
+    case napi_uint32_array:
+    case napi_float32_array:
+      element_size = 4;
+      break;
+    case napi_float64_array:
+    case napi_bigint64_array:
+    case napi_biguint64_array:
+      element_size = 8;
+      break;
+    default:
+      element_size = 0;
+      break;
+  }
+  data = static_cast<uint8_t*>(raw_data);
+  byte_length = elem_length * element_size;
+  return true;
+}
+
 [[nodiscard]] inline std::optional<size_t> TryCopyUtf8Into(const Napi::String& str, std::span<char> dst) {
   const size_t cap = dst.size();
   if (cap < kMaxUtf8CharBytes + 2) {
@@ -229,6 +297,62 @@ inline std::atomic<bool> buffer_info_checks_type{true};
   return Napi::Value(env, result);
 }
 
+// Chiave di proprietà V8 internalizzata (NAPI_VERSION >= 10): evita la
+// creazione e l'hashing della stringa a ogni napi_get/set_named_property.
+[[nodiscard]] inline Napi::Value PropertyKeyLatin1(Napi::Env env, std::string_view key) {
+  napi_value result = nullptr;
+  const napi_status status = node_api_create_property_key_latin1(env, key.data(), key.size(), &result);
+  NAPI_THROW_IF_FAILED(env, status, Napi::Value());
+  return Napi::Value(env, result);
+}
+
+[[nodiscard]] inline Napi::Value GetProperty(Napi::Env env,
+                                             napi_value object,
+                                             const Napi::Reference<Napi::Value>* key_ref,
+                                             const char* fallback_name) {
+  napi_value key = nullptr;
+  if (key_ref != nullptr && !key_ref->IsEmpty()) [[likely]] {
+    const napi_status ref_status = napi_get_reference_value(env, *key_ref, &key);
+    NAPI_THROW_IF_FAILED(env, ref_status, Napi::Value());
+  }
+  if (key == nullptr) [[unlikely]] {
+    napi_value result = nullptr;
+    const napi_status status = napi_get_named_property(env, object, fallback_name, &result);
+    NAPI_THROW_IF_FAILED(env, status, Napi::Value());
+    return Napi::Value(env, result);
+  }
+  napi_value result = nullptr;
+  const napi_status status = napi_get_property(env, object, key, &result);
+  NAPI_THROW_IF_FAILED(env, status, Napi::Value());
+  return Napi::Value(env, result);
+}
+
+inline void DefineOwnDataProperty(Napi::Env env,
+                                  napi_value object,
+                                  const Napi::Reference<Napi::Value>* key_ref,
+                                  const char* fallback_name,
+                                  napi_value value,
+                                  napi_property_attributes attributes = static_cast<napi_property_attributes>(
+                                    napi_writable | napi_enumerable | napi_configurable)) {
+  napi_value key = nullptr;
+  if (key_ref != nullptr && !key_ref->IsEmpty()) [[likely]] {
+    const napi_status ref_status = napi_get_reference_value(env, *key_ref, &key);
+    NAPI_THROW_IF_FAILED_VOID(env, ref_status);
+  }
+  const napi_property_descriptor desc{
+    .utf8name = key == nullptr ? fallback_name : nullptr,
+    .name = key,
+    .method = nullptr,
+    .getter = nullptr,
+    .setter = nullptr,
+    .value = value,
+    .attributes = attributes,
+    .data = nullptr,
+  };
+  const napi_status status = napi_define_properties(env, object, 1, &desc);
+  NAPI_THROW_IF_FAILED_VOID(env, status);
+}
+
 // Funzione JS con una napi_callback grezza. Napi::Function::New<cb> passa da
 // details::TemplatedCallback, che costruisce un Napi::CallbackInfo (legge
 // anche `this`) dentro il wrapper delle eccezioni: ~13 ns su una chiamata
@@ -257,40 +381,42 @@ inline std::atomic<bool> buffer_info_checks_type{true};
 
 // Chiamata diretta a funzione JS nel percorso caldo dei callback C -> JS:
 // evita try/catch e costruzione di Napi::Error/std::string quando ritorna napi_ok.
+[[nodiscard]] inline napi_status CallFunctionStatus(napi_env env,
+                                                    napi_value recv,
+                                                    napi_value fn,
+                                                    size_t argc,
+                                                    const napi_value* argv,
+                                                    napi_value& result) noexcept {
+  return napi_call_function(env, recv, fn, argc, argc == 0 ? nullptr : argv, &result);
+}
+
 [[nodiscard]] inline bool CallFunction(napi_env env,
                                        napi_value recv,
                                        napi_value fn,
                                        size_t argc,
                                        const napi_value* argv,
                                        napi_value& result) noexcept {
-  return napi_call_function(env, recv, fn, argc, argv, &result) == napi_ok;
+  return CallFunctionStatus(env, recv, fn, argc, argv, result) == napi_ok;
 }
 
-// Thread JS, dopo una napi_call_function fallita senza eccezione pendente:
-// true se l'environment non può più eseguire JavaScript (worker.terminate(),
-// chiusura). Con NAPI_VERSION < 10 N-API non ha napi_cannot_run_js: lo indica
-// una lettura di proprietà (che può eseguire JS, quindi controlla lo stesso
-// stato) fallita senza eccezione pendente.
-[[nodiscard]] inline bool CannotRunJs(napi_env env) noexcept {
+// Thread JS, dopo una chiamata fallita senza eccezione pendente o in
+// OnWorkComplete: true se l'environment non può più eseguire JavaScript
+// (worker.terminate(), chiusura). Con NAPI_VERSION >= 10 il preambolo N-API
+// restituisce direttamente napi_cannot_run_js senza eseguire V8.
+[[nodiscard]] inline bool CannotRunJs(napi_env env, napi_status prior_status = napi_ok) noexcept {
+  if (prior_status == napi_cannot_run_js) {
+    return true;
+  }
   bool pending = false;
   if (napi_is_exception_pending(env, &pending) != napi_ok || pending) {
     return false;
   }
   napi_value global = nullptr;
-  napi_value result = nullptr;
   if (napi_get_global(env, &global) != napi_ok) {
     return true;
   }
-  const napi_status status = napi_get_named_property(env, global, "undefined", &result);
-  if (status == napi_ok) {
-    return false;
-  }
-  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
-    napi_value ignored = nullptr;
-    static_cast<void>(napi_get_and_clear_last_exception(env, &ignored));
-    return false;
-  }
-  return true;
+  napi_value result = nullptr;
+  return napi_get_named_property(env, global, "undefined", &result) == napi_cannot_run_js;
 }
 
 // undefined, o nullptr se Node-API non lo restituisce: una chiamata che lo usa
@@ -543,6 +669,40 @@ template <typename T>
     return RaiseNapiStatusError(env, status);
   }
   return result;
+}
+
+// Invoca un FunctionReference nello HandleScope già attivo del chiamante,
+// evitando napi_open/escape/close_escapable_handle_scope di
+// Napi::FunctionReference::Call(). La semantica di eccezione coincide con
+// Napi::Function::Call (NAPI_THROW / NAPI_THROW_IF_FAILED).
+[[nodiscard]] inline Napi::Value CallRefInScope(Napi::Env env,
+                                                const Napi::FunctionReference& ref,
+                                                napi_value recv,
+                                                size_t argc,
+                                                const napi_value* argv) {
+  if (ref.IsEmpty()) [[unlikely]] {
+    NAPI_THROW(Napi::Error::New(env, "Invalid argument"), Napi::Value());
+  }
+  napi_value fn = nullptr;
+  const napi_status ref_status = napi_get_reference_value(env, ref, &fn);
+  NAPI_THROW_IF_FAILED(env, ref_status, Napi::Value());
+  if (fn == nullptr) [[unlikely]] {
+    NAPI_THROW(Napi::Error::New(env, "Invalid argument"), Napi::Value());
+  }
+  napi_value result = nullptr;
+  const napi_status status = napi_call_function(env, recv, fn, argc, argc == 0 ? nullptr : argv, &result);
+  NAPI_THROW_IF_FAILED(env, status, Napi::Value());
+  return Napi::Value(env, result);
+}
+
+[[nodiscard]] inline Napi::Value CallRefInScope(Napi::Env env,
+                                                const Napi::FunctionReference& ref,
+                                                std::initializer_list<napi_value> args) {
+  return CallRefInScope(env, ref, env.Undefined(), args.size(), args.size() == 0 ? nullptr : args.begin());
+}
+
+[[nodiscard]] inline Napi::Value CallRefInScope(Napi::Env env, const Napi::FunctionReference& ref) {
+  return CallRefInScope(env, ref, env.Undefined(), 0, nullptr);
 }
 
 }  // namespace ctypes::napi_fast

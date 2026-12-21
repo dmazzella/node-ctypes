@@ -47,7 +47,11 @@ bool StoreNumberResult(const Napi::Value& result, CType type, void* destination)
         return true;
       }
     }
-    bits = IntegerBitsFromNumber(result, d);
+    if (int64_t v; TryExactInt(d, v)) [[likely]] {
+      bits = static_cast<uint64_t>(v);
+    } else {
+      bits = IntegerBitsFromDouble(result, d);
+    }
   } else if (prefer_bigint || type == CType::CTYPES_FLOAT || type == CType::CTYPES_DOUBLE ||
              !napi_fast::TryBigIntWord(result, bits)) {
     return false;
@@ -167,6 +171,16 @@ bool StoreJSCallbackResult(const Napi::Value& result, const CallbackBaseData& da
       }
       return napi_fast::PointerBigInt(env, reinterpret_cast<uintptr_t>(ptr));
     }
+    case CType::CTYPES_INT8:
+      return napi_fast::Int32(env, LoadAs<int8_t>(arg));
+    case CType::CTYPES_UINT8:
+      return napi_fast::Uint32(env, LoadAs<uint8_t>(arg));
+    case CType::CTYPES_INT16:
+      return napi_fast::Int32(env, LoadAs<int16_t>(arg));
+    case CType::CTYPES_UINT16:
+      return napi_fast::Uint32(env, LoadAs<uint16_t>(arg));
+    case CType::CTYPES_BOOL:
+      return Napi::Boolean::New(env, LoadAs<uint8_t>(arg) != 0);
     case CType::CTYPES_INT32:
       return napi_fast::Int32(env, LoadAs<int32_t>(arg));
     case CType::CTYPES_UINT32:
@@ -228,7 +242,10 @@ bool StoreJSCallbackResult(const Napi::Value& result, const CallbackBaseData& da
     }
     // Il pool JS allinea a 8 byte; i layout sovra-allineati mantengono l'allocatore nativo.
     if (!allocator.IsEmpty() && (!type.struct_info || type.struct_info->GetAlignment() <= 8)) {
-      const Napi::Value value = allocator.Call({Napi::Number::New(env, static_cast<double>(size))});
+      const napi_value size_arg = size <= UINT32_MAX
+                                    ? static_cast<napi_value>(napi_fast::Uint32(env, static_cast<uint32_t>(size)))
+                                    : static_cast<napi_value>(Napi::Number::New(env, static_cast<double>(size)));
+      const Napi::Value value = napi_fast::CallRefInScope(env, allocator, {size_arg});
       if (!value.IsBuffer()) {
         throw Napi::TypeError::New(env, "Callback buffer allocator must return a Buffer");
       }
@@ -236,7 +253,9 @@ bool StoreJSCallbackResult(const Napi::Value& result, const CallbackBaseData& da
       if (buffer.Length() != size) {
         throw Napi::RangeError::New(env, "Callback buffer allocator returned a buffer of the wrong size");
       }
-      std::memcpy(buffer.Data(), arg, size);
+      if (size > 0) {
+        std::memcpy(buffer.Data(), arg, size);
+      }
       return buffer;
     }
     return Napi::Buffer<uint8_t>::Copy(env, static_cast<const uint8_t*>(arg), size);
@@ -280,6 +299,7 @@ void NotifyCallbackError(Napi::Env env,
 
 // Recupera l'eccezione JS pendente dopo una napi_call_function fallita.
 CTYPES_NOINLINE void HandleCallbackCallFailure(Napi::Env env,
+                                               napi_status call_status,
                                                CallbackBaseData* data,
                                                void* ret,
                                                const char* default_error,
@@ -288,7 +308,10 @@ CTYPES_NOINLINE void HandleCallbackCallFailure(Napi::Env env,
   if (env.IsExceptionPending()) {
     const Napi::Error err = env.GetAndClearPendingException();
     error_msg = err.Message();
-  } else if (data->addon != nullptr && napi_fast::CannotRunJs(env)) {
+  }
+  const bool closing =
+    call_status == napi_cannot_run_js || (error_msg.empty() && napi_fast::CannotRunJs(env, call_status));
+  if (closing && data->addon != nullptr) {
     // worker.terminate() o chiusura: nessun JS potrà più essere eseguito. Le
     // invocazioni successive dei threadSafeCallback dell'environment tornano
     // subito zero invece di attendere ciascuna questo thread (una chiamata
@@ -298,7 +321,11 @@ CTYPES_NOINLINE void HandleCallbackCallFailure(Napi::Env env,
   if (error_msg.empty()) {
     error_msg = default_error;
   }
-  NotifyCallbackError(env, data, error_msg, warning_type);
+  if (closing) {
+    RecordCallbackError(data, error_msg);
+  } else {
+    NotifyCallbackError(env, data, error_msg, warning_type);
+  }
   ZeroCallbackReturn(*data, ret);
 }
 
@@ -469,8 +496,10 @@ void InvokeCallbackOnJsThread(Napi::Env env,
     }
 
     napi_value raw_result = nullptr;
-    if (!napi_fast::CallFunction(env, napi_fast::Undefined(env), fn, nargs, js_args, raw_result)) [[unlikely]] {
-      HandleCallbackCallFailure(env, data, ret, default_error, warning_type);
+    const napi_status call_status =
+      napi_fast::CallFunctionStatus(env, napi_fast::Undefined(env), fn, nargs, js_args, raw_result);
+    if (call_status != napi_ok) [[unlikely]] {
+      HandleCallbackCallFailure(env, call_status, data, ret, default_error, warning_type);
       return;
     }
 

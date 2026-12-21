@@ -73,6 +73,7 @@ CTypesAddon::CTypesAddon(Napi::Env env, Napi::Object exports) {
   errcheck_owners = Napi::Persistent(owners);
   errcheck_owner_set = Napi::Persistent(owners.Get("set").As<Napi::Function>());
   errcheck_owner_delete = Napi::Persistent(owners.Get("delete").As<Napi::Function>());
+  key_buffer = Napi::Persistent(napi_fast::PropertyKeyLatin1(env, "_buffer"));
   {
     const Napi::Object global = env.Global();
     const Napi::Value at = global.Get("Uint8Array").As<Napi::Function>().Get("prototype").As<Napi::Object>().Get("at");
@@ -238,13 +239,19 @@ namespace {
 
 // Puntatore di readValue / writeValue: Buffer, BigInt (senza perdita di
 // precisione) o number. Gli altri valori lanciano TypeError.
-[[nodiscard]] void* ValuePointer(Napi::Env env, const Napi::Value& value) {
-  if (value.IsBuffer()) {
-    const auto buffer = value.As<Napi::Buffer<uint8_t>>();
-    if (buffer.Length() == 0) {
+[[nodiscard]] void* ValuePointer(Napi::Env env,
+                                 const Napi::Value& value,
+                                 std::optional<size_t>* out_buffer_size = nullptr) {
+  uint8_t* data = nullptr;
+  size_t length = 0;
+  if (napi_fast::TryBufferBytes(value, data, length)) {
+    if (length == 0) {
       ThrowIfUnusableEmptyMemory(value);
     }
-    return buffer.Data();
+    if (out_buffer_size != nullptr) {
+      *out_buffer_size = length;
+    }
+    return data;
   }
   if (value.IsBigInt()) {
     bool lossless;
@@ -318,7 +325,8 @@ Napi::Value CTypesAddon::ReadValue(const Napi::CallbackInfo& info) {
     return env.Undefined();
   }
 
-  void* const ptr = ValuePointer(env, info[0]);
+  std::optional<size_t> buffer_size;
+  void* const ptr = ValuePointer(env, info[0], &buffer_size);
 
   // Tipo: solo numeri (valori dell'enum CType)
   if (!info[1].IsNumber()) {
@@ -336,10 +344,9 @@ Napi::Value CTypesAddon::ReadValue(const Napi::CallbackInfo& info) {
   }
 
   // Lettura entro i limiti del Buffer (offset + dimensione senza overflow).
-  if (info[0].IsBuffer()) {
-    size_t buffer_size = info[0].As<Napi::Buffer<uint8_t>>().Length();
+  if (buffer_size) {
     size_t type_size = CTypeSize(ctype);
-    if (!FitsInBuffer(offset, type_size, buffer_size)) {
+    if (!FitsInBuffer(offset, type_size, *buffer_size)) {
       Napi::RangeError::New(env, "Read would exceed buffer bounds").ThrowAsJavaScriptException();
       return env.Undefined();
     }
@@ -357,7 +364,8 @@ Napi::Value CTypesAddon::WriteValue(const Napi::CallbackInfo& info) {
     return env.Undefined();
   }
 
-  void* const ptr = ValuePointer(env, info[0]);
+  std::optional<size_t> buffer_size;
+  void* const ptr = ValuePointer(env, info[0], &buffer_size);
 
   // Tipo: solo numeri (valori dell'enum CType)
   if (!info[1].IsNumber()) {
@@ -378,12 +386,9 @@ Napi::Value CTypesAddon::WriteValue(const Napi::CallbackInfo& info) {
   size_t type_size = CTypeSize(ctype);
 
   // Scrittura entro i limiti del Buffer (offset + dimensione senza overflow).
-  if (info[0].IsBuffer()) {
-    size_t buffer_size = info[0].As<Napi::Buffer<uint8_t>>().Length();
-    if (!FitsInBuffer(offset, type_size, buffer_size)) {
-      Napi::RangeError::New(env, "Write would exceed buffer bounds").ThrowAsJavaScriptException();
-      return env.Undefined();
-    }
+  if (buffer_size && !FitsInBuffer(offset, type_size, *buffer_size)) {
+    Napi::RangeError::New(env, "Write would exceed buffer bounds").ThrowAsJavaScriptException();
+    return env.Undefined();
   }
 
   const std::span<uint8_t> target(static_cast<uint8_t*>(ptr) + offset, type_size);
@@ -446,13 +451,14 @@ namespace {
 [[nodiscard]] bool StringSource(const Napi::Value& value, const uint8_t*& ptr, size_t& limit_bytes) {
   ptr = nullptr;
   limit_bytes = SIZE_MAX;
-  if (value.IsBuffer()) {
-    Napi::Buffer<uint8_t> buf = value.As<Napi::Buffer<uint8_t>>();
-    limit_bytes = buf.Length();
+  uint8_t* data = nullptr;
+  size_t length = 0;
+  if (napi_fast::TryBufferBytes(value, data, length)) {
+    limit_bytes = length;
     if (limit_bytes == 0) {
       ThrowIfUnusableEmptyMemory(value);
     }
-    ptr = buf.Data();
+    ptr = data;
     return true;
   }
   if (value.IsBigInt()) {
@@ -754,13 +760,17 @@ MemoryRange MemoryRangeArguments(const Napi::CallbackInfo& info) {
   if (info.Length() < 4) {
     throw Napi::TypeError::New(env, "readMemory/writeMemory(buf, offset, length, address)");
   }
-  Napi::Uint8Array buf = info[0].As<Napi::Uint8Array>();
+  uint8_t* data = nullptr;
+  size_t byte_length = 0;
+  if (!napi_fast::TypedArrayBytes(info[0], data, byte_length)) {
+    return {};
+  }
   const std::optional<size_t> offset = ByteCount(info[1]);
   const std::optional<size_t> length = ByteCount(info[2]);
   if (!offset || !length) {
     throw Napi::RangeError::New(env, "readMemory/writeMemory: offset and length must be non-negative integers");
   }
-  if (!FitsInBuffer(*offset, *length, buf.ByteLength())) {
+  if (!FitsInBuffer(*offset, *length, byte_length)) {
     throw Napi::RangeError::New(env, "readMemory/writeMemory: range outside the buffer");
   }
   uintptr_t address = 0;
@@ -774,20 +784,24 @@ MemoryRange MemoryRangeArguments(const Napi::CallbackInfo& info) {
   if (address == 0) {
     throw Napi::TypeError::New(env, "readMemory/writeMemory: NULL address");
   }
-  return {buf.Data() + *offset, reinterpret_cast<uint8_t*>(address), *length};
+  return {data + *offset, reinterpret_cast<uint8_t*>(address), *length};
 }
 
 }  // namespace
 
 Napi::Value CTypesAddon::ReadMemory(const Napi::CallbackInfo& info) {
   MemoryRange range = MemoryRangeArguments(info);
-  memmove(range.data, range.address, range.length);
+  if (range.length > 0) {
+    memmove(range.data, range.address, range.length);
+  }
   return info.Env().Undefined();
 }
 
 Napi::Value CTypesAddon::WriteMemory(const Napi::CallbackInfo& info) {
   MemoryRange range = MemoryRangeArguments(info);
-  memmove(range.address, range.data, range.length);
+  if (range.length > 0) {
+    memmove(range.address, range.data, range.length);
+  }
   return info.Env().Undefined();
 }
 

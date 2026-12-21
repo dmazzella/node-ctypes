@@ -608,16 +608,16 @@ Napi::Value CToJS(Napi::Env env, const void* buffer, CType type) {
       return Napi::String::New(env, std::u16string(1, static_cast<char16_t>(LoadAs<uint8_t>(buffer))));
 
     case CType::CTYPES_INT8:
-      return Napi::Number::New(env, LoadAs<int8_t>(buffer));
+      return napi_fast::Int32(env, LoadAs<int8_t>(buffer));
 
     case CType::CTYPES_UINT8:
-      return Napi::Number::New(env, LoadAs<uint8_t>(buffer));
+      return napi_fast::Uint32(env, LoadAs<uint8_t>(buffer));
 
     case CType::CTYPES_INT16:
-      return Napi::Number::New(env, LoadAs<int16_t>(buffer));
+      return napi_fast::Int32(env, LoadAs<int16_t>(buffer));
 
     case CType::CTYPES_UINT16:
-      return Napi::Number::New(env, LoadAs<uint16_t>(buffer));
+      return napi_fast::Uint32(env, LoadAs<uint16_t>(buffer));
 
     case CType::CTYPES_INT32:
       return napi_fast::Int32(env, LoadAs<int32_t>(buffer));

@@ -431,7 +431,7 @@ bool FFIFunction::MarshalNumericGroup(CallContext& ctx, size_t& index) {
   auto storage = codec.storage.Value();
   Napi::Value result;
   try {
-    result = codec.convert.Call(ctx.env.Undefined(), count, args.data());
+    result = napi_fast::CallRefInScope(ctx.env, codec.convert, ctx.env.Undefined(), count, args.data());
   } catch (const Napi::Error&) {
     // Il writer annota l'indice solo in caso di errore: ArgumentErrorFor conserverà la causa originale.
     if (storage.ByteLength() == codec.size + 1) {
@@ -505,7 +505,7 @@ Napi::Value FFIFunction::ConvertReturn(Napi::Env env,
         auto storage = codec.storage.Value();
         if (storage.ByteLength() == codec.size) {
           std::memcpy(storage.Data(), return_data, codec.size);
-          const auto result = codec.convert.Call({});
+          const auto result = napi_fast::CallRefInScope(env, codec.convert);
           if (!result.IsUndefined()) {
             return result;
           }
@@ -573,7 +573,8 @@ void FFIFunction::MarshalStructArg(Napi::Env env,
     memcpy(destination(), bytes->data(), struct_size);
   } else if (val.IsObject()) {
     Napi::Object obj = val.As<Napi::Object>();
-    const Napi::Value buf_prop = obj.Get("_buffer");
+    const Napi::Value buf_prop =
+      napi_fast::GetProperty(env, obj, addon_ != nullptr ? &addon_->key_buffer : nullptr, "_buffer");
     if (const auto own_bytes = buf_prop.IsUndefined() ? std::nullopt : view_bytes(buf_prop)) {
       // I byte sono copiati: la memoria resta viva (i suoi puntatori possono
       // riferirsi ad altra memoria JS) ma non è controllata dopo la chiamata.
@@ -600,7 +601,7 @@ void FFIFunction::MarshalStructArg(Napi::Env env,
           cached.emplace(MakeNumericRecord(env, *struct_info, true));
         }
         if (const auto& codec = *cached) {
-          codec->convert.Call({obj});
+          static_cast<void>(napi_fast::CallRefInScope(env, codec->convert, {obj}));
           auto storage = codec->storage.Value();
           if (storage.ByteLength() != struct_size) {
             throw Napi::TypeError::New(env, "Numeric record storage is detached");

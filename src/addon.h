@@ -52,6 +52,8 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   Napi::FunctionReference shared_array_buffer_ctor;
   Napi::FunctionReference buffer_ctor;
   Napi::FunctionReference buffer_from;
+  // Chiave internalizzata "_buffer" per accessi frequenti in MarshalStructArg e StructType.
+  Napi::Reference<Napi::Value> key_buffer;
 
   // Pool di snapshot per argomenti aggregati nei callback (non riusati, allineati a 8 byte).
   static constexpr size_t kCallbackSnapshotPoolSize = 8192;
