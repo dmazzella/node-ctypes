@@ -23,22 +23,41 @@ struct CallbackBaseData {
     return aotffi::AllocateCallbackSlot(external_slot, code_ptr);
   }
   void ReleaseClosure() noexcept { slot_.reset(); }
-  [[nodiscard]] bool ActivateClosure(aotffi::CallbackHandler handler,
+  [[nodiscard]] bool ActivateClosure(aotffi::NoexceptCallbackHandler handler,
                                      void* context,
-                                     std::shared_ptr<void> strong_owner = {},
-                                     std::weak_ptr<void> weak_owner = {});
+                                     std::shared_ptr<void> strong_owner = {});
   [[nodiscard]] bool ActivateClosureSlot(aotffi::SlotHandle& external_slot,
-                                         aotffi::CallbackHandler handler,
+                                         aotffi::NoexceptCallbackHandler handler,
                                          void* context,
                                          std::shared_ptr<void> strong_owner);
+
+  void ResetSlabRefs() {
+    use_slab_offsets = false;
+    last_notified_slab_data = nullptr;
+    if (!slab_notifier_ref.IsEmpty()) {
+      slab_notifier_ref.Reset();
+    }
+    if (!last_notified_slab_ref.IsEmpty()) {
+      last_notified_slab_ref.Reset();
+    }
+  }
 
   Napi::FunctionReference js_function_ref;
   Napi::FunctionReference object_result_converter_ref;
   Napi::FunctionReference buffer_allocator_ref;
   Napi::FunctionReference error_handler_ref;  // Error handler opzionale
+  Napi::FunctionReference slab_notifier_ref;  // Notifica rotazione ArrayBuffer slab 8 KiB
+  Napi::Reference<Napi::ArrayBuffer> last_notified_slab_ref;
+  const uint8_t* last_notified_slab_data = nullptr;
+  size_t slab_frame_bytes = 0;
   bool use_native_snapshot_pool = false;
-  bool simple_args = false;  // <= 8 argomenti, nessuno struct_info o scalar_buffer
+  bool all_structs_slab_eligible = true;
+  bool has_slab_struct = false;
+  bool can_use_slab_offsets = false;
+  bool use_slab_offsets = false;
+  bool simple_args = false;  // <= 8 argomenti scalari raw, nessuno struct_info o scalar_buffer
   void* code_ptr = nullptr;
+  napi_env raw_env = nullptr;
   CType return_type;
   std::shared_ptr<StructInfo> return_struct;  // non-null solo per ritorni struct/union by-value
   std::vector<TypeSpec> arg_types;            // primitivi o struct per valore
@@ -64,15 +83,16 @@ inline void ZeroCallbackReturn(const CallbackBaseData& data, void* ret) noexcept
 
 // Helper condivisi tra callback.cc e callback_threadsafe.cc.
 Napi::Function PrepareCallbackFunction(const Napi::CallbackInfo& info, CallbackBaseData& data);
-Napi::FunctionReference CallbackBufferAllocator(const Napi::CallbackInfo& info, bool& use_native_pool);
+Napi::FunctionReference CallbackBufferAllocator(const Napi::CallbackInfo& info, CallbackBaseData& data);
+Napi::Value CallbackSetSlabNotifier(const Napi::CallbackInfo& info, CallbackBaseData* data, const char* released_msg);
 void RecordCallbackError(CallbackBaseData* data, std::string message);
-void InvokeCallbackOnJsThread(Napi::Env env,
+void InvokeCallbackOnJsThread(napi_env env,
                               napi_value raw_fn,
                               CallbackBaseData* data,
                               void** args,
                               void* ret,
                               const char* default_error,
-                              const char* warning_type);
+                              const char* warning_type) noexcept;
 
 // ========================================================================
 // Callback - Solo main thread, veloce, zero overhead
@@ -88,8 +108,8 @@ struct CallbackData : CallbackBaseData {
   std::atomic<bool> foreign_calls{false};
 };
 
-void DispatchCallback(CallbackData* data, void* ret, void** args);
-void OrdinaryClosureHandler(void* ret, void** args, void* user_data);
+void DispatchCallback(CallbackData* data, void* ret, void** args) noexcept;
+void OrdinaryClosureHandler(void* ret, void** args, void* user_data) noexcept;
 
 class Callback : public Napi::ObjectWrap<Callback> {
  public:
@@ -102,6 +122,7 @@ class Callback : public Napi::ObjectWrap<Callback> {
   Napi::Value Release(const Napi::CallbackInfo& info);
   Napi::Value SetErrorHandler(const Napi::CallbackInfo& info);
   Napi::Value SetObjectResultConverter(const Napi::CallbackInfo& info);
+  Napi::Value SetSlabNotifier(const Napi::CallbackInfo& info);
   Napi::Value GetLastError(const Napi::CallbackInfo& info);
 
  private:
@@ -196,8 +217,8 @@ struct ThreadSafeCallbackState final : ThreadSafeCallbackData,
   void OnEnvClosing() noexcept override;
 };
 
-void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** args);
-void ThreadSafeClosureHandler(void* ret, void** args, void* user_data);
+void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** args) noexcept;
+void ThreadSafeClosureHandler(void* ret, void** args, void* user_data) noexcept;
 
 class ThreadSafeCallback : public Napi::ObjectWrap<ThreadSafeCallback> {
  public:
@@ -210,6 +231,7 @@ class ThreadSafeCallback : public Napi::ObjectWrap<ThreadSafeCallback> {
   Napi::Value Release(const Napi::CallbackInfo& info);
   Napi::Value SetErrorHandler(const Napi::CallbackInfo& info);
   Napi::Value SetObjectResultConverter(const Napi::CallbackInfo& info);
+  Napi::Value SetSlabNotifier(const Napi::CallbackInfo& info);
   Napi::Value GetLastError(const Napi::CallbackInfo& info);
   Napi::Value Ref(const Napi::CallbackInfo& info);
   Napi::Value Unref(const Napi::CallbackInfo& info);

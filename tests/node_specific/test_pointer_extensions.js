@@ -352,13 +352,12 @@ test("Self-referential POINTER (linked list)", async (t) => {
     assert.strictEqual(a.next.contents.val, 2);
   });
 
-  await t.test("late _fields_ binding with manual cache invalidation", () => {
+  await t.test("late _fields_ binding", () => {
     class Node2 extends ctypes.Structure {}
     Node2._fields_ = [
       ["val", ctypes.c_int32],
       ["next", ctypes.POINTER(Node2)],
     ];
-    Node2._structDef = null;
     const is64 = ctypes.POINTER_SIZE === 8;
     assert.strictEqual(Node2.size, is64 ? 16 : 8);
   });

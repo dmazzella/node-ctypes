@@ -16,87 +16,242 @@ static constexpr size_t kMaxInlineCallbackArgs = 8;
 
 namespace {
 
-// Risultato numerico (interi, float, double, size_t, long) di un callback con
-// una sola lettura del valore JS (number o BigInt), come JSToC; false se non è
-// number/BigInt o il tipo non è numerico (allora JSToC).
-bool StoreNumberResult(const Napi::Value& result, CType type, void* destination) {
-  if (!IsNumericCType(type)) {
-    return false;
-  }
-  uint64_t bits = 0;
-  const bool prefer_bigint = type == CType::CTYPES_INT64 || type == CType::CTYPES_UINT64 ||
-                             type == CType::CTYPES_SIZE_T || type == CType::CTYPES_SSIZE_T ||
-                             type == CType::CTYPES_LONG || type == CType::CTYPES_ULONG;
-  if (prefer_bigint && napi_fast::TryBigIntWord(result, bits)) [[likely]] {
-    // Ritorno intero a 64 bit / long / size_t: BigInt in JS con una sola chiamata N-API.
-  } else if (double d; napi_fast::TryDouble(result, d)) [[likely]] {
-    if (type == CType::CTYPES_DOUBLE) {
-      StoreReturnValue(destination, d);
-      return true;
-    }
-    if (type == CType::CTYPES_FLOAT) {
-      StoreReturnValue(destination, static_cast<float>(d));
-      return true;
-    }
-    if (type == CType::CTYPES_INT32) {
-      if (int32_t v; TryExactInt(d, v)) [[likely]] {
-        StoreReturnValue(destination, v);
-        return true;
-      }
-    } else if (type == CType::CTYPES_UINT32) {
-      if (uint32_t v; TryExactInt(d, v)) [[likely]] {
-        StoreReturnValue(destination, v);
-        return true;
-      }
-    }
-    if (int64_t v; TryExactInt(d, v)) [[likely]] {
-      bits = static_cast<uint64_t>(v);
-    } else {
-      bits = IntegerBitsFromDouble(result, d);
-    }
-  } else if (prefer_bigint || type == CType::CTYPES_FLOAT || type == CType::CTYPES_DOUBLE ||
-             !napi_fast::TryBigIntWord(result, bits)) {
-    return false;
-  }
+[[nodiscard]] constexpr bool IsRawSimpleCallbackArgType(CType type) noexcept {
   switch (type) {
+    case CType::CTYPES_BOOL:
     case CType::CTYPES_INT8:
-      StoreReturnValue(destination, static_cast<int8_t>(bits));
-      break;
     case CType::CTYPES_UINT8:
-      StoreReturnValue(destination, static_cast<uint8_t>(bits));
-      break;
     case CType::CTYPES_INT16:
-      StoreReturnValue(destination, static_cast<int16_t>(bits));
-      break;
     case CType::CTYPES_UINT16:
-      StoreReturnValue(destination, static_cast<uint16_t>(bits));
-      break;
     case CType::CTYPES_INT32:
-      StoreReturnValue(destination, static_cast<int32_t>(static_cast<uint32_t>(bits)));
-      break;
     case CType::CTYPES_UINT32:
-      StoreReturnValue(destination, static_cast<uint32_t>(bits));
-      break;
     case CType::CTYPES_INT64:
-      StoreReturnValue(destination, static_cast<int64_t>(bits));
-      break;
+    case CType::CTYPES_UINT64:
     case CType::CTYPES_SIZE_T:
-      StoreReturnValue(destination, static_cast<size_t>(bits));
-      break;
     case CType::CTYPES_SSIZE_T:
-      StoreReturnValue(destination, static_cast<ssize_t>(bits));
-      break;
     case CType::CTYPES_LONG:
-      StoreReturnValue(destination, static_cast<long>(bits));
-      break;
     case CType::CTYPES_ULONG:
-      StoreReturnValue(destination, static_cast<unsigned long>(bits));
-      break;
+    case CType::CTYPES_FLOAT:
+    case CType::CTYPES_DOUBLE:
+    case CType::CTYPES_POINTER:
+    case CType::CTYPES_STRING:
+      return true;
     default:
-      StoreReturnValue(destination, bits);
-      break;
+      return false;
   }
-  return true;
+}
+
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryRawSimpleCallbackArgToJS(napi_env env,
+                                                                    const void* arg,
+                                                                    CType type,
+                                                                    napi_value& out) noexcept {
+  switch (type) {
+    case CType::CTYPES_INT32:
+      out = napi_fast::RawInt32(env, LoadAs<int32_t>(arg));
+      return out != nullptr;
+    case CType::CTYPES_UINT32:
+      out = napi_fast::RawUint32(env, LoadAs<uint32_t>(arg));
+      return out != nullptr;
+    case CType::CTYPES_DOUBLE:
+      out = napi_fast::RawDouble(env, LoadAs<double>(arg));
+      return out != nullptr;
+    case CType::CTYPES_FLOAT:
+      out = napi_fast::RawDouble(env, static_cast<double>(LoadAs<float>(arg)));
+      return out != nullptr;
+    case CType::CTYPES_POINTER: {
+      void* const ptr = LoadAs<void*>(arg);
+      out = ptr == nullptr ? napi_fast::RawNull(env)
+                           : napi_fast::RawUint64BigInt(env, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)));
+      return out != nullptr;
+    }
+    case CType::CTYPES_INT64:
+      out = napi_fast::RawInt64BigInt(env, LoadAs<int64_t>(arg));
+      return out != nullptr;
+    case CType::CTYPES_UINT64:
+      out = napi_fast::RawUint64BigInt(env, LoadAs<uint64_t>(arg));
+      return out != nullptr;
+    case CType::CTYPES_SIZE_T:
+      out = napi_fast::RawUint64BigInt(env, static_cast<uint64_t>(LoadAs<size_t>(arg)));
+      return out != nullptr;
+    case CType::CTYPES_SSIZE_T:
+      out = napi_fast::RawInt64BigInt(env, static_cast<int64_t>(LoadAs<ssize_t>(arg)));
+      return out != nullptr;
+    case CType::CTYPES_LONG:
+      out = napi_fast::RawInt64BigInt(env, static_cast<int64_t>(LoadAs<long>(arg)));
+      return out != nullptr;
+    case CType::CTYPES_ULONG:
+      out = napi_fast::RawUint64BigInt(env, static_cast<uint64_t>(LoadAs<unsigned long>(arg)));
+      return out != nullptr;
+    case CType::CTYPES_BOOL:
+      out = napi_fast::RawBool(env, LoadAs<uint8_t>(arg) != 0);
+      return out != nullptr;
+    case CType::CTYPES_INT8:
+      out = napi_fast::RawInt32(env, LoadAs<int8_t>(arg));
+      return out != nullptr;
+    case CType::CTYPES_UINT8:
+      out = napi_fast::RawUint32(env, LoadAs<uint8_t>(arg));
+      return out != nullptr;
+    case CType::CTYPES_INT16:
+      out = napi_fast::RawInt32(env, LoadAs<int16_t>(arg));
+      return out != nullptr;
+    case CType::CTYPES_UINT16:
+      out = napi_fast::RawUint32(env, LoadAs<uint16_t>(arg));
+      return out != nullptr;
+    case CType::CTYPES_STRING:
+      out = napi_fast::RawUtf8String(env, LoadAs<const char*>(arg));
+      return out != nullptr;
+    default:
+      return false;
+  }
+}
+
+template <typename IntT>
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryStoreRawNarrowOr32Result(napi_env env,
+                                                                    napi_value raw_result,
+                                                                    void* dst) noexcept {
+  if (double d = 0; napi_fast::TryRawDouble(env, raw_result, d)) [[likely]] {
+    if constexpr (std::same_as<IntT, int32_t> || std::same_as<IntT, uint32_t>) {
+      if (IntT exact = 0; TryExactInt(d, exact)) [[likely]] {
+        StoreReturnValue(dst, exact);
+        return true;
+      }
+    }
+    if (int64_t v64 = 0; TryExactInt(d, v64)) [[likely]] {
+      StoreReturnValue(dst, static_cast<IntT>(static_cast<uint64_t>(v64)));
+      return true;
+    }
+    return false;
+  }
+  if (uint64_t bits = 0; napi_fast::TryRawBigIntWord(env, raw_result, bits)) {
+    StoreReturnValue(dst, static_cast<IntT>(bits));
+    return true;
+  }
+  if (bool b = false; napi_fast::TryRawBool(env, raw_result, b)) {
+    StoreReturnValue(dst, static_cast<IntT>(b ? 1 : 0));
+    return true;
+  }
+  return false;
+}
+
+template <typename WordIntT>
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryStoreRawWideIntResult(napi_env env,
+                                                                 napi_value raw_result,
+                                                                 void* dst) noexcept {
+  if (uint64_t bits = 0; napi_fast::TryRawBigIntWord(env, raw_result, bits)) [[likely]] {
+    StoreReturnValue(dst, static_cast<WordIntT>(bits));
+    return true;
+  }
+  if (double d = 0; napi_fast::TryRawDouble(env, raw_result, d)) {
+    if (int64_t v64 = 0; TryExactInt(d, v64)) [[likely]] {
+      StoreReturnValue(dst, static_cast<WordIntT>(static_cast<uint64_t>(v64)));
+      return true;
+    }
+    return false;
+  }
+  if (bool b = false; napi_fast::TryRawBool(env, raw_result, b)) {
+    StoreReturnValue(dst, static_cast<WordIntT>(b ? 1 : 0));
+    return true;
+  }
+  return false;
+}
+
+// Conversione raw jump-table del ritorno di un callback (senza Napi::Value né EH).
+[[nodiscard]] bool TryStoreRawCallbackResult(napi_env env, napi_value raw_result, CType type, void* dst) noexcept {
+  switch (type) {
+    case CType::CTYPES_VOID:
+      return true;
+    case CType::CTYPES_INT32:
+      return TryStoreRawNarrowOr32Result<int32_t>(env, raw_result, dst);
+    case CType::CTYPES_UINT32:
+      return TryStoreRawNarrowOr32Result<uint32_t>(env, raw_result, dst);
+    case CType::CTYPES_INT8:
+      return TryStoreRawNarrowOr32Result<int8_t>(env, raw_result, dst);
+    case CType::CTYPES_UINT8:
+      return TryStoreRawNarrowOr32Result<uint8_t>(env, raw_result, dst);
+    case CType::CTYPES_INT16:
+      return TryStoreRawNarrowOr32Result<int16_t>(env, raw_result, dst);
+    case CType::CTYPES_UINT16:
+      return TryStoreRawNarrowOr32Result<uint16_t>(env, raw_result, dst);
+    case CType::CTYPES_INT64:
+      return TryStoreRawWideIntResult<int64_t>(env, raw_result, dst);
+    case CType::CTYPES_UINT64:
+      return TryStoreRawWideIntResult<uint64_t>(env, raw_result, dst);
+    case CType::CTYPES_SIZE_T:
+      return TryStoreRawWideIntResult<size_t>(env, raw_result, dst);
+    case CType::CTYPES_SSIZE_T:
+      return TryStoreRawWideIntResult<ssize_t>(env, raw_result, dst);
+    case CType::CTYPES_LONG:
+      return TryStoreRawWideIntResult<long>(env, raw_result, dst);
+    case CType::CTYPES_ULONG:
+      return TryStoreRawWideIntResult<unsigned long>(env, raw_result, dst);
+    case CType::CTYPES_DOUBLE: {
+      if (double d = 0; napi_fast::TryRawDouble(env, raw_result, d)) [[likely]] {
+        StoreReturnValue(dst, d);
+        return true;
+      }
+      if (bool b = false; napi_fast::TryRawBool(env, raw_result, b)) {
+        StoreReturnValue(dst, b ? 1.0 : 0.0);
+        return true;
+      }
+      return false;
+    }
+    case CType::CTYPES_FLOAT: {
+      if (double d = 0; napi_fast::TryRawDouble(env, raw_result, d)) [[likely]] {
+        StoreReturnValue(dst, static_cast<float>(d));
+        return true;
+      }
+      if (bool b = false; napi_fast::TryRawBool(env, raw_result, b)) {
+        StoreReturnValue(dst, b ? 1.0f : 0.0f);
+        return true;
+      }
+      return false;
+    }
+    case CType::CTYPES_BOOL: {
+      if (bool b = false; napi_fast::TryRawBool(env, raw_result, b)) [[likely]] {
+        StoreReturnValue(dst, static_cast<uint8_t>(b ? 1 : 0));
+        return true;
+      }
+      if (double d = 0; napi_fast::TryRawDouble(env, raw_result, d)) {
+        StoreReturnValue(dst, static_cast<uint8_t>((d != 0 || std::isnan(d)) ? 1 : 0));
+        return true;
+      }
+      if (uint64_t u = 0; napi_fast::TryRawBigIntWord(env, raw_result, u) && u != 0) {
+        StoreReturnValue(dst, uint8_t{1});
+        return true;
+      }
+      return false;
+    }
+    case CType::CTYPES_POINTER: {
+      if (uint64_t bits = 0; napi_fast::TryRawBigIntWord(env, raw_result, bits)) [[likely]] {
+        StoreReturnValue(dst, reinterpret_cast<void*>(static_cast<uintptr_t>(bits)));
+        return true;
+      }
+      if (double d = 0; napi_fast::TryRawDouble(env, raw_result, d)) {
+        if (int64_t v64 = 0; TryExactInt(d, v64)) [[likely]] {
+          StoreReturnValue(dst, reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<uint64_t>(v64))));
+          return true;
+        }
+        return false;
+      }
+      napi_valuetype kind = napi_undefined;
+      if (napi_fast::TryRawType(env, raw_result, kind)) {
+        if (kind == napi_null || kind == napi_undefined) {
+          StoreReturnValue(dst, static_cast<void*>(nullptr));
+          return true;
+        }
+        if (kind == napi_boolean) {
+          bool b = false;
+          if (napi_fast::TryRawBool(env, raw_result, b)) {
+            StoreReturnValue(dst, reinterpret_cast<void*>(static_cast<uintptr_t>(b ? 1 : 0)));
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
 }
 
 // Risultato oggetto di un callback c_char_p / c_wchar_p / c_void_p: il codice C
@@ -144,9 +299,6 @@ bool StoreJSCallbackResult(const Napi::Value& result, const CallbackBaseData& da
     return true;
   }
   const CType type = data.return_type;
-  if (StoreNumberResult(result, type, destination)) [[likely]] {
-    return true;
-  }
   if ((type == CType::CTYPES_STRING || type == CType::CTYPES_WSTRING || type == CType::CTYPES_POINTER) &&
       result.IsObject()) {
     RetainPointerResult(result, type, data.addon);
@@ -163,9 +315,47 @@ bool StoreJSCallbackResult(const Napi::Value& result, const CallbackBaseData& da
   return true;
 }
 
-// Conversione inline degli argomenti scalari/puntatori comuni (evita CToJS cross-TU).
-[[nodiscard]] CTYPES_ALWAYS_INLINE napi_value SimpleCallbackArgToJS(Napi::Env env, void* arg, CType type) {
-  return SimpleScalarToJS(env, arg, type);
+// Alloca o ruota lo slab da 8 KiB e notifica una volta per slab il callback JS.
+CTYPES_NOINLINE void RotateOrNotifyCallbackSlab(napi_env raw_env, CallbackBaseData* data) {
+  Napi::Env env(raw_env);
+  CTypesAddon* const addon = data->addon;
+  const size_t required = std::max<size_t>(data->slab_frame_bytes, 1);
+  Napi::ArrayBuffer pool;
+  bool need_fresh = addon->callback_snapshot_pool.IsEmpty() ||
+                    addon->callback_snapshot_offset + required > CTypesAddon::kCallbackSnapshotPoolSize;
+  if (!need_fresh) {
+    const napi_value pool_val = napi_fast::RawRefValue(raw_env, addon->callback_snapshot_pool);
+    if (pool_val == nullptr || napi_fast::IsArrayBufferDetached(env, pool_val)) {
+      need_fresh = true;
+    } else {
+      pool = Napi::ArrayBuffer(env, pool_val);
+    }
+  }
+  if (need_fresh) {
+    pool = Napi::ArrayBuffer::New(env, CTypesAddon::kCallbackSnapshotPoolSize);
+    addon->callback_snapshot_pool = Napi::Persistent(pool);
+    addon->callback_snapshot_data = static_cast<uint8_t*>(pool.Data());
+    addon->callback_snapshot_offset = 0;
+  }
+  static_cast<void>(napi_fast::CallRefInScope(env, data->slab_notifier_ref, {static_cast<napi_value>(pool)}));
+  if (napi_fast::IsArrayBufferDetached(env, pool)) [[unlikely]] {
+    throw Napi::TypeError::New(env, "Callback slab notifier detached the snapshot ArrayBuffer");
+  }
+  data->last_notified_slab_ref = Napi::Persistent(pool);
+  data->last_notified_slab_data = addon->callback_snapshot_data;
+}
+
+CTYPES_ALWAYS_INLINE void EnsureCallbackSlabReady(napi_env raw_env, CallbackBaseData* data) {
+  CTypesAddon* const addon = data->addon;
+  const size_t required = std::max<size_t>(data->slab_frame_bytes, 1);
+  if (data->last_notified_slab_data != nullptr && data->last_notified_slab_data == addon->callback_snapshot_data &&
+      addon->callback_snapshot_offset + required <= CTypesAddon::kCallbackSnapshotPoolSize) [[likely]] {
+    const napi_value notified_val = napi_fast::RawRefValue(raw_env, data->last_notified_slab_ref);
+    if (notified_val != nullptr && !napi_fast::IsArrayBufferDetached(Napi::Env(raw_env), notified_val)) [[likely]] {
+      return;
+    }
+  }
+  RotateOrNotifyCallbackSlab(raw_env, data);
 }
 
 // Argomento di un callback: i primitivi con CToJS, le struct per valore come
@@ -186,8 +376,12 @@ bool StoreJSCallbackResult(const Napi::Value& result, const CallbackBaseData& da
       bool need_fresh = addon->callback_snapshot_pool.IsEmpty() ||
                         addon->callback_snapshot_offset + size > CTypesAddon::kCallbackSnapshotPoolSize;
       if (!need_fresh) {
-        pool = addon->callback_snapshot_pool.Value();
-        need_fresh = pool.IsEmpty() || napi_fast::IsArrayBufferDetached(env, pool);
+        const napi_value pool_val = napi_fast::RawRefValue(env, addon->callback_snapshot_pool);
+        if (pool_val == nullptr || napi_fast::IsArrayBufferDetached(env, pool_val)) {
+          need_fresh = true;
+        } else {
+          pool = Napi::ArrayBuffer(env, pool_val);
+        }
       }
       if (need_fresh) {
         pool = Napi::ArrayBuffer::New(env, CTypesAddon::kCallbackSnapshotPoolSize);
@@ -265,30 +459,229 @@ CTYPES_NOINLINE void HandleCallbackCallFailure(Napi::Env env,
                                                CallbackBaseData* data,
                                                void* ret,
                                                const char* default_error,
-                                               const char* warning_type) {
-  std::string error_msg;
-  if (env.IsExceptionPending()) {
-    const Napi::Error err = env.GetAndClearPendingException();
-    error_msg = err.Message();
-  }
-  const bool closing =
-    call_status == napi_cannot_run_js || (error_msg.empty() && napi_fast::CannotRunJs(env, call_status));
-  if (closing && data->addon != nullptr) {
-    // worker.terminate() o chiusura: nessun JS potrà più essere eseguito. Le
-    // invocazioni successive dei threadSafeCallback dell'environment tornano
-    // subito zero invece di attendere ciascuna questo thread (una chiamata
-    // callAsync nel pool che li invoca ritarderebbe la chiusura).
-    data->addon->NotifyEnvClosing();
-  }
-  if (error_msg.empty()) {
-    error_msg = default_error;
-  }
-  if (closing) {
-    RecordCallbackError(data, error_msg);
-  } else {
-    NotifyCallbackError(env, data, error_msg, warning_type);
+                                               const char* warning_type) noexcept {
+  try {
+    std::string error_msg;
+    if (env.IsExceptionPending()) {
+      const Napi::Error err = env.GetAndClearPendingException();
+      error_msg = err.Message();
+    }
+    const bool closing =
+      call_status == napi_cannot_run_js || (error_msg.empty() && napi_fast::CannotRunJs(env, call_status));
+    if (closing && data->addon != nullptr) {
+      // worker.terminate() o chiusura: nessun JS potrà più essere eseguito. Le
+      // invocazioni successive dei threadSafeCallback dell'environment tornano
+      // subito zero invece di attendere ciascuna questo thread (una chiamata
+      // callAsync nel pool che li invoca ritarderebbe la chiusura).
+      data->addon->NotifyEnvClosing();
+    }
+    if (error_msg.empty()) {
+      error_msg = default_error;
+    }
+    if (closing) {
+      RecordCallbackError(data, error_msg);
+    } else {
+      NotifyCallbackError(env, data, error_msg, warning_type);
+    }
+  } catch (...) {
   }
   ZeroCallbackReturn(*data, ret);
+}
+
+CTYPES_NOINLINE void StoreCallbackResultSlow(napi_env raw_env,
+                                             napi_value undef,
+                                             napi_value raw_result,
+                                             CallbackBaseData* data,
+                                             void* ret,
+                                             const char* default_error,
+                                             const char* warning_type) noexcept {
+  Napi::Env env(raw_env);
+  try {
+    napi_value target_result = raw_result;
+    if (!data->object_result_converter_ref.IsEmpty()) {
+      napi_valuetype kind = napi_undefined;
+      if (napi_fast::TryRawType(raw_env, raw_result, kind) &&
+          (kind == napi_object || kind == napi_function || kind == napi_external)) {
+        const napi_value converter = napi_fast::RawRefValue(raw_env, data->object_result_converter_ref);
+        if (converter != nullptr) [[likely]] {
+          napi_value converted_result = nullptr;
+          const napi_status conv_status =
+            napi_fast::CallFunctionStatus(raw_env, undef, converter, 1, &raw_result, converted_result);
+          if (conv_status != napi_ok) {
+            HandleCallbackCallFailure(env, conv_status, data, ret, default_error, warning_type);
+            return;
+          }
+          if (TryStoreRawCallbackResult(raw_env, converted_result, data->return_type, ret)) [[likely]] {
+            return;
+          }
+          target_result = converted_result;
+        }
+      }
+    }
+    if (!StoreJSCallbackResult(Napi::Value(env, target_result), *data, ret)) [[unlikely]] {
+      ZeroCallbackReturn(*data, ret);
+    }
+  } catch (const std::exception& e) {
+    try {
+      NotifyCallbackError(env, data, e.what(), warning_type);
+    } catch (...) {
+    }
+    ZeroCallbackReturn(*data, ret);
+  } catch (...) {
+    try {
+      RecordCallbackError(data, "out of memory");
+    } catch (...) {
+    }
+    ZeroCallbackReturn(*data, ret);
+  }
+}
+
+CTYPES_NOINLINE void InvokeCallbackComplexArgs(napi_env raw_env,
+                                               napi_value fn,
+                                               CallbackBaseData* data,
+                                               void** args,
+                                               void* ret,
+                                               const char* default_error,
+                                               const char* warning_type) noexcept {
+  const size_t nargs = data->arg_types.size();
+  std::array<napi_value, kMaxInlineCallbackArgs> inline_args;
+  std::unique_ptr<napi_value[]> heap_args;
+  napi_value* js_args = inline_args.data();
+
+  try {
+    if (nargs > kMaxInlineCallbackArgs) [[unlikely]] {
+      heap_args = std::make_unique<napi_value[]>(nargs);
+      js_args = heap_args.get();
+    }
+
+    if (data->use_slab_offsets) [[likely]] {
+      EnsureCallbackSlabReady(raw_env, data);
+      CTypesAddon* const addon = data->addon;
+      for (size_t i = 0; i < nargs; ++i) {
+        const TypeSpec& spec = data->arg_types[i];
+        if (spec.struct_info) {
+          const size_t size = spec.struct_info->GetSize();
+          const size_t offset = addon->callback_snapshot_offset;
+          if (size > 0) [[likely]] {
+            std::memcpy(addon->callback_snapshot_data + offset, args[i], size);
+          }
+          addon->callback_snapshot_offset = (offset + size + 7) & ~size_t{7};
+          js_args[i] = napi_fast::RawUint32(raw_env, static_cast<uint32_t>(offset));
+          if (js_args[i] == nullptr) [[unlikely]] {
+            HandleCallbackCallFailure(Napi::Env(raw_env), napi_pending_exception, data, ret, default_error,
+                                      warning_type);
+            return;
+          }
+        } else if (!TryRawSimpleCallbackArgToJS(raw_env, args[i], spec.type, js_args[i])) {
+          Napi::Env env(raw_env);
+          if (env.IsExceptionPending()) [[unlikely]] {
+            HandleCallbackCallFailure(env, napi_pending_exception, data, ret, default_error, warning_type);
+            return;
+          }
+          js_args[i] = CToJS(env, args[i], spec.type);
+        }
+      }
+    } else {
+      Napi::Env env(raw_env);
+      for (size_t i = 0; i < nargs; ++i) {
+        const TypeSpec& spec = data->arg_types[i];
+        if (!spec.struct_info && !spec.scalar_buffer) {
+          if (!TryRawSimpleCallbackArgToJS(raw_env, args[i], spec.type, js_args[i])) {
+            if (env.IsExceptionPending()) [[unlikely]] {
+              HandleCallbackCallFailure(env, napi_pending_exception, data, ret, default_error, warning_type);
+              return;
+            }
+            js_args[i] = CToJS(env, args[i], spec.type);
+          }
+        } else {
+          js_args[i] = CallbackArgToJS(env, args[i], spec, data->buffer_allocator_ref, data->use_native_snapshot_pool,
+                                       data->addon);
+        }
+      }
+    }
+
+    napi_value raw_result = nullptr;
+    const napi_value undef = napi_fast::Undefined(raw_env);
+    const napi_status call_status = napi_fast::CallFunctionStatus(raw_env, undef, fn, nargs, js_args, raw_result);
+    if (call_status != napi_ok) [[unlikely]] {
+      HandleCallbackCallFailure(Napi::Env(raw_env), call_status, data, ret, default_error, warning_type);
+      return;
+    }
+
+    if (data->return_type != CType::CTYPES_VOID) {
+      if (!TryStoreRawCallbackResult(raw_env, raw_result, data->return_type, ret)) [[unlikely]] {
+        StoreCallbackResultSlow(raw_env, undef, raw_result, data, ret, default_error, warning_type);
+      }
+    }
+  } catch (const std::exception& e) {
+    try {
+      NotifyCallbackError(Napi::Env(raw_env), data, e.what(), warning_type);
+    } catch (...) {
+    }
+    ZeroCallbackReturn(*data, ret);
+  } catch (...) {
+    try {
+      RecordCallbackError(data, "out of memory");
+    } catch (...) {
+    }
+    ZeroCallbackReturn(*data, ret);
+  }
+}
+
+void InvokeCallbackScopeless(napi_env env,
+                             napi_value raw_fn,
+                             CallbackBaseData* data,
+                             void** args,
+                             void* ret,
+                             const char* default_error,
+                             const char* warning_type) noexcept {
+  const napi_value fn = raw_fn != nullptr ? raw_fn : napi_fast::RawRefValue(env, data->js_function_ref);
+  if (fn == nullptr) [[unlikely]] {
+    ZeroCallbackReturn(*data, ret);
+    return;
+  }
+  if (!data->simple_args) [[unlikely]] {
+    InvokeCallbackComplexArgs(env, fn, data, args, ret, default_error, warning_type);
+    return;
+  }
+
+  const size_t nargs = data->arg_types.size();
+  std::array<napi_value, kMaxInlineCallbackArgs> inline_args;
+  for (size_t i = 0; i < nargs; ++i) {
+    if (!TryRawSimpleCallbackArgToJS(env, args[i], data->arg_types[i].type, inline_args[i])) [[unlikely]] {
+      HandleCallbackCallFailure(Napi::Env(env), napi_pending_exception, data, ret, default_error, warning_type);
+      return;
+    }
+  }
+
+  napi_value raw_result = nullptr;
+  const napi_value undef = napi_fast::Undefined(env);
+  const napi_status call_status = napi_fast::CallFunctionStatus(env, undef, fn, nargs, inline_args.data(), raw_result);
+  if (call_status != napi_ok) [[unlikely]] {
+    HandleCallbackCallFailure(Napi::Env(env), call_status, data, ret, default_error, warning_type);
+    return;
+  }
+
+  if (data->return_type != CType::CTYPES_VOID) {
+    if (!TryStoreRawCallbackResult(env, raw_result, data->return_type, ret)) [[unlikely]] {
+      StoreCallbackResultSlow(env, undef, raw_result, data, ret, default_error, warning_type);
+    }
+  }
+}
+
+CTYPES_NOINLINE void InvokeCallbackWithHandleScope(napi_env env,
+                                                   napi_value raw_fn,
+                                                   CallbackBaseData* data,
+                                                   void** args,
+                                                   void* ret,
+                                                   const char* default_error,
+                                                   const char* warning_type) noexcept {
+  try {
+    Napi::HandleScope scope(env);
+    InvokeCallbackScopeless(env, raw_fn, data, args, ret, default_error, warning_type);
+  } catch (...) {
+    ZeroCallbackReturn(*data, ret);
+  }
 }
 
 }  // namespace
@@ -300,6 +693,7 @@ Napi::Function PrepareCallbackFunction(const Napi::CallbackInfo& info, CallbackB
   CType& return_type = data.return_type;
   std::vector<TypeSpec>& arg_types = data.arg_types;
   Napi::Env env = info.Env();
+  data.raw_env = env;
   if (info[1].IsObject()) {
     TypeSpec ret_spec;
     try {
@@ -332,6 +726,9 @@ Napi::Function PrepareCallbackFunction(const Napi::CallbackInfo& info, CallbackB
     throw Napi::TypeError::New(env, "scalar callback buffer flags must match the argument types");
   }
   arg_types.reserve(count);
+  size_t slab_bytes = 0;
+  bool all_structs_eligible = true;
+  bool has_struct = false;
   for (uint32_t i = 0; i < count; i++) {
     TypeSpec spec;
     try {
@@ -355,11 +752,27 @@ Napi::Function PrepareCallbackFunction(const Napi::CallbackInfo& info, CallbackB
         throw Napi::TypeError::New(env, "scalar callback buffers require primitive argument types");
       }
     }
+    if (spec.scalar_buffer) {
+      all_structs_eligible = false;
+    } else if (spec.struct_info) {
+      spec.struct_info->Finalize();
+      has_struct = true;
+      const size_t sz = spec.struct_info->GetSize();
+      if (spec.struct_info->GetAlignment() <= 8 && sz <= CTypesAddon::kCallbackSnapshotPoolSize / 4) {
+        slab_bytes += (sz + 7) & ~size_t{7};
+      } else {
+        all_structs_eligible = false;
+      }
+    }
     arg_types.push_back(std::move(spec));
   }
+  data.slab_frame_bytes = slab_bytes;
+  data.all_structs_slab_eligible = all_structs_eligible;
+  data.has_slab_struct = has_struct;
   data.simple_args =
-    arg_types.size() <= kMaxInlineCallbackArgs &&
-    std::ranges::all_of(arg_types, [](const TypeSpec& s) { return !s.struct_info && !s.scalar_buffer; });
+    arg_types.size() <= kMaxInlineCallbackArgs && std::ranges::all_of(arg_types, [](const TypeSpec& s) {
+      return !s.struct_info && !s.scalar_buffer && IsRawSimpleCallbackArgType(s.type);
+    });
   const auto fn = info[0].As<Napi::Function>();
   if (data.return_struct) {
     const bool has_addresses = data.return_struct->HasAddressFields();
@@ -380,19 +793,45 @@ Napi::Function PrepareCallbackFunction(const Napi::CallbackInfo& info, CallbackB
   return fn;
 }
 
-Napi::FunctionReference CallbackBufferAllocator(const Napi::CallbackInfo& info, bool& use_native_pool) {
-  use_native_pool = false;
+Napi::FunctionReference CallbackBufferAllocator(const Napi::CallbackInfo& info, CallbackBaseData& data) {
+  data.use_native_snapshot_pool = false;
+  data.can_use_slab_offsets = false;
   if (info.Length() <= 6 || info[6].IsUndefined()) {
     return {};
   }
   if (info[6].IsBoolean() && info[6].As<Napi::Boolean>().Value()) {
-    use_native_pool = true;
+    data.use_native_snapshot_pool = true;
+    data.can_use_slab_offsets = data.addon != nullptr && data.has_slab_struct && data.all_structs_slab_eligible &&
+                                std::max<size_t>(data.slab_frame_bytes, 1) <= CTypesAddon::kCallbackSnapshotPoolSize;
     return {};
   }
   if (!info[6].IsFunction()) {
     throw Napi::TypeError::New(info.Env(), "Callback buffer allocator must be a function");
   }
   return Napi::Persistent(info[6].As<Napi::Function>());
+}
+
+Napi::Value CallbackSetSlabNotifier(const Napi::CallbackInfo& info, CallbackBaseData* data, const char* released_msg) {
+  Napi::Env env = info.Env();
+  if (data == nullptr || data->released.load(std::memory_order_acquire)) {
+    Napi::Error::New(env, released_msg).ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  if (info.Length() < 1 || info[0].IsNull() || info[0].IsUndefined()) {
+    data->ResetSlabRefs();
+    return Napi::Boolean::New(env, false);
+  }
+  if (!info[0].IsFunction()) {
+    Napi::TypeError::New(env, "Slab notifier must be a function").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  data->ResetSlabRefs();
+  if (!data->can_use_slab_offsets) {
+    return Napi::Boolean::New(env, false);
+  }
+  data->slab_notifier_ref = Napi::Persistent(info[0].As<Napi::Function>());
+  data->use_slab_offsets = true;
+  return Napi::Boolean::New(env, true);
 }
 
 void RecordCallbackError(CallbackBaseData* data, std::string message) {
@@ -403,13 +842,13 @@ void RecordCallbackError(CallbackBaseData* data, std::string message) {
 // Nucleo condiviso di esecuzione sul thread JS per Callback e ThreadSafeCallback:
 // converte gli argomenti C -> JS, invoca la funzione JS, gestisce gli errori e
 // converte il ritorno JS -> C nello slot ABI.
-void InvokeCallbackOnJsThread(Napi::Env env,
+void InvokeCallbackOnJsThread(napi_env env,
                               napi_value raw_fn,
                               CallbackBaseData* data,
                               void** args,
                               void* ret,
                               const char* default_error,
-                              const char* warning_type) {
+                              const char* warning_type) noexcept {
   // Callback JS in esecuzione (CTypesAddon::callback_epoch e
   // running_callbacks): conta anche il ritorno con un'eccezione.
   struct Running {
@@ -420,7 +859,7 @@ void InvokeCallbackOnJsThread(Napi::Env env,
         ++addon->running_callbacks;
       }
     }
-    ~Running() {
+    ~Running() noexcept {
       if (addon != nullptr) {
         --addon->running_callbacks;
       }
@@ -428,125 +867,37 @@ void InvokeCallbackOnJsThread(Napi::Env env,
     Running(const Running&) = delete;
     Running& operator=(const Running&) = delete;
   } running{data->addon};
+
   // Dentro una chiamata nativa sincrona lo scope della chiamata esterna basta
-  // (ScopelessCallbacks); altrimenti, o finito il budget, uno scope proprio.
-  std::optional<Napi::HandleScope> scope;
-  if (!CTypesAddon::ScopelessCallbacks::Take(data->addon)) {
-    scope.emplace(env);
-  }
-  const napi_value fn = raw_fn != nullptr ? raw_fn : napi_fast::RawRefValue(env, data->js_function_ref);
-  if (fn == nullptr) [[unlikely]] {
-    ZeroCallbackReturn(*data, ret);
+  // (ScopelessCallbacks); altrimenti, o finito il budget, uno scope proprio fuori linea.
+  if (!CTypesAddon::ScopelessCallbacks::Take(data->addon)) [[unlikely]] {
+    InvokeCallbackWithHandleScope(env, raw_fn, data, args, ret, default_error, warning_type);
     return;
   }
-  const size_t nargs = data->arg_types.size();
-
-  // SBO: usa stack buffer per callback comuni, heap solo se necessario
-  std::array<napi_value, kMaxInlineCallbackArgs> inline_args;
-  std::unique_ptr<napi_value[]> heap_args;
-  napi_value* js_args = inline_args.data();
-
-  try {
-    if (nargs > kMaxInlineCallbackArgs) [[unlikely]] {
-      heap_args = std::make_unique<napi_value[]>(nargs);
-      js_args = heap_args.get();
-    }
-    if (data->simple_args) [[likely]] {
-      for (size_t i = 0; i < nargs; i++) {
-        js_args[i] = SimpleCallbackArgToJS(env, args[i], data->arg_types[i].type);
-      }
-    } else {
-      for (size_t i = 0; i < nargs; i++) {
-        js_args[i] = CallbackArgToJS(env, args[i], data->arg_types[i], data->buffer_allocator_ref,
-                                     data->use_native_snapshot_pool, data->addon);
-      }
-    }
-
-    napi_value raw_result = nullptr;
-    const napi_value undef = napi_fast::Undefined(env);
-    const napi_status call_status = napi_fast::CallFunctionStatus(env, undef, fn, nargs, js_args, raw_result);
-    if (call_status != napi_ok) [[unlikely]] {
-      HandleCallbackCallFailure(env, call_status, data, ret, default_error, warning_type);
-      return;
-    }
-
-    // Converti risultato JS -> C direttamente nel buffer di ret, senza
-    // heap-allocare un vettore temporaneo e memcpy in ogni invocazione.
-    if (data->return_type != CType::CTYPES_VOID) {
-      Napi::Value js_result(env, raw_result);
-      if (!StoreNumberResult(js_result, data->return_type, ret)) [[unlikely]] {
-        if (!data->object_result_converter_ref.IsEmpty()) {
-          napi_valuetype kind = napi_undefined;
-          if (napi_fast::TryRawType(env, raw_result, kind) &&
-              (kind == napi_object || kind == napi_function || kind == napi_external)) {
-            const napi_value converter = napi_fast::RawRefValue(env, data->object_result_converter_ref);
-            if (converter != nullptr) [[likely]] {
-              napi_value converted_result = nullptr;
-              const napi_status conv_status =
-                napi_fast::CallFunctionStatus(env, undef, converter, 1, &raw_result, converted_result);
-              if (conv_status != napi_ok) {
-                HandleCallbackCallFailure(env, conv_status, data, ret, default_error, warning_type);
-                return;
-              }
-              js_result = Napi::Value(env, converted_result);
-            }
-          }
-        }
-        if (!StoreJSCallbackResult(js_result, *data, ret)) [[unlikely]] {
-          ZeroCallbackReturn(*data, ret);
-        }
-      }
-    }
-  } catch (const std::exception& e) {
-    // Conversione di argomenti o risultato fallita (anche std::bad_alloc):
-    // nessuna eccezione attraversa il frame C.
-    try {
-      NotifyCallbackError(env, data, e.what(), warning_type);
-    } catch (...) {
-    }
-    ZeroCallbackReturn(*data, ret);
-  } catch (...) {
-    try {
-      RecordCallbackError(data, "out of memory");
-    } catch (...) {
-    }
-    ZeroCallbackReturn(*data, ret);
-  }
+  InvokeCallbackScopeless(env, raw_fn, data, args, ret, default_error, warning_type);
 }
 
 // ========================================================================
 // Callback - Solo main thread, semplice e veloce
 // ========================================================================
 
-void DispatchCallback(CallbackData* data, void* ret, void** args) {
-  if (data->released.load(std::memory_order_acquire)) {
-    ZeroCallbackReturn(*data, ret);
-    return;
-  }
+namespace {
 
-  // Una Callback esegue JS solo sul thread che l'ha creata: chiamata da un
-  // altro thread (es. una funzione C eseguita con callAsync che richiama il
-  // puntatore) non può toccare V8. Per quei casi serve threadSafeCallback().
-  if (!SameThreadId(CurrentThreadId(), data->thread_id)) [[unlikely]] {
-    data->foreign_calls.store(true, std::memory_order_release);
-    try {
-      RecordCallbackError(data,
-                          "callback called from a thread other than the one that created it; use threadSafeCallback()");
-    } catch (...) {
-    }
-    ZeroCallbackReturn(*data, ret);
-    return;
+CTYPES_NOINLINE void RejectForeignThreadCallback(CallbackData* data, void* ret) noexcept {
+  data->foreign_calls.store(true, std::memory_order_release);
+  try {
+    RecordCallbackError(data,
+                        "callback called from a thread other than the one that created it; use threadSafeCallback()");
+  } catch (...) {
   }
+  ZeroCallbackReturn(*data, ret);
+}
 
-  if (!(data->use_errno || data->use_last_error) || data->addon == nullptr) [[likely]] {
-    InvokeCallbackOnJsThread(data->js_function_ref.Env(), nullptr, data, args, ret, "Unknown error in callback",
-                             "CallbackError");
-    return;
-  }
+CTYPES_NOINLINE void DispatchCallbackWithSystemErrors(CallbackData* data, void* ret, void** args) noexcept {
   // CPython _CallPythonObject: scambia errno / GetLastError() con gli slot
   // privati prima del corpo e di nuovo dopo.
   CTypesAddon* const addon = data->addon;
-  const auto swap_slots = [data, addon] {
+  const auto swap_slots = [data, addon]() noexcept {
     if (data->use_errno) {
       addon->captured_errno = std::exchange(errno, addon->captured_errno);
     }
@@ -559,9 +910,36 @@ void DispatchCallback(CallbackData* data, void* ret, void** args) {
 #endif
   };
   swap_slots();
-  InvokeCallbackOnJsThread(data->js_function_ref.Env(), nullptr, data, args, ret, "Unknown error in callback",
-                           "CallbackError");
+  InvokeCallbackOnJsThread(data->raw_env, nullptr, data, args, ret, "Unknown error in callback", "CallbackError");
   swap_slots();
+}
+
+}  // namespace
+
+void DispatchCallback(CallbackData* data, void* ret, void** args) noexcept {
+  if (data->released.load(std::memory_order_acquire)) [[unlikely]] {
+    ZeroCallbackReturn(*data, ret);
+    return;
+  }
+
+  // Una Callback esegue JS solo sul thread che l'ha creata: chiamata da un
+  // altro thread (es. una funzione C eseguita con callAsync che richiama il
+  // puntatore) non può toccare V8. Per quei casi serve threadSafeCallback().
+  if (!SameThreadId(CurrentThreadId(), data->thread_id)) [[unlikely]] {
+    RejectForeignThreadCallback(data, ret);
+    return;
+  }
+
+  if ((data->use_errno || data->use_last_error) && data->addon != nullptr) [[unlikely]] {
+    DispatchCallbackWithSystemErrors(data, ret, args);
+    return;
+  }
+
+  InvokeCallbackOnJsThread(data->raw_env, nullptr, data, args, ret, "Unknown error in callback", "CallbackError");
+}
+
+void OrdinaryClosureHandler(void* ret, void** args, void* user_data) noexcept {
+  DispatchCallback(static_cast<CallbackData*>(user_data), ret, args);
 }
 
 Napi::Function Callback::GetClass(Napi::Env env) {
@@ -572,6 +950,7 @@ Napi::Function Callback::GetClass(Napi::Env env) {
                        InstanceMethod("release", &Callback::Release),
                        InstanceMethod("setErrorHandler", &Callback::SetErrorHandler),
                        InstanceMethod("_setObjectResultConverter", &Callback::SetObjectResultConverter),
+                       InstanceMethod("_setSlabNotifier", &Callback::SetSlabNotifier),
                        InstanceMethod("getLastError", &Callback::GetLastError),
                      });
 }
@@ -593,7 +972,7 @@ Callback::Callback(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Callback>(
   data_->thread_id = CurrentThreadId();
   data_->addon = env.GetInstanceData<CTypesAddon>();
   data_->js_function_ref = Napi::Persistent(PrepareCallbackFunction(info, *data_));
-  data_->buffer_allocator_ref = CallbackBufferAllocator(info, data_->use_native_snapshot_pool);
+  data_->buffer_allocator_ref = CallbackBufferAllocator(info, *data_);
   // info[7]: { use_errno, use_last_error } di un prototipo CFUNCTYPE / WINFUNCTYPE.
   if (info.Length() > 7 && info[7].IsObject()) {
     const Napi::Object flags = info[7].As<Napi::Object>();
@@ -639,6 +1018,7 @@ void Callback::ReleaseResources(bool from_js) {
       data_->ReleaseClosure();
     }
     ResetCallbackRefs(*data_);
+    data_->ResetSlabRefs();
   }
 }
 
@@ -660,6 +1040,10 @@ Napi::Value Callback::SetErrorHandler(const Napi::CallbackInfo& info) {
 
 Napi::Value Callback::SetObjectResultConverter(const Napi::CallbackInfo& info) {
   return CallbackSetObjectResultConverter(info, data_.get(), "Callback has been released");
+}
+
+Napi::Value Callback::SetSlabNotifier(const Napi::CallbackInfo& info) {
+  return CallbackSetSlabNotifier(info, data_.get(), "Callback has been released");
 }
 
 Napi::Value Callback::GetLastError(const Napi::CallbackInfo& info) {

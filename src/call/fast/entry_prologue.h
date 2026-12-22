@@ -107,20 +107,378 @@ CTYPES_ALWAYS_INLINE void StoreDirectFrameSlot(const aotffi::DirectCallFrame& df
   StoreArgument(slot, value);
 }
 
-template <typename T>
-  requires(std::same_as<T, int8_t> || std::same_as<T, uint8_t> || std::same_as<T, int16_t> || std::same_as<T, uint16_t>)
-[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryStoreNarrowDouble(double number,
-                                                             const aotffi::DirectCallFrame& df,
-                                                             uint8_t* slot) noexcept {
-  if (!(std::abs(number) < 0x1p63)) [[unlikely]] {
+CTYPES_ALWAYS_INLINE void StoreTypedExtraBitsToDirectFrame(const std::byte* bits,
+                                                           CType type,
+                                                           const aotffi::DirectCallFrame& df,
+                                                           uint8_t* slot) noexcept {
+  if constexpr (aotffi::kHostAbi == aotffi::AbiKind::kAppleArm64) {
+    if (slot >= df.stack && CTypeSize(type) < sizeof(uint64_t)) {
+      alignas(8) uint64_t tmp = 0;
+      StoreTypedExtraBits(bits, type, reinterpret_cast<uint8_t*>(&tmp));
+      std::memcpy(slot, &tmp, CTypeSize(type));
+      return;
+    }
+  }
+  StoreTypedExtraBits(bits, type, slot);
+}
+
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryStoreBoxedFixedToDirectFrame(napi_env env,
+                                                                        const napi_fast::ScalarBoxArena* arena,
+                                                                        napi_value val,
+                                                                        CType expected_type,
+                                                                        const aotffi::DirectCallFrame& df,
+                                                                        uint8_t* slot) noexcept {
+  return TryStoreBoxedFixedWith(env, arena, val, expected_type,
+                                [&df, slot](auto value) noexcept { StoreDirectFrameSlot(df, slot, value); });
+}
+
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryStoreBoxedExtraToDirectFrame(napi_env env,
+                                                                        const napi_fast::ScalarBoxArena* arena,
+                                                                        napi_value val,
+                                                                        size_t named,
+                                                                        CType expected_extra_type,
+                                                                        const aotffi::DirectCallFrame& df,
+                                                                        uint8_t* slot) noexcept {
+  int32_t raw_ctype = 0;
+  const uint8_t* bytes = nullptr;
+  bool allow_fixed = false;
+  if (!napi_fast::TryUnwrapScalarFastBox(env, arena, val, raw_ctype, bytes, &allow_fixed) || !allow_fixed) {
     return false;
   }
-  const auto whole = static_cast<int64_t>(number);
-  if (static_cast<double>(whole) != number) [[unlikely]] {
+  const auto box_type = static_cast<CType>(raw_ctype);
+  if (ExtraArgumentType(box_type, named) != expected_extra_type) {
     return false;
   }
-  StoreDirectFrameSlot(df, slot, static_cast<T>(whole));
-  return true;
+  switch (box_type) {
+    case CType::CTYPES_BOOL:
+      if (named != 0) {
+        StoreDirectFrameSlot(df, slot, static_cast<int32_t>(LoadAs<uint8_t>(bytes) != 0 ? 1 : 0));
+      } else {
+        StoreDirectFrameSlot(df, slot, static_cast<uint8_t>(LoadAs<uint8_t>(bytes) != 0 ? 1 : 0));
+      }
+      return true;
+    case CType::CTYPES_INT8:
+      if (named != 0) {
+        StoreDirectFrameSlot(df, slot, static_cast<int32_t>(LoadAs<int8_t>(bytes)));
+      } else {
+        StoreDirectFrameSlot(df, slot, LoadAs<int8_t>(bytes));
+      }
+      return true;
+    case CType::CTYPES_UINT8:
+      if (named != 0) {
+        StoreDirectFrameSlot(df, slot, static_cast<int32_t>(LoadAs<uint8_t>(bytes)));
+      } else {
+        StoreDirectFrameSlot(df, slot, LoadAs<uint8_t>(bytes));
+      }
+      return true;
+    case CType::CTYPES_CHAR:
+      if (named != 0) {
+        StoreDirectFrameSlot(df, slot, static_cast<int32_t>(LoadAs<uint8_t>(bytes)));
+      } else {
+        StoreDirectFrameSlot(df, slot, static_cast<char>(LoadAs<uint8_t>(bytes)));
+      }
+      return true;
+    case CType::CTYPES_INT16:
+      if (named != 0) {
+        StoreDirectFrameSlot(df, slot, static_cast<int32_t>(LoadAs<int16_t>(bytes)));
+      } else {
+        StoreDirectFrameSlot(df, slot, LoadAs<int16_t>(bytes));
+      }
+      return true;
+    case CType::CTYPES_UINT16:
+      if (named != 0) {
+        StoreDirectFrameSlot(df, slot, static_cast<int32_t>(LoadAs<uint16_t>(bytes)));
+      } else {
+        StoreDirectFrameSlot(df, slot, LoadAs<uint16_t>(bytes));
+      }
+      return true;
+    case CType::CTYPES_WCHAR:
+      if (named != 0) {
+        if constexpr (sizeof(wchar_t) == 2) {
+          StoreDirectFrameSlot(df, slot, static_cast<int32_t>(LoadAs<uint16_t>(bytes)));
+        } else {
+          StoreDirectFrameSlot(df, slot, LoadAs<int32_t>(bytes));
+        }
+      } else {
+        StoreDirectFrameSlot(df, slot, LoadAs<wchar_t>(bytes));
+      }
+      return true;
+    case CType::CTYPES_FLOAT:
+      if (named != 0) {
+        StoreDirectFrameSlot(df, slot, static_cast<double>(LoadAs<float>(bytes)));
+      } else {
+        StoreDirectFrameSlot(df, slot, LoadAs<float>(bytes));
+      }
+      return true;
+    case CType::CTYPES_DOUBLE:
+      StoreDirectFrameSlot(df, slot, LoadAs<double>(bytes));
+      return true;
+    case CType::CTYPES_INT32:
+      StoreDirectFrameSlot(df, slot, LoadAs<int32_t>(bytes));
+      return true;
+    case CType::CTYPES_UINT32:
+      StoreDirectFrameSlot(df, slot, LoadAs<uint32_t>(bytes));
+      return true;
+    case CType::CTYPES_INT64:
+    case CType::CTYPES_SSIZE_T:
+      StoreDirectFrameSlot(df, slot, LoadAs<int64_t>(bytes));
+      return true;
+    case CType::CTYPES_UINT64:
+    case CType::CTYPES_SIZE_T:
+      StoreDirectFrameSlot(df, slot, LoadAs<uint64_t>(bytes));
+      return true;
+    case CType::CTYPES_LONG:
+      StoreDirectFrameSlot(df, slot, LoadAs<long>(bytes));
+      return true;
+    case CType::CTYPES_ULONG:
+      StoreDirectFrameSlot(df, slot, LoadAs<unsigned long>(bytes));
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryExtractVoidPtrEntryArg(napi_env env,
+                                                                  const napi_fast::ScalarBoxArena* arena,
+                                                                  napi_value val,
+                                                                  uintptr_t& out_addr) noexcept {
+  napi_valuetype kind = napi_undefined;
+  if (!napi_fast::TryRawType(env, val, kind)) [[unlikely]] {
+    return false;
+  }
+  if (kind == napi_null || kind == napi_undefined) {
+    out_addr = 0;
+    return true;
+  }
+  if (kind == napi_bigint) {
+    uint64_t word = 0;
+    if (!napi_fast::TryRawBigIntWord(env, val, word)) [[unlikely]] {
+      return false;
+    }
+    out_addr = static_cast<uintptr_t>(word);
+    return true;
+  }
+  if (kind == napi_number) {
+    double d = 0;
+    int64_t v64 = 0;
+    if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v64)) [[unlikely]] {
+      return false;
+    }
+    out_addr = static_cast<uintptr_t>(static_cast<uint64_t>(v64));
+    return true;
+  }
+  if (kind == napi_object) {
+    if (napi_fast::TryRawViewData(env, val) != nullptr) {
+      return false;
+    }
+    bool invalidated = false;
+    return napi_fast::TryUnwrapPointerFastBoxKnownObject(env, arena, val, out_addr, invalidated);
+  }
+  if (kind == napi_function) {
+    bool invalidated = false;
+    return napi_fast::TryUnwrapPointerFastBoxKnownObject(env, arena, val, out_addr, invalidated);
+  }
+  return false;
+}
+
+template <typename StoreFn>
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryStoreRawScalarWith(napi_env env,
+                                                              napi_value val,
+                                                              CType type,
+                                                              StoreFn&& store) noexcept {
+  switch (type) {
+    case CType::CTYPES_INT32: {
+      double d = 0;
+      int32_t v = 0;
+      if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
+        return false;
+      }
+      store(v);
+      return true;
+    }
+    case CType::CTYPES_UINT32: {
+      double d = 0;
+      uint32_t v = 0;
+      if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
+        return false;
+      }
+      store(v);
+      return true;
+    }
+    case CType::CTYPES_DOUBLE: {
+      double d = 0;
+      if (!napi_fast::TryRawDouble(env, val, d)) [[unlikely]] {
+        return false;
+      }
+      store(d);
+      return true;
+    }
+    case CType::CTYPES_FLOAT: {
+      double d = 0;
+      if (!napi_fast::TryRawDouble(env, val, d)) [[unlikely]] {
+        return false;
+      }
+      store(static_cast<float>(d));
+      return true;
+    }
+    case CType::CTYPES_INT64:
+    case CType::CTYPES_SSIZE_T: {
+      uint64_t bits = 0;
+      if (napi_fast::TryRawBigIntWord(env, val, bits)) [[likely]] {
+        store(static_cast<int64_t>(bits));
+        return true;
+      }
+      double d = 0;
+      int64_t v = 0;
+      if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
+        return false;
+      }
+      store(v);
+      return true;
+    }
+    case CType::CTYPES_UINT64:
+    case CType::CTYPES_SIZE_T: {
+      uint64_t bits = 0;
+      if (napi_fast::TryRawBigIntWord(env, val, bits)) [[likely]] {
+        store(bits);
+        return true;
+      }
+      double d = 0;
+      uint64_t v = 0;
+      if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
+        return false;
+      }
+      store(v);
+      return true;
+    }
+    case CType::CTYPES_LONG: {
+      if constexpr (sizeof(long) == sizeof(int64_t)) {
+        uint64_t bits = 0;
+        if (napi_fast::TryRawBigIntWord(env, val, bits)) [[likely]] {
+          store(static_cast<long>(bits));
+          return true;
+        }
+        double d = 0;
+        int64_t v = 0;
+        if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
+          return false;
+        }
+        store(static_cast<long>(v));
+        return true;
+      } else {
+        double d = 0;
+        int32_t v = 0;
+        if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
+          return false;
+        }
+        store(static_cast<long>(v));
+        return true;
+      }
+    }
+    case CType::CTYPES_ULONG: {
+      if constexpr (sizeof(unsigned long) == sizeof(uint64_t)) {
+        uint64_t bits = 0;
+        if (napi_fast::TryRawBigIntWord(env, val, bits)) [[likely]] {
+          store(static_cast<unsigned long>(bits));
+          return true;
+        }
+        double d = 0;
+        uint64_t v = 0;
+        if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
+          return false;
+        }
+        store(static_cast<unsigned long>(v));
+        return true;
+      } else {
+        double d = 0;
+        uint32_t v = 0;
+        if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
+          return false;
+        }
+        store(static_cast<unsigned long>(v));
+        return true;
+      }
+    }
+    case CType::CTYPES_INT8: {
+      double d = 0;
+      if (!napi_fast::TryRawDouble(env, val, d) || !(std::abs(d) < 0x1p63)) [[unlikely]] {
+        return false;
+      }
+      const auto whole = static_cast<int64_t>(d);
+      if (static_cast<double>(whole) != d) [[unlikely]] {
+        return false;
+      }
+      store(static_cast<int8_t>(whole));
+      return true;
+    }
+    case CType::CTYPES_UINT8: {
+      double d = 0;
+      if (!napi_fast::TryRawDouble(env, val, d) || !(std::abs(d) < 0x1p63)) [[unlikely]] {
+        return false;
+      }
+      const auto whole = static_cast<int64_t>(d);
+      if (static_cast<double>(whole) != d) [[unlikely]] {
+        return false;
+      }
+      store(static_cast<uint8_t>(whole));
+      return true;
+    }
+    case CType::CTYPES_INT16: {
+      double d = 0;
+      if (!napi_fast::TryRawDouble(env, val, d) || !(std::abs(d) < 0x1p63)) [[unlikely]] {
+        return false;
+      }
+      const auto whole = static_cast<int64_t>(d);
+      if (static_cast<double>(whole) != d) [[unlikely]] {
+        return false;
+      }
+      store(static_cast<int16_t>(whole));
+      return true;
+    }
+    case CType::CTYPES_UINT16: {
+      double d = 0;
+      if (!napi_fast::TryRawDouble(env, val, d) || !(std::abs(d) < 0x1p63)) [[unlikely]] {
+        return false;
+      }
+      const auto whole = static_cast<int64_t>(d);
+      if (static_cast<double>(whole) != d) [[unlikely]] {
+        return false;
+      }
+      store(static_cast<uint16_t>(whole));
+      return true;
+    }
+    case CType::CTYPES_BOOL: {
+      bool b = false;
+      if (napi_fast::TryRawBool(env, val, b)) [[likely]] {
+        store(static_cast<uint8_t>(b ? 1 : 0));
+        return true;
+      }
+      double d = 0;
+      if (napi_fast::TryRawDouble(env, val, d)) {
+        store(static_cast<uint8_t>(NumberTruth(d) ? 1 : 0));
+        return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryStoreRawScalarToSlot(napi_env env,
+                                                                napi_value val,
+                                                                CType type,
+                                                                uint8_t* slot) noexcept {
+  return TryStoreRawScalarWith(env, val, type, [slot](auto value) noexcept { StoreArgument(slot, value); });
+}
+
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryStoreRawScalarToDirectFrame(napi_env env,
+                                                                       napi_value val,
+                                                                       CType type,
+                                                                       const aotffi::DirectCallFrame& df,
+                                                                       uint8_t* slot) noexcept {
+  return TryStoreRawScalarWith(env, val, type,
+                               [&df, slot](auto value) noexcept { StoreDirectFrameSlot(df, slot, value); });
 }
 
 template <typename T, bool OnPackedStack = false>

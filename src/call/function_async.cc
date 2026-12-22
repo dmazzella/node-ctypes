@@ -143,27 +143,37 @@ std::unique_ptr<Target> FFIFunction::PrepareAsyncCall(const FunctionArguments& i
   // =====================================================================
   // Tipi per argomenti extra variadic (inferiti dai valori JS)
   // =====================================================================
-  std::vector<CType> extra_types;
-  std::vector<Napi::Value> extra_values;
+  const size_t num_extra = is_variadic ? argc - expected_argc : 0;
+  std::array<CType, MAX_VARIADIC_EXTRA_ARGS> extra_types_stack;
+  std::array<Napi::Value, MAX_VARIADIC_EXTRA_ARGS> extra_values_stack;
+  std::vector<CType> extra_types_heap;
+  std::vector<Napi::Value> extra_values_heap;
+  if (num_extra > MAX_VARIADIC_EXTRA_ARGS) {
+    extra_types_heap.resize(num_extra);
+    extra_values_heap.resize(num_extra);
+  }
+  const std::span<CType> extra_types =
+    num_extra <= MAX_VARIADIC_EXTRA_ARGS ? std::span(extra_types_stack).first(num_extra) : std::span(extra_types_heap);
+  const std::span<Napi::Value> extra_values = num_extra <= MAX_VARIADIC_EXTRA_ARGS
+                                                ? std::span(extra_values_stack).first(num_extra)
+                                                : std::span(extra_values_heap);
   const std::span<const std::shared_ptr<StructInfo>> extra_structs =
-    is_variadic ? typed.Structs(argc - expected_argc) : std::span<const std::shared_ptr<StructInfo>>{};
+    is_variadic ? typed.Structs(num_extra) : std::span<const std::shared_ptr<StructInfo>>{};
   if (is_variadic) {
-    extra_types.reserve(argc - expected_argc);
-    extra_values.reserve(argc - expected_argc);
     for (size_t i = expected_argc; i < argc; i++) {
       const size_t position = i - expected_argc;
       // Struttura passata per valore (vedi StructExtras): i suoi byte, convertiti dal wrapper JS.
       if (position < extra_structs.size() && extra_structs[position]) [[unlikely]] {
-        extra_types.push_back(CType::CTYPES_STRUCT);
-        extra_values.push_back(info[i]);
+        extra_types[position] = CType::CTYPES_STRUCT;
+        extra_values[position] = info[i];
         continue;
       }
       // Tipo dichiarato dal wrapper JS (istanza SimpleCData): nessuna deduzione.
       const CType declared = typed.At(position, expected_argc);
       const VariadicValue extra =
         declared != CType::CTYPES_VOID ? VariadicValue{declared, info[i]} : InferVariadic(info[i], i, expected_argc);
-      extra_types.push_back(extra.type);
-      extra_values.push_back(extra.value);
+      extra_types[position] = extra.type;
+      extra_values[position] = extra.value;
     }
   }
 
@@ -639,7 +649,8 @@ void FFIFunction::PreparedCall::Complete(Napi::Env env, bool open_scope) {
   // staccata nel frattempo, il codice nativo può aver letto o scritto memoria
   // già liberata e il risultato non è affidabile.
   for (const Napi::ObjectReference& ref : std::span(buffer_refs_).first(checked_refs_)) {
-    if (IsDetachedView(ref.Value())) {
+    const napi_value raw_ref = napi_fast::RawRefValue(env, ref);
+    if (napi_fast::TryRawViewData(env, raw_ref) == nullptr && IsDetachedView(Napi::Value(env, raw_ref))) [[unlikely]] {
       deferred_.Reject(Napi::Error::New(env, std::format("buffer argument: {}", kDetachedArgumentMessage)).Value());
       return;
     }
@@ -714,44 +725,41 @@ void FFIFunction::PreparedCall::Complete(Napi::Env env, bool open_scope) {
   }
 }
 
-void FFIFunction::CallWorker::Execute() {
+void FFIFunction::CallWorker::OnExecute(napi_env /*env*/, void* data) noexcept {
   // *** THREAD DEL WORKER - Nessun accesso a V8! ***
-  call_.Run(false);
+  static_cast<CallWorker*>(data)->call_.Run(false);
 }
 
-void FFIFunction::CallWorker::OnWorkComplete(Napi::Env env, napi_status status) {
+void FFIFunction::CallWorker::OnComplete(napi_env env, napi_status status, void* data) noexcept {
+  std::unique_ptr<CallWorker> self(static_cast<CallWorker*>(data));
   if (status != napi_ok) [[unlikely]] {
     if (env == nullptr || status == napi_closing || napi_fast::CannotRunJs(env)) {
-      Destroy();
       return;
     }
-    SetError(status == napi_cancelled ? "Asynchronous call cancelled" : "Asynchronous work did not complete");
-  }
-  // AsyncWorker salta il callback per napi_cancelled. Qui anche l'annullamento
-  // passa da OnError, sotto l'HandleScope gestito da AsyncWorker.
-  Napi::AsyncWorker::OnWorkComplete(env, napi_ok);
-}
-
-void FFIFunction::CallWorker::OnOK() {
-  try {
-    call_.Complete(Env(), false);
-  } catch (const Napi::Error& error) {
-    OnError(error);
-  } catch (const std::exception& error) {
-    if (!napi_fast::CannotRunJs(Env())) {
-      OnError(Napi::Error::New(Env(), error.what()));
-    }
-  }
-}
-
-void FFIFunction::CallWorker::OnError(const Napi::Error& error) {
-  if (napi_fast::CannotRunJs(Env())) {
+    Napi::HandleScope scope(env);
+    static_cast<void>(GuardNapiCall(env, [&]() -> napi_value {
+      const char* const msg =
+        status == napi_cancelled ? "Asynchronous call cancelled" : "Asynchronous work did not complete";
+      self->call_.Reject(Napi::Error::New(env, msg).Value());
+      return nullptr;
+    }));
     return;
   }
-  try {
-    call_.Reject(error.Value());
-  } catch (...) {
-  }
+  Napi::HandleScope scope(env);
+  static_cast<void>(GuardNapiCall(env, [&]() -> napi_value {
+    try {
+      self->call_.Complete(Napi::Env(env), false);
+    } catch (const Napi::Error& error) {
+      if (!napi_fast::CannotRunJs(env)) {
+        self->call_.Reject(error.Value());
+      }
+    } catch (const std::exception& error) {
+      if (!napi_fast::CannotRunJs(env)) {
+        self->call_.Reject(Napi::Error::New(env, error.what()).Value());
+      }
+    }
+    return nullptr;
+  }));
 }
 
 }  // namespace ctypes

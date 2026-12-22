@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/napi_fast.h"
 #include "runtime/shared.h"
 
 namespace ctypes {
@@ -56,6 +57,10 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   Napi::FunctionReference object_define_properties;
   // Chiave internalizzata "_buffer" per accessi frequenti in MarshalStructArg e StructType.
   Napi::Reference<Napi::Value> key_buffer;
+  // Nome risorsa persistente per napi_create_async_work in CallWorker.
+  Napi::Reference<Napi::String> async_resource_name;
+  // Arena per-environment degli ScalarFastBox / PointerFastBox (zero TLS, refcounted sui box vivi).
+  std::shared_ptr<napi_fast::ScalarBoxArena> scalar_box_arena = std::make_shared<napi_fast::ScalarBoxArena>();
 
   // Pool di snapshot per argomenti aggregati nei callback (non riusati, allineati a 8 byte).
   static constexpr size_t kCallbackSnapshotPoolSize = 8192;
@@ -219,6 +224,10 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   Napi::Value SetAggregateOwnershipHooks(const Napi::CallbackInfo& info);
   Napi::Value SetEntryExtrasConverter(const Napi::CallbackInfo& info);
   Napi::Value SetFuncPtrFallbackResolver(const Napi::CallbackInfo& info);
+  Napi::Value AttachScalarBox(const Napi::CallbackInfo& info);
+  Napi::Value RebindScalarBox(const Napi::CallbackInfo& info);
+  Napi::Value AttachPointerBox(const Napi::CallbackInfo& info);
+  Napi::Value InvalidatePointerBox(const Napi::CallbackInfo& info);
   // checkArgument(index, type, value): FFIFunction::CheckArgument.
   Napi::Value CheckArgument(const Napi::CallbackInfo& info);
   Napi::Value GetCallbackPoolStats(const Napi::CallbackInfo& info);

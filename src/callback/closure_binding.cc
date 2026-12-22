@@ -52,42 +52,29 @@ bool CallbackBaseData::PrepareSignature(Napi::Env env) {
   return true;
 }
 
-bool CallbackBaseData::ActivateClosure(aotffi::CallbackHandler handler,
+bool CallbackBaseData::ActivateClosure(aotffi::NoexceptCallbackHandler handler,
                                        void* context,
-                                       std::shared_ptr<void> strong_owner,
-                                       std::weak_ptr<void> weak_owner) {
+                                       std::shared_ptr<void> strong_owner) {
   const bool is_thread_safe = (handler == &ThreadSafeClosureHandler);
   return aotffi::ActivateCallbackSlot(slot_,
                                       {.sig = std::move(signature_),
-                                       .handler = handler,
                                        .context = context,
                                        .strong_owner = std::move(strong_owner),
-                                       .weak_owner = std::move(weak_owner),
-                                       .require_weak_lock = is_thread_safe,
-                                       .on_error = is_thread_safe ? OnCallbackErrorThreadSafe : OnCallbackErrorSync});
+                                       .on_error = is_thread_safe ? OnCallbackErrorThreadSafe : OnCallbackErrorSync},
+                                      handler);
 }
 
 bool CallbackBaseData::ActivateClosureSlot(aotffi::SlotHandle& external_slot,
-                                           aotffi::CallbackHandler handler,
+                                           aotffi::NoexceptCallbackHandler handler,
                                            void* context,
                                            std::shared_ptr<void> strong_owner) {
   const bool is_thread_safe = (handler == &ThreadSafeClosureHandler);
   return aotffi::ActivateCallbackSlot(external_slot,
                                       {.sig = std::move(signature_),
-                                       .handler = handler,
                                        .context = context,
                                        .strong_owner = std::move(strong_owner),
-                                       .weak_owner = {},
-                                       .require_weak_lock = false,
-                                       .on_error = is_thread_safe ? OnCallbackErrorThreadSafe : OnCallbackErrorSync});
-}
-
-void OrdinaryClosureHandler(void* ret, void** args, void* user_data) {
-  DispatchCallback(static_cast<CallbackData*>(user_data), ret, args);
-}
-
-void ThreadSafeClosureHandler(void* ret, void** args, void* user_data) {
-  DispatchThreadSafeNative(static_cast<ThreadSafeCallbackState*>(user_data), ret, args);
+                                       .on_error = is_thread_safe ? OnCallbackErrorThreadSafe : OnCallbackErrorSync},
+                                      handler);
 }
 
 }  // namespace ctypes

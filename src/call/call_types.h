@@ -150,6 +150,8 @@ struct TypedExtras {
       case CType::CTYPES_UINT32:
       case CType::CTYPES_INT64:
       case CType::CTYPES_UINT64:
+      case CType::CTYPES_LONG:
+      case CType::CTYPES_ULONG:
       case CType::CTYPES_SIZE_T:
       case CType::CTYPES_SSIZE_T:
       case CType::CTYPES_DOUBLE:
@@ -205,11 +207,13 @@ concept ArgumentList =
 struct FastFuncPtrData {
   void* fn_ptr = nullptr;
   CTypesAddon* addon = nullptr;
-  Napi::ObjectReference weak_state;
-  Napi::FunctionReference js_fallback;
+  Napi::ObjectReference weak_state{};
+  Napi::FunctionReference js_fallback{};
   uint32_t call_depth = 0;
+  CType arg0_type = CType::CTYPES_VOID;
   bool defer = false;
   bool use_full_entry = false;
+  bool allow_fixed_box = false;
 };
 
 }  // namespace ctypes

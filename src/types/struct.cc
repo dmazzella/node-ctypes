@@ -314,10 +314,6 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
   return obj;
 }
 
-Napi::Value StructType::ReadBuffer(const Napi::Buffer<uint8_t>& buffer) {
-  return ReadStructBytes(buffer.Env(), *struct_info_, buffer.Data(), buffer.Length());
-}
-
 Napi::Value StructType::Read(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   uint8_t* data = nullptr;

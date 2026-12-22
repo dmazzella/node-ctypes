@@ -153,6 +153,131 @@ CTYPES_ALWAYS_INLINE void MarshalNumber(const Napi::Value& val, double d, CType 
   }
 }
 
+// Compatibilità tra il CType di uno ScalarFastBox e un parametro fisso canonico.
+[[nodiscard]] constexpr bool MatchesFixedBoxCType(CType box_type, CType expected_type) noexcept {
+  if (box_type == expected_type) [[likely]] {
+    return true;
+  }
+  if constexpr (sizeof(long) == sizeof(int64_t)) {
+    if ((box_type == CType::CTYPES_LONG && expected_type == CType::CTYPES_INT64) ||
+        (box_type == CType::CTYPES_INT64 && expected_type == CType::CTYPES_LONG) ||
+        (box_type == CType::CTYPES_ULONG && expected_type == CType::CTYPES_UINT64) ||
+        (box_type == CType::CTYPES_UINT64 && expected_type == CType::CTYPES_ULONG)) {
+      return true;
+    }
+  } else if constexpr (sizeof(long) == sizeof(int32_t)) {
+    if ((box_type == CType::CTYPES_LONG && expected_type == CType::CTYPES_INT32) ||
+        (box_type == CType::CTYPES_INT32 && expected_type == CType::CTYPES_LONG) ||
+        (box_type == CType::CTYPES_ULONG && expected_type == CType::CTYPES_UINT32) ||
+        (box_type == CType::CTYPES_UINT32 && expected_type == CType::CTYPES_ULONG)) {
+      return true;
+    }
+  }
+  if constexpr (sizeof(size_t) == sizeof(uint64_t)) {
+    if ((box_type == CType::CTYPES_SIZE_T && expected_type == CType::CTYPES_UINT64) ||
+        (box_type == CType::CTYPES_UINT64 && expected_type == CType::CTYPES_SIZE_T) ||
+        (box_type == CType::CTYPES_SSIZE_T && expected_type == CType::CTYPES_INT64) ||
+        (box_type == CType::CTYPES_INT64 && expected_type == CType::CTYPES_SSIZE_T)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+template <typename T>
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryExtractBoxedArithmeticArg(napi_env env,
+                                                                     const napi_fast::ScalarBoxArena* arena,
+                                                                     napi_value val,
+                                                                     CType expected_type,
+                                                                     T& arg) noexcept {
+  static_assert(std::is_arithmetic_v<T>);
+  int32_t raw_ctype = 0;
+  const uint8_t* bytes = nullptr;
+  bool allow_fixed = false;
+  if (!napi_fast::TryUnwrapScalarFastBox(env, arena, val, raw_ctype, bytes, &allow_fixed) || !allow_fixed ||
+      !MatchesFixedBoxCType(static_cast<CType>(raw_ctype), expected_type)) {
+    return false;
+  }
+  if constexpr (std::same_as<T, bool>) {
+    arg = LoadAs<uint8_t>(bytes) != 0;
+  } else {
+    arg = LoadAs<T>(bytes);
+  }
+  return true;
+}
+
+template <typename StoreFn>
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryStoreBoxedFixedWith(napi_env env,
+                                                               const napi_fast::ScalarBoxArena* arena,
+                                                               napi_value val,
+                                                               CType expected_type,
+                                                               StoreFn&& store) noexcept {
+  int32_t raw_ctype = 0;
+  const uint8_t* bytes = nullptr;
+  bool allow_fixed = false;
+  if (!napi_fast::TryUnwrapScalarFastBox(env, arena, val, raw_ctype, bytes, &allow_fixed) || !allow_fixed ||
+      !MatchesFixedBoxCType(static_cast<CType>(raw_ctype), expected_type)) {
+    return false;
+  }
+  switch (expected_type) {
+    case CType::CTYPES_BOOL:
+      store(static_cast<uint8_t>(LoadAs<uint8_t>(bytes) != 0 ? 1 : 0));
+      return true;
+    case CType::CTYPES_INT8:
+      store(LoadAs<int8_t>(bytes));
+      return true;
+    case CType::CTYPES_UINT8:
+      store(LoadAs<uint8_t>(bytes));
+      return true;
+    case CType::CTYPES_CHAR:
+      store(static_cast<char>(LoadAs<uint8_t>(bytes)));
+      return true;
+    case CType::CTYPES_INT16:
+      store(LoadAs<int16_t>(bytes));
+      return true;
+    case CType::CTYPES_UINT16:
+      store(LoadAs<uint16_t>(bytes));
+      return true;
+    case CType::CTYPES_INT32:
+      store(LoadAs<int32_t>(bytes));
+      return true;
+    case CType::CTYPES_UINT32:
+      store(LoadAs<uint32_t>(bytes));
+      return true;
+    case CType::CTYPES_INT64:
+    case CType::CTYPES_SSIZE_T:
+      store(LoadAs<int64_t>(bytes));
+      return true;
+    case CType::CTYPES_UINT64:
+    case CType::CTYPES_SIZE_T:
+      store(LoadAs<uint64_t>(bytes));
+      return true;
+    case CType::CTYPES_LONG:
+      store(LoadAs<long>(bytes));
+      return true;
+    case CType::CTYPES_ULONG:
+      store(LoadAs<unsigned long>(bytes));
+      return true;
+    case CType::CTYPES_FLOAT:
+      store(LoadAs<float>(bytes));
+      return true;
+    case CType::CTYPES_DOUBLE:
+      store(LoadAs<double>(bytes));
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryStoreBoxedFixedScalar(napi_env env,
+                                                                 const napi_fast::ScalarBoxArena* arena,
+                                                                 napi_value val,
+                                                                 CType expected_type,
+                                                                 uint8_t* slot) noexcept {
+  return TryStoreBoxedFixedWith(env, arena, val, expected_type,
+                                [slot](auto value) noexcept { StoreArgument(slot, value); });
+}
+
 // Estrazione raw `napi_value -> T` condivisa tra UnarySameEntry e FastFuncPtrUnarySame.
 template <typename T>
 [[nodiscard]] CTYPES_ALWAYS_INLINE bool TryExtractRawArithmeticArg(napi_env env, napi_value val, T& arg) noexcept {

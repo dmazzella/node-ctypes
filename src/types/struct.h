@@ -27,7 +27,6 @@ class StructType : public Napi::ObjectWrap<StructType> {
  private:
   void EnsureDescriptorTemplate(Napi::Env env);
   void EnsureMutable(Napi::Env env) const;
-  Napi::Value ReadBuffer(const Napi::Buffer<uint8_t>& buffer);
   std::shared_ptr<StructInfo> struct_info_;
   const Napi::Reference<Napi::Value>* buffer_key_ = nullptr;
   Napi::ObjectReference descriptor_template_;

@@ -526,23 +526,18 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
     }
   });
 
-  it("snapshots a functional struct buffer exposed by a custom setter", () => {
+  it("snapshots a functional struct instance above pointer size before later adapters mutate it", () => {
     const Record = c.struct(Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`b${i}`, c.c_uint8])));
-    const set = Record.set;
-    let exposed;
-    Record.set = function (bytes, name, value) {
-      exposed = bytes;
-      return set.call(this, bytes, name, value);
-    };
+    const instance = Record.create({ b0: 7 });
     class Later extends c.c_int8 {
       static from_param(value) {
-        exposed[0] = 99;
+        instance.b0 = 99;
         return value;
       }
     }
     const call = lib.func("fixture_bytes_16_stack", c.c_int64, [...Array(7).fill(c.c_int64), Record, Later, c.c_uint16]);
-    assert.equal(call(...Array(7).fill(0n), { b0: 7 }, 0, 0), 7n);
-    assert.equal(exposed[0], 99);
+    assert.equal(call(...Array(7).fill(0n), instance, 0, 0), 7n);
+    assert.equal(instance.b0, 99);
   });
 
   it("keeps inferred signatures and each variadic named-prefix boundary distinct", { skip: SKIP_WINDOWS_ARM64_VARIADIC_FP }, async () => {
@@ -577,25 +572,105 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
     const first = new c.c_int32(7);
     const second = new c.c_double(1.5);
     const nested = new c.c_int32(11);
-    const bytes = second._buffer;
     const innerFirst = new c.c_uint32(4),
       innerSecond = new c.c_double(2);
     assert.equal(mixed(first, second, 3), 322);
     assert.equal(identity(nested), 11);
     let reads = 0;
-    Object.defineProperty(second, "_buffer", {
-      get() {
+    const secondAdapter = {
+      get _as_parameter_() {
         reads++;
         assert.equal(identity(nested), 11);
         assert.equal(mixed(innerFirst, innerSecond, 1), 124);
-        return bytes;
+        return second;
       },
-    });
+    };
     for (const last of [3, new c.c_uint32(3), { _as_parameter_: 3 }]) {
       reads = 0;
-      assert.equal(mixed(first, second, last), 322);
+      assert.equal(mixed(first, secondAdapter, last), 322);
       assert.equal(reads, 1);
     }
+  });
+
+  it("unboxes native ScalarFastBox instances across variadic, inferred, fixed and detached buffers", () => {
+    const inferred = lib.func("fixture_inferred_mixed", c.c_double, []);
+    const echoI32 = lib.func("fixture_scalar_i32", c.c_int32, [c.c_int32]);
+    const echoF64 = lib.func("fixture_scalar_double", c.c_double, [c.c_double]);
+    const mixedFixed = lib.func("fixture_exact_mixed", c.c_double, [c.c_int32, c.c_double, c.c_float, c.c_int32]);
+    const ptrI32 = c.CFUNCTYPE(c.c_int32, c.c_int32)(lib.symbol("fixture_scalar_i32"));
+    const variadicSum = lib.func("fixture_variadic_sum", c.c_int32, [c.c_void_p, c.c_int32]);
+
+    const i32 = new c.c_int32(7);
+    const f64 = new c.c_double(1.5);
+    const f32 = new c.c_float(2.25);
+    const i32b = new c.c_int32(8);
+
+    // Cold -> hot transitions + live `.value` mutations + `resize()`
+    for (let step = 0; step < 4; step++) {
+      i32.value = 10 + step;
+      f64.value = 1.5 + step;
+      assert.equal(echoI32(i32), 10 + step);
+      assert.equal(ptrI32(i32), 10 + step);
+      assert.equal(echoF64(f64), 1.5 + step);
+      assert.equal(inferred(i32, f64, 3), 300 + (10 + step) + 10 * (1.5 + step));
+      assert.equal(mixedFixed(i32, f64, f32, i32b), 10 + step + 2 * (1.5 + step) + 3 * 2.25 + 8);
+    }
+    c.resize(f64, 16);
+    f64.value = 4.25;
+    assert.equal(echoF64(f64), 4.25);
+    assert.equal(inferred(7, f64, 3), 349.5);
+
+    if (!SKIP_WINDOWS_ARM64_VARIADIC_FP) {
+      const variadicDouble = lib.func("fixture_variadic_double_sum", c.c_double, [c.c_int32]);
+      const ds = Array.from({ length: 10 }, (_, k) => new c.c_double(k + 0.25));
+      assert.equal(variadicDouble(10, ...ds), 47.5);
+      ds[0].value = 10.25;
+      assert.equal(variadicDouble(10, ...ds), 57.5);
+      const fs = [new c.c_float(1.5), new c.c_double(2.5)];
+      assert.equal(variadicDouble(2, ...fs), 4.0);
+      assert.equal(variadicDouble(2, ...fs), 4.0);
+    }
+
+    // Narrow promotions across repeated calls (CHAR zero-extension, INT8 sign-extension, BOOL)
+    const ch = new c.c_char(0xff);
+    const s8 = new c.c_int8(-5);
+    const b = new c.c_bool(true);
+    for (let k = 0; k < 3; k++) {
+      assert.equal(variadicSum(null, 3, ch, s8, b), 255 - 5 + 1);
+    }
+
+    // Subclass & HRESULT / VARIANT_BOOL compatibility boundaries
+    class SubI32 extends c.c_int32 {}
+    const takeSub = lib.func("fixture_scalar_i32", c.c_int32, [SubI32]);
+    assert.equal(takeSub(new SubI32(19)), 19);
+    assert.throws(() => takeSub(i32), c.ArgumentError);
+    const takeHr = lib.func("fixture_scalar_i32", c.c_int32, [c.HRESULT]);
+    assert.equal(takeHr(new c.HRESULT(5)), 5);
+    assert.throws(() => takeHr(i32), c.ArgumentError);
+    assert.equal(echoI32(new c.HRESULT(12)), 12);
+    assert.throws(() => lib.func("fixture_scalar_i16", c.c_int16, [c.c_int16])(new c.wintypes.VARIANT_BOOL(true)), c.ArgumentError);
+
+    // Detached backing ArrayBuffer after ScalarFastBox attachment must fail cleanly without UAF
+    if (typeof ArrayBuffer.prototype.transfer === "function") {
+      const ab = new ArrayBuffer(8);
+      const viewScalar = c.c_double.from_buffer(Buffer.from(ab));
+      viewScalar.value = 3.5;
+      assert.equal(echoF64(viewScalar), 3.5);
+      assert.equal(echoF64(viewScalar), 3.5);
+      ab.transfer();
+      assert.throws(() => echoF64(viewScalar), RangeError);
+      assert.throws(() => inferred(1, viewScalar, 2), RangeError);
+    }
+
+    // Defining a shadowing own `_buffer` property on a SimpleCData instance cannot desync JS and C++ reads
+    const unshadowed = new c.c_int32(77);
+    const fakeBuf = Buffer.alloc(4);
+    fakeBuf.writeInt32LE(999, 0);
+    Object.defineProperty(unshadowed, "_buffer", { value: fakeBuf, configurable: true });
+    assert.equal(echoI32(unshadowed), 77);
+    assert.equal(echoI32(unshadowed), 77);
+    assert.equal(Object.create(unshadowed) instanceof c.c_int32, true);
+    assert.throws(() => echoI32(Object.create(unshadowed)), c.ArgumentError);
   });
 
   it("marshals variadic integer suffixes across inline argument and type-storage boundaries", async () => {

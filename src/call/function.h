@@ -24,6 +24,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   CType return_type_ = CType::CTYPES_VOID;
   bool simple_call_ = false;
   bool entry_defer_ = false;
+  bool entry_allow_fixed_box_ = true;
   bool capture_last_error_ = false;
   bool capture_errno_ = false;
   bool struct_as_buffer_ = false;
@@ -36,6 +37,8 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   uint8_t unary_struct_size_ = 0;  // Layout già finalizzato per UnaryStructCall.
   std::vector<CType> arg_types_;
   uint8_t* struct_result_data_ = nullptr;
+  void* numeric_return_ptr_ = nullptr;
+  std::array<void*, 2> numeric_fast_args_{};
   NativeCallState native_plan_;
 
  public:
@@ -222,6 +225,12 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
                                  std::span<napi_value> args,
                                  Frame& frame,
                                  bool& matched) noexcept;
+  napi_value MatchVariadicExtras(napi_env env,
+                                 ExtraCallCache& plan,
+                                 size_t fixed_argc,
+                                 std::span<const napi_value> extra_args,
+                                 aotffi::DirectCallFrame& frame,
+                                 bool& matched) noexcept;
   CTYPES_NOINLINE static napi_value InferredEntryWithArgs(napi_env env,
                                                           napi_callback_info info,
                                                           FFIFunction* self,
@@ -230,10 +239,25 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   CTYPES_NOINLINE static napi_value InferredEntryWithSelf(napi_env env,
                                                           napi_callback_info info,
                                                           FFIFunction* self) noexcept;
+  CTYPES_NOINLINE static napi_value VariadicFrameEntryWithCount(napi_env env,
+                                                                napi_callback_info info,
+                                                                FFIFunction* self,
+                                                                size_t argc,
+                                                                std::span<const napi_value> preloaded = {}) noexcept;
   template <typename R>
   static napi_value UnaryStringEntry(napi_env env, napi_callback_info info) noexcept;
   CTYPES_NOINLINE static napi_value UnaryStringEntrySlow(napi_env env, napi_callback_info info) noexcept;
   CTYPES_NOINLINE static napi_value UnaryStringCapturedEntry(napi_env env, FFIFunction* self, const char* str) noexcept;
+  template <typename R, size_t Arity>
+  static napi_value VoidPtrPrefixEntry(napi_env env, napi_callback_info info) noexcept;
+  template <size_t Arity>
+  CTYPES_NOINLINE static napi_value VoidPtrPrefixEntrySlow(napi_env env,
+                                                           napi_callback_info info,
+                                                           FFIFunction* self,
+                                                           const napi_value* preloaded,
+                                                           size_t argc,
+                                                           uintptr_t ptr0 = 0,
+                                                           bool has_ptr0 = false) noexcept;
   // VerifiedView: `_callView` del wrapper JS, che ha appena letto byteLength
   // diverso da zero (vedi napi_fast::TryVerifiedViewData); altrimenti `call`.
   template <bool VerifiedView, typename R>
@@ -414,6 +438,9 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   // Un callback JS eseguito durante la chiamata può aver staccato un buffer
   // argomento: confronta l'epoch prima/dopo e solo allora controlla gli argomenti.
   [[nodiscard]] uint64_t CallbackEpoch() const noexcept { return addon_ != nullptr ? addon_->callback_epoch : 0; }
+  [[nodiscard]] const napi_fast::ScalarBoxArena* BoxArena() const noexcept {
+    return addon_ != nullptr ? addon_->scalar_box_arena.get() : nullptr;
+  }
   // Gli argomenti per cui `by_value(i)` è falso: la memoria di una struttura o
   // di un array per valore è copiata prima della chiamata.
   template <ArgumentList Args, std::predicate<size_t> ByValue>
@@ -573,19 +600,25 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
                                                          TypedExtras typed,
                                                          bool use_cached_result_handler = false);
 
-  class CallWorker : public Napi::AsyncWorker {
+  class CallWorker {
    public:
     template <typename... Args>
-    explicit CallWorker(Napi::Env env, Args&&... args)
-      : Napi::AsyncWorker(env, "ctypes:callAsync"), call_(env, std::forward<Args>(args)...) {}
+    explicit CallWorker(Napi::Env env, FFIFunction* parent, Args&&... args)
+      : work_(env,
+              parent->addon_ != nullptr ? napi_fast::RawRefValue(env, parent->addon_->async_resource_name) : nullptr,
+              &CallWorker::OnExecute,
+              &CallWorker::OnComplete,
+              this),
+        call_(env, parent, std::forward<Args>(args)...) {}
 
     PreparedCall& Call() noexcept { return call_; }
-    void Execute() override;
-    void OnWorkComplete(Napi::Env env, napi_status status) override;
-    void OnOK() override;
-    void OnError(const Napi::Error& error) override;
+    void Queue() { work_.Queue(); }
 
    private:
+    static void OnExecute(napi_env env, void* data) noexcept;
+    static void OnComplete(napi_env env, napi_status status, void* data) noexcept;
+
+    napi_fast::AsyncWorkHandle work_;
     PreparedCall call_;
   };
 
@@ -734,11 +767,22 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
     Napi::FunctionReference bind_scope;
   };
   std::unique_ptr<NumericCall> numeric_call_;
+  [[nodiscard]] std::unique_ptr<NumericCall> PrepareNumericCallStorage(Napi::Env env,
+                                                                       bool allow_empty_return_struct,
+                                                                       Napi::ArrayBuffer& out_storage,
+                                                                       size_t& out_base);
+  void CommitNumericCall(std::unique_ptr<NumericCall> nc) noexcept;
   [[nodiscard]] Napi::Function MakeNumericCall(Napi::Env env, Napi::Function raw_call);
   [[nodiscard]] napi_callback SelectNumericCodecInvoker() const noexcept;
   static napi_value NumericCodecInvoke(napi_env env, napi_callback_info info) noexcept;
   template <typename R>
   static napi_value NumericCodecInvokeFixed(napi_env env, napi_callback_info info) noexcept;
+  template <typename Pod, typename R>
+  static napi_value NumericCodecUnaryPod(napi_env env, napi_callback_info info) noexcept;
+  template <typename A0, typename Pod>
+  static napi_value NumericCodecScalarToPod(napi_env env, napi_callback_info info) noexcept;
+  template <typename Pod, typename R>
+  static napi_value NumericCodecBinaryPod(napi_env env, napi_callback_info info) noexcept;
   static Napi::Value NumericCodecSlowArg(const Napi::CallbackInfo& info);
   static Napi::Value NumericCodecWrapError(const Napi::CallbackInfo& info);
   static Napi::Value NumericCodecReadReturn(const Napi::CallbackInfo& info);

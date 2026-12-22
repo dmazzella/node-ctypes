@@ -11,6 +11,9 @@ namespace ctypes {
 // come errore. In entrambi i casi la vista riporta lunghezza zero: solo allora
 // serve il controllo completo, come isUnusableMemory in lib/memory/detached.js.
 [[nodiscard]] bool IsDetachedView(const Napi::Value& value) {
+  if (napi_fast::TryRawViewData(value.Env(), value) != nullptr) [[likely]] {
+    return false;
+  }
   if (!value.IsObject()) {
     return false;
   }
@@ -457,19 +460,23 @@ std::unique_ptr<FFIFunction::NumericGroup> FFIFunction::MakeNumericGroup(Napi::E
   return group;
 }
 
-Napi::Function FFIFunction::MakeNumericCall(Napi::Env env, Napi::Function raw_call) {
-  if (!addon_ || addon_->numeric_record_factory.IsEmpty() || fn_ptr_ == nullptr || raw_call_ || struct_as_buffer_ ||
-      scalar_as_buffer_ || needs_large_scratch_ || arg_types_.size() > MAX_INLINE_ARGS) {
-    return {};
+std::unique_ptr<FFIFunction::NumericCall> FFIFunction::PrepareNumericCallStorage(Napi::Env env,
+                                                                                 bool allow_empty_return_struct,
+                                                                                 Napi::ArrayBuffer& out_storage,
+                                                                                 size_t& out_base) {
+  if (!addon_ || fn_ptr_ == nullptr || scalar_as_buffer_ || needs_large_scratch_ ||
+      arg_types_.size() > MAX_INLINE_ARGS) {
+    return nullptr;
   }
   bool has_struct = return_type_ == CType::CTYPES_STRUCT;
   if (return_type_ == CType::CTYPES_STRUCT) {
-    if (!return_struct_info_ || return_struct_info_->GetSize() > kMaxSimpleStructReturn ||
+    if (!return_struct_info_ || (!allow_empty_return_struct && return_struct_info_->GetSize() == 0) ||
+        return_struct_info_->GetSize() > kMaxSimpleStructReturn ||
         return_struct_info_->GetAlignment() > kInlineReturnAlignment) {
-      return {};
+      return nullptr;
     }
   } else if (!IsDirectScalarReturn(return_type_)) {
-    return {};
+    return nullptr;
   }
 
   std::array<size_t, MAX_INLINE_ARGS> capacities{};
@@ -479,24 +486,66 @@ Napi::Function FFIFunction::MakeNumericCall(Napi::Env env, Napi::Function raw_ca
     if (type == CType::CTYPES_STRUCT) {
       has_struct = true;
       if (i >= arg_struct_infos_.size() || !arg_struct_infos_[i]) {
-        return {};
+        return nullptr;
       }
       const auto& layout = *arg_struct_infos_[i];
       if (layout.GetSize() > kMaxSimpleStructReturn || layout.GetAlignment() > kInlineReturnAlignment) {
-        return {};
+        return nullptr;
       }
       capacities[i] = std::max(ARG_SLOT_SIZE, (layout.GetSize() + 15) & ~size_t{15});
     } else if (IsRecordCodecScalar(type)) {
       capacities[i] = ARG_SLOT_SIZE;
     } else {
-      return {};
+      return nullptr;
     }
     data_bytes += capacities[i];
   }
   if (!has_struct) {
-    return {};
+    return nullptr;
   }
 
+  out_storage = Napi::ArrayBuffer::New(env, 32 + data_bytes);
+  auto* const raw = static_cast<uint8_t*>(out_storage.Data());
+  if (raw == nullptr || (reinterpret_cast<uintptr_t>(raw) & 7) != 0) {
+    return nullptr;
+  }
+  const size_t rem = reinterpret_cast<uintptr_t>(raw + 16) & 15;
+  out_base = rem == 0 ? 16 : 32 - rem;
+
+  auto nc = std::make_unique<NumericCall>();
+  nc->ctrl = reinterpret_cast<uint32_t*>(raw);
+  nc->return_ptr = raw + out_base;
+
+  size_t cursor = out_base + kMaxSimpleStructReturn;
+  for (size_t i = 0; i < arg_types_.size(); ++i) {
+    nc->arg_ptrs[i] = raw + cursor;
+    nc->arg_capacities[i] = capacities[i];
+    cursor += capacities[i];
+  }
+
+  uint32_t flags = 0;
+  if (!errcheck_callback_.IsEmpty()) {
+    flags |= NumericCall::kHasErrcheck;
+  }
+  if (pending_extras_argc_ != kAnyExtrasArgc || pending_typed_extras_ != 0 || pending_struct_extras_ != nullptr ||
+      pending_struct_set_ != nullptr) {
+    flags |= NumericCall::kHasPendingExtras;
+  }
+  *nc->ctrl = flags;
+  return nc;
+}
+
+void FFIFunction::CommitNumericCall(std::unique_ptr<NumericCall> nc) noexcept {
+  numeric_return_ptr_ = nc->return_ptr;
+  numeric_fast_args_[0] = nc->arg_ptrs[0];
+  numeric_fast_args_[1] = nc->arg_ptrs[1];
+  numeric_call_ = std::move(nc);
+}
+
+Napi::Function FFIFunction::MakeNumericCall(Napi::Env env, Napi::Function raw_call) {
+  if (!addon_ || addon_->numeric_record_factory.IsEmpty() || raw_call_ || struct_as_buffer_) {
+    return {};
+  }
   const auto factory = addon_->numeric_record_factory.Value();
   if (!factory.HasOwnProperty("call")) {
     return {};
@@ -506,13 +555,12 @@ Napi::Function FFIFunction::MakeNumericCall(Napi::Env env, Napi::Function raw_ca
     throw Napi::TypeError::New(env, "Expected a numeric call compiler");
   }
 
-  auto storage = Napi::ArrayBuffer::New(env, 32 + data_bytes);
-  auto* const raw = static_cast<uint8_t*>(storage.Data());
-  if (raw == nullptr || (reinterpret_cast<uintptr_t>(raw) & 7) != 0) {
+  Napi::ArrayBuffer storage;
+  size_t base = 0;
+  auto nc = PrepareNumericCallStorage(env, true, storage, base);
+  if (!nc) {
     return {};
   }
-  const size_t rem = reinterpret_cast<uintptr_t>(raw + 16) & 15;
-  const size_t base = rem == 0 ? 16 : 32 - rem;
 
   Napi::Value ret_shape = env.Null();
   if (return_type_ == CType::CTYPES_STRUCT) {
@@ -523,15 +571,10 @@ Napi::Function FFIFunction::MakeNumericCall(Napi::Env env, Napi::Function raw_ca
     ret_shape = described;
   }
 
-  auto nc = std::make_unique<NumericCall>();
-  nc->ctrl = reinterpret_cast<uint32_t*>(raw);
-  nc->return_ptr = raw + base;
-
-  size_t cursor = base + kMaxSimpleStructReturn;
+  auto* const raw = static_cast<uint8_t*>(storage.Data());
   const auto args_shapes = Napi::Array::New(env, arg_types_.size());
   for (size_t i = 0; i < arg_types_.size(); ++i) {
-    nc->arg_ptrs[i] = raw + cursor;
-    nc->arg_capacities[i] = capacities[i];
+    const size_t cursor = static_cast<size_t>(static_cast<uint8_t*>(nc->arg_ptrs[i]) - raw);
     Napi::Value entry;
     if (arg_types_[i] == CType::CTYPES_STRUCT) {
       const auto described = DescribeRecord(env, *arg_struct_infos_[i], true, cursor);
@@ -543,7 +586,6 @@ Napi::Function FFIFunction::MakeNumericCall(Napi::Env env, Napi::Function raw_ca
       entry = NumericField(env, arg_types_[i], cursor);
     }
     args_shapes.DefineProperty(Napi::PropertyDescriptor::Value(std::to_string(i), entry));
-    cursor += capacities[i];
   }
 
   const auto spec = Napi::Object::New(env);
@@ -572,85 +614,32 @@ Napi::Function FFIFunction::MakeNumericCall(Napi::Env env, Napi::Function raw_ca
     throw Napi::TypeError::New(env, "Numeric call compiler returned invalid handlers");
   }
 
-  uint32_t flags = 0;
-  if (!errcheck_callback_.IsEmpty()) {
-    flags |= NumericCall::kHasErrcheck;
-  }
-  if (pending_extras_argc_ != kAnyExtrasArgc || pending_typed_extras_ != 0 || pending_struct_extras_ != nullptr ||
-      pending_struct_set_ != nullptr) {
-    flags |= NumericCall::kHasPendingExtras;
-  }
-  *nc->ctrl = flags;
   nc->storage = Napi::Persistent(storage);
   if (library_ == nullptr) {
     nc->bind_scope = Napi::Persistent(bind_val.As<Napi::Function>());
   }
-  numeric_call_ = std::move(nc);
+  CommitNumericCall(std::move(nc));
   return call_val.As<Napi::Function>();
 }
 
 Napi::Value FFIFunction::InitNumericCall(const Napi::CallbackInfo& info) {
   const Napi::Env env = info.Env();
-  if (numeric_call_ != nullptr || !addon_ || fn_ptr_ == nullptr || scalar_as_buffer_ || needs_large_scratch_ ||
-      arg_types_.size() > MAX_INLINE_ARGS) {
+  if (numeric_call_ != nullptr) {
     return env.Undefined();
   }
-  bool has_struct = return_type_ == CType::CTYPES_STRUCT;
-  if (return_type_ == CType::CTYPES_STRUCT) {
-    if (!return_struct_info_ || return_struct_info_->GetSize() == 0 ||
-        return_struct_info_->GetSize() > kMaxSimpleStructReturn ||
-        return_struct_info_->GetAlignment() > kInlineReturnAlignment) {
-      return env.Undefined();
-    }
-  } else if (!IsDirectScalarReturn(return_type_)) {
+  Napi::ArrayBuffer storage;
+  size_t base = 0;
+  auto nc = PrepareNumericCallStorage(env, false, storage, base);
+  if (!nc) {
     return env.Undefined();
   }
 
-  std::array<size_t, MAX_INLINE_ARGS> capacities{};
-  size_t data_bytes = kMaxSimpleStructReturn;
-  for (size_t i = 0; i < arg_types_.size(); ++i) {
-    const CType type = arg_types_[i];
-    if (type == CType::CTYPES_STRUCT) {
-      has_struct = true;
-      if (i >= arg_struct_infos_.size() || !arg_struct_infos_[i]) {
-        return env.Undefined();
-      }
-      const auto& layout = *arg_struct_infos_[i];
-      if (layout.GetSize() > kMaxSimpleStructReturn || layout.GetAlignment() > kInlineReturnAlignment) {
-        return env.Undefined();
-      }
-      capacities[i] = std::max(ARG_SLOT_SIZE, (layout.GetSize() + 15) & ~size_t{15});
-    } else if (IsRecordCodecScalar(type)) {
-      capacities[i] = ARG_SLOT_SIZE;
-    } else {
-      return env.Undefined();
-    }
-    data_bytes += capacities[i];
-  }
-  if (!has_struct) {
-    return env.Undefined();
-  }
-
-  auto storage = Napi::ArrayBuffer::New(env, 32 + data_bytes);
   auto* const raw = static_cast<uint8_t*>(storage.Data());
-  if (raw == nullptr || (reinterpret_cast<uintptr_t>(raw) & 7) != 0) {
-    return env.Undefined();
-  }
-  const size_t rem = reinterpret_cast<uintptr_t>(raw + 16) & 15;
-  const size_t base = rem == 0 ? 16 : 32 - rem;
-
-  auto nc = std::make_unique<NumericCall>();
-  nc->ctrl = reinterpret_cast<uint32_t*>(raw);
-  nc->return_ptr = raw + base;
-
-  size_t cursor = base + kMaxSimpleStructReturn;
   const auto arg_offsets = Napi::Array::New(env, arg_types_.size());
   for (size_t i = 0; i < arg_types_.size(); ++i) {
-    nc->arg_ptrs[i] = raw + cursor;
-    nc->arg_capacities[i] = capacities[i];
+    const size_t cursor = static_cast<size_t>(static_cast<uint8_t*>(nc->arg_ptrs[i]) - raw);
     arg_offsets.DefineProperty(
       Napi::PropertyDescriptor::Value(std::to_string(i), Napi::Number::New(env, static_cast<double>(cursor))));
-    cursor += capacities[i];
   }
 
   const Napi::Object self = Value();
@@ -661,20 +650,11 @@ Napi::Value FFIFunction::InitNumericCall(const Napi::CallbackInfo& info) {
   const Napi::Function slow_arg = Napi::Function::New<&FFIFunction::NumericCodecSlowArg>(env, "slowArg", this);
   napi_fast::DefineProperties(env, slow_arg, std::span(&owner_prop, 1));
 
-  uint32_t flags = 0;
-  if (!errcheck_callback_.IsEmpty()) {
-    flags |= NumericCall::kHasErrcheck;
-  }
-  if (pending_extras_argc_ != kAnyExtrasArgc || pending_typed_extras_ != 0 || pending_struct_extras_ != nullptr ||
-      pending_struct_set_ != nullptr) {
-    flags |= NumericCall::kHasPendingExtras;
-  }
-  *nc->ctrl = flags;
   nc->storage = Napi::Persistent(storage);
   if (library_ == nullptr && info.Length() >= 1 && info[0].IsFunction()) {
     nc->bind_scope = Napi::Persistent(info[0].As<Napi::Function>());
   }
-  numeric_call_ = std::move(nc);
+  CommitNumericCall(std::move(nc));
 
   const auto out = Napi::Object::New(env);
   out.DefineProperty(Napi::PropertyDescriptor::Value("storage", storage));
@@ -689,8 +669,7 @@ Napi::Value FFIFunction::InitNumericCall(const Napi::CallbackInfo& info) {
 
 napi_value FFIFunction::NumericCodecInvoke(napi_env env, napi_callback_info info) noexcept {
   void* data = nullptr;
-  size_t argc = 0;
-  if (!napi_fast::TryGetArityAndData(env, info, argc, data)) [[unlikely]] {
+  if (!napi_fast::TryGetData(env, info, data)) [[unlikely]] {
     return napi_fast::RaiseNapiStatusError(env, napi_generic_failure);
   }
   auto* const self = static_cast<FFIFunction*>(data);

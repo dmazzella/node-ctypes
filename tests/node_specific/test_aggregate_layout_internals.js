@@ -32,13 +32,6 @@ describe("Node aggregate accessors, native descriptors and owner bookkeeping", f
     assert.deepStrictEqual(Derived.toObject(d), { x: 1, y: 2, z: 3 });
   });
 
-  it("assigning _structDef = null rebuilds the layout", function () {
-    class Late extends Structure {}
-    Late._fields_ = [["a", c_int64]];
-    Late._structDef = null;
-    assert.strictEqual(sizeof(Late), 8);
-  });
-
   it("get(), set() and toObject() use the byte order of the structure", function () {
     class Wire extends BigEndianStructure {
       static _fields_ = [["magic", c_uint32]];

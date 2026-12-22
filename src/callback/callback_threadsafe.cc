@@ -25,17 +25,17 @@ uintptr_t NativeContextAddress(Napi::Env env, const Napi::Value& value) {
 }
 
 // Esegue la funzione JS sul thread host tracciando active_call per setNativeError.
-void InvokeThreadSafeCallback(Napi::Env env,
+void InvokeThreadSafeCallback(napi_env env,
                               napi_value raw_fn,
                               ThreadSafeCallbackData* data,
                               void** args,
                               void* ret,
                               const char* default_error,
-                              PendingCallbackCall* call = nullptr) {
+                              PendingCallbackCall* call = nullptr) noexcept {
   struct ActiveCall {
     ThreadSafeCallbackData* data;
     PendingCallbackCall* previous;
-    ~ActiveCall() { data->active_call = previous; }
+    ~ActiveCall() noexcept { data->active_call = previous; }
   } active{data, std::exchange(data->active_call, call)};
 
   InvokeCallbackOnJsThread(env, raw_fn, data, args, ret, default_error, "ThreadSafeCallbackError");
@@ -72,12 +72,8 @@ bool DispatchThreadSafeCallback(Napi::Env env,
     ZeroCallbackReturn(*data, call->ret);
     return true;
   }
-  try {
-    InvokeThreadSafeCallback(env, static_cast<napi_value>(js_callback), data, call->args, call->ret,
-                             "Unknown error in thread-safe callback (external thread)", call);
-  } catch (...) {
-    ZeroCallbackReturn(*data, call->ret);
-  }
+  InvokeThreadSafeCallback(static_cast<napi_env>(env), static_cast<napi_value>(js_callback), data, call->args,
+                           call->ret, "Unknown error in thread-safe callback (external thread)", call);
   return true;
 }
 
@@ -145,7 +141,10 @@ void CallThreadSafeCallback(Napi::Env env,
   }
 }
 
-CTYPES_NOINLINE void DispatchThreadSafeSlow(ThreadSafeCallbackState* data, void* ret, void** args, bool host_thread) {
+CTYPES_NOINLINE void DispatchThreadSafeSlow(ThreadSafeCallbackState* data,
+                                            void* ret,
+                                            void** args,
+                                            bool host_thread) noexcept {
   // Thread esterno (o host con nativeContext): ogni invocazione ha il proprio
   // stato, così chiamate concorrenti o rientranti ricevono ciascuna il proprio risultato.
   try {
@@ -154,8 +153,8 @@ CTYPES_NOINLINE void DispatchThreadSafeSlow(ThreadSafeCallbackState* data, void*
     NativeCallbackScope context(*data, *call, !host_thread);
 
     if (host_thread) {
-      InvokeThreadSafeCallback(data->js_function_ref.Env(), nullptr, data, args, ret,
-                               "Unknown error in thread-safe callback", call.get());
+      InvokeThreadSafeCallback(data->raw_env, nullptr, data, args, ret, "Unknown error in thread-safe callback",
+                               call.get());
       return;
     }
     auto payload = std::make_unique<PendingCallback>(call);
@@ -210,7 +209,7 @@ CTYPES_NOINLINE void DispatchThreadSafeSlow(ThreadSafeCallbackState* data, void*
 }
 
 // Handler per ThreadSafeCallback
-void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** args) {
+void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** args) noexcept {
   if (data->released.load(std::memory_order_acquire)) [[unlikely]] {
     ZeroCallbackReturn(*data, ret);
     return;
@@ -219,11 +218,15 @@ void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** a
   const bool host_thread = SameThreadId(CurrentThreadId(), data->thread_id);
   if (host_thread && !data->native_context) [[likely]] {
     // Percorso veloce: chiamata diretta sul thread host senza nativeContext.
-    InvokeCallbackOnJsThread(data->js_function_ref.Env(), nullptr, data, args, ret,
-                             "Unknown error in thread-safe callback", "ThreadSafeCallbackError");
+    InvokeCallbackOnJsThread(data->raw_env, nullptr, data, args, ret, "Unknown error in thread-safe callback",
+                             "ThreadSafeCallbackError");
     return;
   }
   DispatchThreadSafeSlow(data, ret, args, host_thread);
+}
+
+void ThreadSafeClosureHandler(void* ret, void** args, void* user_data) noexcept {
+  DispatchThreadSafeNative(static_cast<ThreadSafeCallbackState*>(user_data), ret, args);
 }
 
 Napi::Function ThreadSafeCallback::GetClass(Napi::Env env) {
@@ -234,6 +237,7 @@ Napi::Function ThreadSafeCallback::GetClass(Napi::Env env) {
                        InstanceMethod("release", &ThreadSafeCallback::Release),
                        InstanceMethod("setErrorHandler", &ThreadSafeCallback::SetErrorHandler),
                        InstanceMethod("_setObjectResultConverter", &ThreadSafeCallback::SetObjectResultConverter),
+                       InstanceMethod("_setSlabNotifier", &ThreadSafeCallback::SetSlabNotifier),
                        InstanceMethod("getLastError", &ThreadSafeCallback::GetLastError),
                        InstanceMethod("ref", &ThreadSafeCallback::Ref),
                        InstanceMethod("unref", &ThreadSafeCallback::Unref),
@@ -261,7 +265,7 @@ ThreadSafeCallback::ThreadSafeCallback(const Napi::CallbackInfo& info) : Napi::O
   data_->addon = env.GetInstanceData<CTypesAddon>();
   const Napi::Function js_func = PrepareCallbackFunction(info, *data_);
   data_->js_function_ref = Napi::Persistent(js_func);
-  data_->buffer_allocator_ref = CallbackBufferAllocator(info, data_->use_native_snapshot_pool);
+  data_->buffer_allocator_ref = CallbackBufferAllocator(info, *data_);
 
   if (info.Length() > 5 && !info[5].IsUndefined()) {
     if (!info[5].IsObject() || info[5].IsNull()) {
@@ -343,6 +347,7 @@ void ThreadSafeCallback::ReleaseResources() {
       }
     }
     ResetCallbackRefs(*data_);
+    data_->ResetSlabRefs();
   }
 }
 
@@ -352,6 +357,10 @@ Napi::Value ThreadSafeCallback::SetErrorHandler(const Napi::CallbackInfo& info) 
 
 Napi::Value ThreadSafeCallback::SetObjectResultConverter(const Napi::CallbackInfo& info) {
   return CallbackSetObjectResultConverter(info, data_.get(), "ThreadSafeCallback has been released");
+}
+
+Napi::Value ThreadSafeCallback::SetSlabNotifier(const Napi::CallbackInfo& info) {
+  return CallbackSetSlabNotifier(info, data_.get(), "ThreadSafeCallback has been released");
 }
 
 Napi::Value ThreadSafeCallback::GetLastError(const Napi::CallbackInfo& info) {

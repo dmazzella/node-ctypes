@@ -123,7 +123,10 @@ napi_value FastFuncPtrUnarySame(napi_env env, napi_callback_info info) noexcept 
     return FastFuncPtrSlow(env, info, d, argv.data(), argc, argc <= 1);
   }
   T arg{};
-  if (!TryExtractRawArithmeticArg<T>(env, argv[0], arg)) [[unlikely]] {
+  if (!TryExtractRawArithmeticArg<T>(env, argv[0], arg) &&
+      (!d->allow_fixed_box ||
+       !TryExtractBoxedArithmeticArg<T>(env, d->addon != nullptr ? d->addon->scalar_box_arena.get() : nullptr, argv[0],
+                                        d->arg0_type, arg))) [[unlikely]] {
     return FastFuncPtrSlow(env, info, d, argv.data(), 1, true);
   }
   RawFastCallGuard guard;
@@ -180,10 +183,13 @@ Napi::Value FFIFunction::MakeFastFuncPtr(const Napi::CallbackInfo& info) {
   bool lossless = false;
   const uint64_t addr = info[0].As<Napi::BigInt>().Uint64Value(&lossless);
   Napi::Object state = info[1].As<Napi::Object>();
+  const bool allow_fixed_box = info.Length() < 6 || info[5].IsUndefined() || info[5].ToBoolean().Value();
   auto owned = std::make_unique<FastFuncPtrData>(FastFuncPtrData{
     .fn_ptr = reinterpret_cast<void*>(addr),
     .addon = addon_,
     .weak_state = Napi::Weak(state),
+    .arg0_type = arg_types_.empty() ? CType::CTYPES_VOID : arg_types_[0],
+    .allow_fixed_box = allow_fixed_box,
   });
   FastFuncPtrData* const raw = owned.get();
   auto ext = Napi::External<FastFuncPtrData>::New(env, raw, [](Napi::Env, FastFuncPtrData* p) { delete p; });

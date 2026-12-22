@@ -9,6 +9,7 @@
 namespace aotffi {
 
 using CallbackHandler = void (*)(void* ret, void** args, void* context);
+using NoexceptCallbackHandler = void (*)(void* ret, void** args, void* context) noexcept;
 using CallbackErrorHook = void (*)(void* context, const char* message) noexcept;
 
 class SlotHandle {
@@ -58,6 +59,9 @@ struct CallbackPoolStats {
 
 [[nodiscard]] bool AllocateCallbackSlot(SlotHandle& out_handle, void*& out_code_ptr) noexcept;
 [[nodiscard]] bool ActivateCallbackSlot(const SlotHandle& handle, CallbackSlotConfig config);
+[[nodiscard]] bool ActivateCallbackSlot(const SlotHandle& handle,
+                                        CallbackSlotConfig config,
+                                        NoexceptCallbackHandler noexcept_handler);
 [[nodiscard]] CallbackPoolStats GetCallbackPoolStats() noexcept;
 
 [[nodiscard]] inline bool CreateCallbackSlot(CallbackSlotConfig config, SlotHandle& out_handle, void*& out_code_ptr) {
@@ -67,6 +71,23 @@ struct CallbackPoolStats {
     return false;
   }
   if (!ActivateCallbackSlot(slot, std::move(config))) {
+    return false;
+  }
+  out_handle = std::move(slot);
+  out_code_ptr = code;
+  return true;
+}
+
+[[nodiscard]] inline bool CreateCallbackSlot(CallbackSlotConfig config,
+                                             NoexceptCallbackHandler noexcept_handler,
+                                             SlotHandle& out_handle,
+                                             void*& out_code_ptr) {
+  SlotHandle slot;
+  void* code = nullptr;
+  if (!AllocateCallbackSlot(slot, code)) {
+    return false;
+  }
+  if (!ActivateCallbackSlot(slot, std::move(config), noexcept_handler)) {
     return false;
   }
   out_handle = std::move(slot);

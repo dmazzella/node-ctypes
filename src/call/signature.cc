@@ -9,7 +9,7 @@ bool FFIFunction::PrepareFFI(Napi::Env env) {
     return true;
   }
   const auto ret = DescribeValue(return_type_, return_struct_info_.get(), return_array_info_.get());
-  std::array<aotffi::TypeDesc, 8> local;
+  std::array<aotffi::TypeDesc, MAX_INLINE_ARGS> local;
   std::vector<aotffi::TypeDesc> overflow;
   if (arg_types_.size() > local.size()) {
     overflow.resize(arg_types_.size());
@@ -32,15 +32,20 @@ bool FFIFunction::PrepareExtraFFI(Napi::Env env, ExtraCallCache& entry) {
   }
   const size_t fixed_args = arg_types_.size();
   const std::span<const CType> extras = entry.ExtraTypes();
-  std::vector<aotffi::TypeDesc> descs;
-  descs.reserve(entry.total_args);
+  const size_t total = fixed_args + extras.size();
+  std::array<aotffi::TypeDesc, MAX_INLINE_ARGS> local;
+  std::vector<aotffi::TypeDesc> overflow;
+  if (total > local.size()) {
+    overflow.resize(total);
+  }
+  const auto descs = overflow.empty() ? std::span(local).first(total) : std::span(overflow);
   for (size_t i = 0; i < fixed_args; ++i) {
-    descs.push_back(DescribeValue(arg_types_[i], arg_struct_infos_[i].get(), arg_array_infos_[i].get()));
+    descs[i] = DescribeValue(arg_types_[i], arg_struct_infos_[i].get(), arg_array_infos_[i].get());
   }
   for (size_t i = 0; i < extras.size(); ++i) {
     const StructInfo* extra_struct =
       (i < entry.extra_structs.size() && entry.extra_structs[i]) ? entry.extra_structs[i].get() : nullptr;
-    descs.push_back(DescribeValue(extras[i], extra_struct, nullptr));
+    descs[fixed_args + i] = DescribeValue(extras[i], extra_struct, nullptr);
   }
 
   if (!entry.plan.Prepare(DescribeValue(return_type_, return_struct_info_.get(), return_array_info_.get()), descs,
@@ -86,14 +91,19 @@ bool FFIFunction::PrepareAsyncFFI(Napi::Env env,
             state.signature_->types.begin() + static_cast<ptrdiff_t>(expected_argc));
   state.signature_->structs.assign(extra_structs.begin(), extra_structs.end());
 
-  std::vector<aotffi::TypeDesc> descs;
-  descs.reserve(argc);
+  const size_t total = expected_argc + extra_types.size();
+  std::array<aotffi::TypeDesc, MAX_INLINE_ARGS> local;
+  std::vector<aotffi::TypeDesc> overflow;
+  if (total > local.size()) {
+    overflow.resize(total);
+  }
+  const auto descs = overflow.empty() ? std::span(local).first(total) : std::span(overflow);
   for (size_t i = 0; i < expected_argc; ++i) {
-    descs.push_back(DescribeValue(arg_types_[i], arg_struct_infos_[i].get(), arg_array_infos_[i].get()));
+    descs[i] = DescribeValue(arg_types_[i], arg_struct_infos_[i].get(), arg_array_infos_[i].get());
   }
   for (size_t i = 0; i < extra_types.size(); ++i) {
     const StructInfo* extra_struct = (i < extra_structs.size() && extra_structs[i]) ? extra_structs[i].get() : nullptr;
-    descs.push_back(DescribeValue(extra_types[i], extra_struct, nullptr));
+    descs[expected_argc + i] = DescribeValue(extra_types[i], extra_struct, nullptr);
   }
 
   if (!state.signature_->plan.Prepare(DescribeValue(return_type_, return_struct_info_.get(), return_array_info_.get()),

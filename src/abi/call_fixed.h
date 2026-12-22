@@ -40,6 +40,7 @@ inline constexpr Abi kAbi = Abi::None;
 #endif
 
 using Invoker = FixedInvoker;
+inline constexpr size_t kMaxHomogeneousInt32Args = 12;
 
 #if CTYPES_DIRECT_ABI_64
 static_assert(sizeof(void*) == 8);
@@ -187,33 +188,30 @@ template <Scalar T>
   }
 }
 
-template <DirectResult R, DirectValue... A, size_t... Is>
-inline void InvokeImpl(void* fn, [[maybe_unused]] void** args, [[maybe_unused]] void* ret, std::index_sequence<Is...>) {
+template <DirectResult R, DirectValue... A>
+inline R CallDirectValue(void* fn, A... a) {
   if constexpr (kAbi == Abi::SysV && (kSysvUsesSse<A> || ...)) {
     // SysV x86-64: prototipo con ... così AL riporta il numero di registri XMM usati
     // senza promuovere gli argomenti dichiarati prima di ... (float resta float).
     using Fn = R (*)(A..., ...);
-    if constexpr (std::is_void_v<R>) {
-      reinterpret_cast<Fn>(fn)(LoadAs<A>(args[Is])...);
-    } else {
-      StoreReturnValue(ret, reinterpret_cast<Fn>(fn)(LoadAs<A>(args[Is])...));
-    }
+    return reinterpret_cast<Fn>(fn)(a...);
   } else if constexpr (kAbi == Abi::Win64 && sizeof...(A) >= 2 && (std::is_floating_point_v<A> || ...) &&
                        (Scalar<A> && ...)) {
     // Win64: per >= 2 argomenti scalari con FP il prototipo variadico duplica in XMM e GP.
     using Fn = R (*)(...);
-    if constexpr (std::is_void_v<R>) {
-      reinterpret_cast<Fn>(fn)(ToWin64DualReg(LoadAs<A>(args[Is]))...);
-    } else {
-      StoreReturnValue(ret, reinterpret_cast<Fn>(fn)(ToWin64DualReg(LoadAs<A>(args[Is]))...));
-    }
+    return reinterpret_cast<Fn>(fn)(ToWin64DualReg(a)...);
   } else {
     using Fn = R (*)(A...);
-    if constexpr (std::is_void_v<R>) {
-      reinterpret_cast<Fn>(fn)(LoadAs<A>(args[Is])...);
-    } else {
-      StoreReturnValue(ret, reinterpret_cast<Fn>(fn)(LoadAs<A>(args[Is])...));
-    }
+    return reinterpret_cast<Fn>(fn)(a...);
+  }
+}
+
+template <DirectResult R, DirectValue... A, size_t... Is>
+inline void InvokeImpl(void* fn, [[maybe_unused]] void** args, [[maybe_unused]] void* ret, std::index_sequence<Is...>) {
+  if constexpr (std::is_void_v<R>) {
+    CallDirectValue<void, A...>(fn, LoadAs<A>(args[Is])...);
+  } else {
+    StoreReturnValue(ret, CallDirectValue<R, A...>(fn, LoadAs<A>(args[Is])...));
   }
 }
 
@@ -508,12 +506,47 @@ constexpr Invoker VisitAggregate(AggregateShape shape, Factory make) {
   }
 }
 
+[[nodiscard]] constexpr bool MatchesI32(CType type) noexcept {
+  return type == CType::CTYPES_INT32 || (sizeof(long) == 4 && type == CType::CTYPES_LONG) ||
+         (sizeof(wchar_t) == 4 && std::is_signed_v<wchar_t> && type == CType::CTYPES_WCHAR);
+}
+
+[[nodiscard]] constexpr bool MatchesU32(CType type) noexcept {
+  return type == CType::CTYPES_UINT32 || (sizeof(unsigned long) == 4 && type == CType::CTYPES_ULONG) ||
+         (sizeof(wchar_t) == 4 && std::is_unsigned_v<wchar_t> && type == CType::CTYPES_WCHAR);
+}
+
+[[nodiscard]] constexpr bool MatchesI64(CType type) noexcept {
+  return type == CType::CTYPES_INT64 || type == CType::CTYPES_SSIZE_T ||
+         (sizeof(long) == 8 && type == CType::CTYPES_LONG);
+}
+
+[[nodiscard]] constexpr bool MatchesU64(CType type) noexcept {
+  return type == CType::CTYPES_UINT64 || type == CType::CTYPES_SIZE_T ||
+         (sizeof(unsigned long) == 8 && type == CType::CTYPES_ULONG);
+}
+
 // c_bool come uint8_t (stessa ABI): un byte diverso da 0/1 restituito dalla
 // funzione C non è un bool C++ valido.
 template <typename Factory>
 constexpr Invoker VisitScalar(CType type, Factory make) {
   if (type == CType::CTYPES_BOOL) {
     return make.template operator()<uint8_t>();
+  }
+  if (type == CType::CTYPES_POINTER) {
+    return make.template operator()<uintptr_t>();
+  }
+  if (MatchesI32(type)) {
+    return make.template operator()<int32_t>();
+  }
+  if (MatchesU32(type)) {
+    return make.template operator()<uint32_t>();
+  }
+  if (MatchesI64(type)) {
+    return make.template operator()<int64_t>();
+  }
+  if (MatchesU64(type)) {
+    return make.template operator()<uint64_t>();
   }
   return VisitScalarCType(type, make, []() -> Invoker { return nullptr; });
 }
@@ -528,6 +561,41 @@ template <typename T>
   return matches;
 }
 
+inline constexpr size_t kPtrCoreCount = 6;
+
+template <size_t Code>
+using PtrCoreArg = std::conditional_t<
+  Code == 0,
+  int32_t,
+  std::conditional_t<
+    Code == 1,
+    uint32_t,
+    std::conditional_t<Code == 2,
+                       int64_t,
+                       std::conditional_t<Code == 3, uint64_t, std::conditional_t<Code == 4, double, float>>>>>;
+
+[[nodiscard]] constexpr int PtrCoreCode(CType type) noexcept {
+  if (MatchesI32(type)) {
+    return 0;
+  }
+  if (MatchesU32(type)) {
+    return 1;
+  }
+  if (MatchesI64(type)) {
+    return 2;
+  }
+  if (MatchesU64(type)) {
+    return 3;
+  }
+  if (type == CType::CTYPES_DOUBLE) {
+    return 4;
+  }
+  if (type == CType::CTYPES_FLOAT) {
+    return 5;
+  }
+  return -1;
+}
+
 template <size_t Code>
 using CoreArg = std::conditional_t<Code == 0, int32_t, std::conditional_t<Code == 1, double, float>>;
 
@@ -537,6 +605,15 @@ constexpr Invoker BuildCore() {
     return &Invoke<R, Acc...>;
   } else {
     return BuildCore<Code / kArgClassCount, N - 1, R, Acc..., CoreArg<Code % kArgClassCount>>();
+  }
+}
+
+template <size_t Code, size_t N, typename R, typename... Acc>
+constexpr Invoker BuildPtrPrefix() {
+  if constexpr (N == 0) {
+    return &Invoke<R, uintptr_t, Acc...>;
+  } else {
+    return BuildPtrPrefix<Code / kPtrCoreCount, N - 1, R, Acc..., PtrCoreArg<Code % kPtrCoreCount>>();
   }
 }
 
@@ -552,6 +629,14 @@ constexpr auto MakeRow(std::index_sequence<Codes...>) {
 template <typename R, size_t N>
 inline constexpr auto kRow = MakeRow<R, N>(std::make_index_sequence<Pow(kArgClassCount, N)>{});
 
+template <typename R, size_t TailN, size_t... Codes>
+constexpr auto MakePtrRow(std::index_sequence<Codes...>) {
+  return std::array<Invoker, sizeof...(Codes)>{BuildPtrPrefix<Codes, TailN, R>()...};
+}
+
+template <typename R, size_t TailN>
+inline constexpr auto kPtrRow = MakePtrRow<R, TailN>(std::make_index_sequence<Pow(kPtrCoreCount, TailN)>{});
+
 template <typename R>
 Invoker SelectCore(size_t count, size_t code) {
   switch (count) {
@@ -561,6 +646,18 @@ Invoker SelectCore(size_t count, size_t code) {
       return kRow<R, 3>[code];
     case 4:
       return kRow<R, 4>[code];
+    default:
+      return nullptr;
+  }
+}
+
+template <typename R>
+Invoker SelectPtrCore(size_t tail_count, size_t code) {
+  switch (tail_count) {
+    case 2:
+      return kPtrRow<R, 2>[code];
+    case 3:
+      return kPtrRow<R, 3>[code];
     default:
       return nullptr;
   }
@@ -615,6 +712,34 @@ Invoker SelectForResult(std::span<const CType> args) {
       return SelectCore<R>(args.size(), code);
     }
   }
+  if (args[0] == CType::CTYPES_POINTER) {
+    if (std::ranges::all_of(args, [](CType type) { return type == CType::CTYPES_POINTER; })) {
+      return SelectHomogeneous<R, uintptr_t>(args.size());
+    }
+    if (args.size() == 2) {
+      if (args[1] == CType::CTYPES_POINTER) {
+        return nullptr;
+      }
+      return VisitScalar(args[1], []<Scalar A1>() -> Invoker { return &Invoke<R, uintptr_t, A1>; });
+    }
+    if constexpr (std::is_void_v<R> || std::same_as<R, int32_t> || std::same_as<R, uint32_t> ||
+                  std::same_as<R, int64_t> || std::same_as<R, uint64_t> || std::same_as<R, uintptr_t> ||
+                  std::same_as<R, double> || std::same_as<R, float>) {
+      size_t code = 0;
+      size_t weight = 1;
+      for (const CType type : args.subspan(1)) {
+        const int c = PtrCoreCode(type);
+        if (c < 0) {
+          return nullptr;
+        }
+        code += static_cast<size_t>(c) * weight;
+        weight *= kPtrCoreCount;
+      }
+      return SelectPtrCore<R>(args.size() - 1, code);
+    } else {
+      return nullptr;
+    }
+  }
   return VisitScalar(args[0], [args]<Scalar A>() -> Invoker {
     if constexpr (!std::is_void_v<R> && !std::same_as<R, A>) {
       return nullptr;
@@ -625,6 +750,119 @@ Invoker SelectForResult(std::span<const CType> args) {
       return SelectHomogeneous<R, A>(args.size());
     }
   });
+}
+
+template <typename R>
+Invoker SelectHomogeneousInt32ForResult(size_t count) noexcept {
+  switch (count) {
+    case 5:
+      return Repeat<R, int32_t>(std::make_index_sequence<5>{});
+    case 6:
+      return Repeat<R, int32_t>(std::make_index_sequence<6>{});
+    case 7:
+      return Repeat<R, int32_t>(std::make_index_sequence<7>{});
+    case 8:
+      return Repeat<R, int32_t>(std::make_index_sequence<8>{});
+    case 9:
+      return Repeat<R, int32_t>(std::make_index_sequence<9>{});
+    case 10:
+      return Repeat<R, int32_t>(std::make_index_sequence<10>{});
+    case 11:
+      return Repeat<R, int32_t>(std::make_index_sequence<11>{});
+    case 12:
+      return Repeat<R, int32_t>(std::make_index_sequence<12>{});
+    default:
+      return nullptr;
+  }
+}
+
+[[nodiscard]] inline Invoker SelectHomogeneousInt32(CType result, std::span<const CType> args) noexcept {
+  if (!kCFunctionTypesCompatible || args.size() < 5 || args.size() > kMaxHomogeneousInt32Args ||
+      !std::ranges::all_of(args, MatchesI32)) {
+    return nullptr;
+  }
+  if (result == CType::CTYPES_VOID) {
+    return SelectHomogeneousInt32ForResult<void>(args.size());
+  }
+  if (MatchesI32(result)) {
+    return SelectHomogeneousInt32ForResult<int32_t>(args.size());
+  }
+  if (MatchesI64(result)) {
+    return SelectHomogeneousInt32ForResult<int64_t>(args.size());
+  }
+  return nullptr;
+}
+
+[[nodiscard]] constexpr bool CanInvokeHomogeneousInt32(CType result, size_t count) noexcept {
+  return kCFunctionTypesCompatible && count >= 1 && count <= kMaxHomogeneousInt32Args &&
+         (result == CType::CTYPES_VOID || MatchesI32(result) || MatchesI64(result));
+}
+
+template <typename R, size_t... Is>
+AOTFFI_ALWAYS_INLINE void CallHomogeneousInt32At(void* fn,
+                                                 const int32_t* v,
+                                                 [[maybe_unused]] void* ret,
+                                                 std::index_sequence<Is...>) {
+  using Fn = R (*)(Repeated<int32_t, Is>...);
+  if constexpr (std::is_void_v<R>) {
+    reinterpret_cast<Fn>(fn)(v[Is]...);
+  } else {
+    StoreReturnValue(ret, reinterpret_cast<Fn>(fn)(v[Is]...));
+  }
+}
+
+template <typename R>
+inline void InvokeHomogeneousInt32Typed(void* fn, const int32_t* v, size_t count, void* ret) {
+  switch (count) {
+    case 1:
+      CallHomogeneousInt32At<R>(fn, v, ret, std::make_index_sequence<1>{});
+      return;
+    case 2:
+      CallHomogeneousInt32At<R>(fn, v, ret, std::make_index_sequence<2>{});
+      return;
+    case 3:
+      CallHomogeneousInt32At<R>(fn, v, ret, std::make_index_sequence<3>{});
+      return;
+    case 4:
+      CallHomogeneousInt32At<R>(fn, v, ret, std::make_index_sequence<4>{});
+      return;
+    case 5:
+      CallHomogeneousInt32At<R>(fn, v, ret, std::make_index_sequence<5>{});
+      return;
+    case 6:
+      CallHomogeneousInt32At<R>(fn, v, ret, std::make_index_sequence<6>{});
+      return;
+    case 7:
+      CallHomogeneousInt32At<R>(fn, v, ret, std::make_index_sequence<7>{});
+      return;
+    case 8:
+      CallHomogeneousInt32At<R>(fn, v, ret, std::make_index_sequence<8>{});
+      return;
+    case 9:
+      CallHomogeneousInt32At<R>(fn, v, ret, std::make_index_sequence<9>{});
+      return;
+    case 10:
+      CallHomogeneousInt32At<R>(fn, v, ret, std::make_index_sequence<10>{});
+      return;
+    case 11:
+      CallHomogeneousInt32At<R>(fn, v, ret, std::make_index_sequence<11>{});
+      return;
+    case 12:
+      CallHomogeneousInt32At<R>(fn, v, ret, std::make_index_sequence<12>{});
+      return;
+    default:
+      return;
+  }
+}
+
+inline void InvokeHomogeneousInt32(void* fn, CType result, const int32_t* v, size_t count, void* ret) {
+  if (MatchesI64(result)) {
+    InvokeHomogeneousInt32Typed<int64_t>(fn, v, count, ret);
+  } else if (MatchesI32(result)) {
+    InvokeHomogeneousInt32Typed<int32_t>(fn, v, count, ret);
+  } else if (result == CType::CTYPES_VOID) {
+    InvokeHomogeneousInt32Typed<void>(fn, v, count, ret);
+  }
 }
 
 template <typename Factory>
@@ -759,6 +997,16 @@ template <typename R, typename A0, typename A1>
   using Fn = R (*)(A0, A1);
   return reinterpret_cast<Fn>(fn)(a0, a1);
 }
+
+[[nodiscard]] inline Invoker SelectHomogeneousInt32(CType, std::span<const CType>) noexcept {
+  return nullptr;
+}
+
+[[nodiscard]] constexpr bool CanInvokeHomogeneousInt32(CType, size_t) noexcept {
+  return false;
+}
+
+inline void InvokeHomogeneousInt32(void*, CType, const int32_t*, size_t, void*) noexcept {}
 
 template <typename Layout, typename LayoutPtr>
 [[nodiscard]] inline Invoker Select(CType, std::span<const CType>, const Layout*, std::span<const LayoutPtr>) noexcept {

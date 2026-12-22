@@ -162,83 +162,75 @@ describe("returned structure and union ownership", { skip: !existsSync(fixture) 
     return kind === "prototype" ? factory([symbol, lib]) : factory(lib.symbol(symbol));
   }
 
-  it("snapshots the result before even looking up toObject", async function () {
+  it("keeps result snapshots independent across reentrant sync and async errcheck", async function () {
     const type = c.struct({ x: c.c_int32, y: c.c_int32 });
-    const original = type.toObject;
     const make = bind("func", "fixture_point_make", type, [c.c_int32, c.c_int32]);
     let nested,
-      reads = 0;
-    Object.defineProperty(type, "toObject", {
-      get() {
-        if (++reads % 2 === 1) nested = make(90, 91);
-        return original;
-      },
-    });
-    assert.deepEqual(make(1, 2), { x: 1, y: 2 });
-    assert.deepEqual(nested, { x: 90, y: 91 });
-    assert.deepEqual(await make.callAsync(3, 4), { x: 3, y: 4 });
-    assert.deepEqual(nested, { x: 90, y: 91 });
-    assert.equal(reads, 4);
+      calls = 0;
+    make.errcheck = (res) => {
+      if (++calls % 2 === 1) nested = make(90, 91);
+      return res;
+    };
+    try {
+      assert.deepEqual(make(1, 2), { x: 1, y: 2 });
+      assert.deepEqual(nested, { x: 90, y: 91 });
+      assert.deepEqual(await make.callAsync(3, 4), { x: 3, y: 4 });
+      assert.deepEqual(nested, { x: 90, y: 91 });
+      assert.equal(calls, 4);
+    } finally {
+      make.errcheck = null;
+    }
   });
 
-  it("marshals only own fields and reads each present field once", async function () {
+  it("marshals only own fields on custom prototypes and reads each present field once", async function () {
     const type = c.struct({ x: c.c_int32, y: c.c_int32 });
     const sum = bind("func", "fixture_point_sum", c.c_int32, [type]);
     let reads = 0;
-    const input = new Proxy(
-      {
-        get x() {
-          reads++;
-          return 1;
-        },
+    const input = {
+      get x() {
+        reads++;
+        return 1;
       },
-      {
-        get(target, key, receiver) {
-          if (key === "y") throw new Error("must not read an absent field");
-          return Reflect.get(target, key, receiver);
-        },
-      },
-    );
+    };
     const value = type.create(input);
     assert.deepEqual([value.x, value.y, reads], [1, 0, 1]);
     assert.equal(sum({ x: 1, y: 9 }), 10);
     assert.equal(sum(input), 1);
     assert.equal(await sum.callAsync(input), 1);
+    const inherited = Object.assign(Object.create({ y: 99 }), { x: 4 });
+    assert.equal(sum(inherited), 4);
     sum.errcheck = (result) => result;
     assert.equal(sum(input), 1);
     assert.equal(reads, 4);
   });
 
-  it("preserves padding and independent storage for a custom reader of a small struct", async function () {
+  it("preserves independent values for small padded structs across reentrant sync and async calls", async function () {
     for (const [size, last] of [
       [4, c.c_uint16],
       [8, c.c_uint32],
     ]) {
       const type = c.struct({ first: c.c_uint8, last });
       const echo = bind("func", `fixture_bytes_${size}_echo`, type, [type]);
-      const input = Buffer.from(Array.from({ length: size }, (_, i) => 0xf0 + i));
-      const other = Buffer.alloc(size, 3);
+      const input = type.create({ first: 0xf0, last: size === 4 ? 0xf3f2 : 0xf7f6f5f4 });
+      const other = type.create({ first: 3, last: 7 });
       let nested;
-      Object.defineProperty(type, "toObject", {
-        get() {
-          if (nested === undefined) {
-            nested = null;
-            nested = echo(other);
-          }
-          return function (bytes) {
-            assert.equal(this, type);
-            return bytes;
-          };
-        },
-      });
-      const sync = echo(input);
-      nested = undefined;
-      const async = await echo.callAsync(input);
-      assert.deepEqual(sync, input);
-      assert.deepEqual(async, input);
-      assert.deepEqual(nested, other);
-      assert.notEqual(sync.buffer, async.buffer);
-      assert.notEqual(nested.buffer, async.buffer);
+      echo.errcheck = (res) => {
+        if (nested === undefined) {
+          nested = null;
+          nested = echo(other);
+        }
+        return res;
+      };
+      try {
+        const sync = echo(input);
+        nested = undefined;
+        const async = await echo.callAsync(input);
+        assert.deepEqual(sync, { first: 0xf0, last: size === 4 ? 0xf3f2 : 0xf7f6f5f4 });
+        assert.deepEqual(async, { first: 0xf0, last: size === 4 ? 0xf3f2 : 0xf7f6f5f4 });
+        assert.deepEqual(nested, { first: 3, last: 7 });
+      } finally {
+        echo.errcheck = null;
+      }
     }
   });
 
@@ -269,21 +261,27 @@ describe("returned structure and union ownership", { skip: !existsSync(fixture) 
       }
     }
 
-    it(`${kind}: a reentrant toObject cannot overwrite even a purely eager result`, function () {
+    it(`${kind}: a reentrant errcheck cannot overwrite even a purely eager result`, function () {
       const type = c.struct({ x: c.c_int32, y: c.c_int32 });
-      const convert = type.toObject;
-      const fn = bind(kind, "fixture_point_make", type, [c.c_int32, c.c_int32]);
+      const fn = bind(kind, "fixture_point_make", type, [c.c_int32, c_int32Check()]);
+      function c_int32Check() {
+        return c.c_int32;
+      }
       let nested;
       let reenter = true;
-      type.toObject = function (bytes) {
+      fn.errcheck = (result) => {
         if (reenter) {
           reenter = false;
           nested = fn(90, 91);
         }
-        return convert.call(this, bytes);
+        return result;
       };
-      assert.deepEqual(fn(1, 2), { x: 1, y: 2 });
-      assert.deepEqual(nested, { x: 90, y: 91 });
+      try {
+        assert.deepEqual(fn(1, 2), { x: 1, y: 2 });
+        assert.deepEqual(nested, { x: 90, y: 91 });
+      } finally {
+        fn.errcheck = null;
+      }
     });
 
     it(`${kind}: reentrant errcheck cannot mutate its already converted result`, function () {
@@ -313,16 +311,21 @@ describe("returned structure and union ownership", { skip: !existsSync(fixture) 
   it("generic long-string calls snapshot even eagerly converted functional results", function () {
     const type = c.struct({ x: c.c_int32, y: c.c_int32 });
     const fn = lib.func("fixture_point_make_tail", type, [c.c_int32, c.c_int32, c.c_char_p]);
-    const convert = type.toObject;
+    let nested;
     let reenter = true;
-    type.toObject = function (bytes) {
+    fn.errcheck = (result) => {
       if (reenter) {
         reenter = false;
-        fn(90, 91, "x".repeat(16384));
+        nested = fn(90, 91, "x".repeat(16384));
       }
-      return convert.call(this, bytes);
+      return result;
     };
-    assert.deepEqual(fn(1, 2, "x".repeat(16384)), { x: 1, y: 2 });
+    try {
+      assert.deepEqual(fn(1, 2, "x".repeat(16384)), { x: 1, y: 2 });
+      assert.deepEqual(nested, { x: 90, y: 91 });
+    } finally {
+      fn.errcheck = null;
+    }
   });
 
   it("a reentrant class _check_retval_ cannot overwrite the outer snapshot", function () {

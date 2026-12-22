@@ -283,6 +283,8 @@ CTYPES_ALWAYS_INLINE void StoreVariadicNumber(double number, uint8_t* slot) {
       return false;
     case CType::CTYPES_INT64:
     case CType::CTYPES_UINT64:
+    case CType::CTYPES_LONG:
+    case CType::CTYPES_ULONG:
     case CType::CTYPES_SIZE_T:
     case CType::CTYPES_SSIZE_T:
       if (uint64_t bits; napi_fast::TryBigIntWord(val, bits)) [[likely]] {
@@ -290,6 +292,10 @@ CTYPES_ALWAYS_INLINE void StoreVariadicNumber(double number, uint8_t* slot) {
           StoreArgument(slot, static_cast<int64_t>(bits));
         } else if (type == CType::CTYPES_UINT64) {
           StoreArgument(slot, bits);
+        } else if (type == CType::CTYPES_LONG) {
+          StoreArgument(slot, static_cast<long>(bits));
+        } else if (type == CType::CTYPES_ULONG) {
+          StoreArgument(slot, static_cast<unsigned long>(bits));
         } else if (type == CType::CTYPES_SIZE_T) {
           StoreArgument(slot, static_cast<size_t>(bits));
         } else {
@@ -345,6 +351,12 @@ CTYPES_ALWAYS_INLINE void StoreTypedExtraBits(const std::byte* bits, CType type,
       break;
     case CType::CTYPES_UINT64:
       StoreArgument(slot, LoadAs<uint64_t>(bits));
+      break;
+    case CType::CTYPES_LONG:
+      StoreArgument(slot, static_cast<long>(LoadAs<int64_t>(bits)));
+      break;
+    case CType::CTYPES_ULONG:
+      StoreArgument(slot, static_cast<unsigned long>(LoadAs<uint64_t>(bits)));
       break;
     case CType::CTYPES_SIZE_T:
       StoreArgument(slot, static_cast<size_t>(LoadAs<uint64_t>(bits)));

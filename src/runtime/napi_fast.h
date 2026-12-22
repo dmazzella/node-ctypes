@@ -483,6 +483,10 @@ inline void DefineOwnDataProperty(Napi::Env env,
   return nullptr;
 }
 
+[[nodiscard]] inline bool TryGetData(napi_env env, napi_callback_info info, void*& data) noexcept {
+  return napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data) == napi_ok;
+}
+
 [[nodiscard]] inline bool TryGetArityAndData(napi_env env,
                                              napi_callback_info info,
                                              size_t& argc,
@@ -713,6 +717,402 @@ template <typename T>
 
 [[nodiscard]] inline Napi::Value CallRefInScope(Napi::Env env, const Napi::FunctionReference& ref) {
   return CallRefInScope(env, ref, env.Undefined(), 0, nullptr);
+}
+
+class AsyncWorkHandle {
+ public:
+  AsyncWorkHandle() = default;
+  AsyncWorkHandle(napi_env env,
+                  napi_value resource_name,
+                  napi_async_execute_callback execute,
+                  napi_async_complete_callback complete,
+                  void* data)
+    : env_(env) {
+    napi_value name = resource_name;
+    if (name == nullptr) [[unlikely]] {
+      const napi_status name_status = napi_create_string_latin1(env, "ctypes:callAsync", NAPI_AUTO_LENGTH, &name);
+      NAPI_THROW_IF_FAILED_VOID(env, name_status);
+    }
+    const napi_status status = napi_create_async_work(env, nullptr, name, execute, complete, data, &work_);
+    NAPI_THROW_IF_FAILED_VOID(env, status);
+  }
+
+  ~AsyncWorkHandle() { Reset(); }
+
+  AsyncWorkHandle(const AsyncWorkHandle&) = delete;
+  AsyncWorkHandle& operator=(const AsyncWorkHandle&) = delete;
+
+  void Queue() {
+    const napi_status status = napi_queue_async_work(env_, work_);
+    NAPI_THROW_IF_FAILED_VOID(env_, status);
+  }
+
+  void Reset() noexcept {
+    if (work_ != nullptr) {
+      napi_delete_async_work(env_, work_);
+      work_ = nullptr;
+    }
+  }
+
+ private:
+  napi_env env_ = nullptr;
+  napi_async_work work_ = nullptr;
+};
+
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool IsObjectOrFunction(napi_env env, napi_value val) noexcept {
+  napi_valuetype valuetype = napi_undefined;
+  return val != nullptr && napi_typeof(env, val, &valuetype) == napi_ok &&
+         (valuetype == napi_object || valuetype == napi_function);
+}
+
+struct ScalarFastBox {
+  const uint8_t* fixed_data = nullptr;
+  uint64_t inline_word = 0;
+  napi_ref view_ref = nullptr;
+  ScalarFastBox* next_free = nullptr;
+  int32_t ctype_code = 0;
+  uint8_t byte_size = 0;
+  bool allow_fixed_arg = false;
+  bool is_pointer_box = false;
+  bool invalidated = false;
+  bool live = false;
+
+  static void Finalize(napi_env env, void* finalize_data, void* finalize_hint) noexcept;
+};
+
+class ScalarBoxArena {
+ public:
+  static constexpr size_t kChunkCapacity = 4096;
+  struct Chunk {
+    std::array<ScalarFastBox, kChunkCapacity> slots{};
+    std::unique_ptr<Chunk> next;
+  };
+
+  ScalarFastBox* Allocate(const std::shared_ptr<ScalarBoxArena>& self_keepalive) {
+    if (live_boxes_++ == 0) {
+      self_keepalive_ = self_keepalive;
+    }
+    if (free_head_ != nullptr) {
+      ScalarFastBox* const box = free_head_;
+      free_head_ = box->next_free;
+      *box = ScalarFastBox{};
+      box->live = true;
+      return box;
+    }
+    if (primary_ == nullptr) {
+      primary_ = std::make_unique<Chunk>();
+      primary_base_ = reinterpret_cast<uintptr_t>(primary_->slots.data());
+      active_ = primary_.get();
+      active_used_ = 0;
+    } else if (active_used_ >= kChunkCapacity) {
+      auto next = std::make_unique<Chunk>();
+      Chunk* const raw_next = next.get();
+      active_->next = std::move(next);
+      active_ = raw_next;
+      active_used_ = 0;
+    }
+    ScalarFastBox* const box = &active_->slots[active_used_++];
+    *box = ScalarFastBox{};
+    box->live = true;
+    return box;
+  }
+
+  void Free(ScalarFastBox* box) noexcept {
+    if (box == nullptr) {
+      return;
+    }
+    box->fixed_data = nullptr;
+    box->inline_word = 0;
+    box->view_ref = nullptr;
+    box->is_pointer_box = false;
+    box->invalidated = false;
+    box->live = false;
+    box->next_free = free_head_;
+    free_head_ = box;
+    if (--live_boxes_ == 0) {
+      std::shared_ptr<ScalarBoxArena> keepalive = std::move(self_keepalive_);
+      (void)keepalive;
+    }
+  }
+
+  [[nodiscard]] CTYPES_ALWAYS_INLINE bool OwnsLive(const void* raw) const noexcept {
+    const auto addr = reinterpret_cast<uintptr_t>(raw);
+    if (primary_base_ != 0 && addr >= primary_base_ && addr - primary_base_ < sizeof(Chunk::slots)) [[likely]] {
+      if ((addr - primary_base_) % sizeof(ScalarFastBox) != 0) [[unlikely]] {
+        return false;
+      }
+      return static_cast<const ScalarFastBox*>(raw)->live;
+    }
+    return OwnsLiveSlow(addr, raw);
+  }
+
+ private:
+  [[nodiscard]] CTYPES_NOINLINE bool OwnsLiveSlow(uintptr_t addr, const void* raw) const noexcept {
+    for (const Chunk* c = primary_ != nullptr ? primary_->next.get() : nullptr; c != nullptr; c = c->next.get()) {
+      const auto base = reinterpret_cast<uintptr_t>(c->slots.data());
+      if (addr >= base && addr - base < sizeof(Chunk::slots)) {
+        if ((addr - base) % sizeof(ScalarFastBox) != 0) {
+          return false;
+        }
+        return static_cast<const ScalarFastBox*>(raw)->live;
+      }
+    }
+    return false;
+  }
+
+  std::unique_ptr<Chunk> primary_;
+  uintptr_t primary_base_ = 0;
+  Chunk* active_ = nullptr;
+  size_t active_used_ = 0;
+  ScalarFastBox* free_head_ = nullptr;
+  size_t live_boxes_ = 0;
+  std::shared_ptr<ScalarBoxArena> self_keepalive_;
+};
+
+inline void ScalarFastBox::Finalize(napi_env env, void* finalize_data, void* finalize_hint) noexcept {
+  auto* const box = static_cast<ScalarFastBox*>(finalize_data);
+  if (box != nullptr) {
+    if (box->view_ref != nullptr) {
+      napi_delete_reference(env, box->view_ref);
+      box->view_ref = nullptr;
+    }
+    if (auto* const arena = static_cast<ScalarBoxArena*>(finalize_hint); arena != nullptr) {
+      arena->Free(box);
+    }
+  }
+}
+
+inline bool RebindScalarFastBox(napi_env env,
+                                const ScalarBoxArena& arena,
+                                napi_value instance,
+                                napi_value buffer_view,
+                                bool immutable_backing) noexcept {
+  if (!IsObjectOrFunction(env, instance) || !IsObjectOrFunction(env, buffer_view)) {
+    return false;
+  }
+  void* raw = nullptr;
+  if (napi_unwrap(env, instance, &raw) != napi_ok || raw == nullptr || !arena.OwnsLive(raw)) {
+    return false;
+  }
+  auto* const box = static_cast<ScalarFastBox*>(raw);
+  if (box->is_pointer_box) {
+    return false;
+  }
+  if (box->view_ref != nullptr) {
+    napi_delete_reference(env, box->view_ref);
+    box->view_ref = nullptr;
+  }
+  box->fixed_data = nullptr;
+  box->invalidated = false;
+  void* data = nullptr;
+  size_t len = 0;
+  if (napi_get_buffer_info(env, buffer_view, &data, &len) != napi_ok || len < box->byte_size || data == nullptr) {
+    return false;
+  }
+  if (immutable_backing) {
+    box->fixed_data = static_cast<const uint8_t*>(data);
+    return true;
+  }
+  return napi_create_reference(env, buffer_view, 0, &box->view_ref) == napi_ok;
+}
+
+inline bool AttachScalarFastBox(napi_env env,
+                                const std::shared_ptr<ScalarBoxArena>& arena,
+                                napi_value instance,
+                                napi_value buffer_view,
+                                int32_t ctype_code,
+                                uint8_t byte_size,
+                                bool allow_fixed_arg,
+                                bool immutable_backing) noexcept {
+  if (arena == nullptr || byte_size == 0 || byte_size > 8 || !IsObjectOrFunction(env, instance) ||
+      !IsObjectOrFunction(env, buffer_view)) {
+    return false;
+  }
+  void* existing = nullptr;
+  if (napi_unwrap(env, instance, &existing) == napi_ok && existing != nullptr) {
+    return arena->OwnsLive(existing) && RebindScalarFastBox(env, *arena, instance, buffer_view, immutable_backing);
+  }
+  void* data = nullptr;
+  size_t len = 0;
+  if (napi_get_buffer_info(env, buffer_view, &data, &len) != napi_ok || len < byte_size || data == nullptr) {
+    return false;
+  }
+  ScalarFastBox* const box = arena->Allocate(arena);
+  box->ctype_code = ctype_code;
+  box->byte_size = byte_size;
+  box->allow_fixed_arg = allow_fixed_arg;
+  if (immutable_backing) {
+    box->fixed_data = static_cast<const uint8_t*>(data);
+  } else if (napi_create_reference(env, buffer_view, 0, &box->view_ref) != napi_ok) {
+    arena->Free(box);
+    return false;
+  }
+  if (napi_wrap(env, instance, box, &ScalarFastBox::Finalize, arena.get(), nullptr) != napi_ok) {
+    if (box->view_ref != nullptr) {
+      napi_delete_reference(env, box->view_ref);
+      box->view_ref = nullptr;
+    }
+    arena->Free(box);
+    return false;
+  }
+  return true;
+}
+
+inline bool AttachPointerFastBox(napi_env env,
+                                 const std::shared_ptr<ScalarBoxArena>& arena,
+                                 napi_value instance,
+                                 uint64_t addr,
+                                 int32_t pointer_ctype_code) noexcept {
+  if (arena == nullptr || !IsObjectOrFunction(env, instance)) {
+    return false;
+  }
+  void* existing = nullptr;
+  if (napi_unwrap(env, instance, &existing) == napi_ok && existing != nullptr) {
+    if (!arena->OwnsLive(existing)) {
+      return false;
+    }
+    auto* const box = static_cast<ScalarFastBox*>(existing);
+    if (box->view_ref != nullptr) {
+      napi_delete_reference(env, box->view_ref);
+      box->view_ref = nullptr;
+    }
+    box->ctype_code = pointer_ctype_code;
+    box->byte_size = static_cast<uint8_t>(sizeof(uintptr_t));
+    box->allow_fixed_arg = true;
+    box->is_pointer_box = true;
+    box->invalidated = false;
+    box->inline_word = addr;
+    box->fixed_data = reinterpret_cast<const uint8_t*>(&box->inline_word);
+    return true;
+  }
+  ScalarFastBox* const box = arena->Allocate(arena);
+  box->ctype_code = pointer_ctype_code;
+  box->byte_size = static_cast<uint8_t>(sizeof(uintptr_t));
+  box->allow_fixed_arg = true;
+  box->is_pointer_box = true;
+  box->invalidated = false;
+  box->inline_word = addr;
+  box->fixed_data = reinterpret_cast<const uint8_t*>(&box->inline_word);
+  if (napi_wrap(env, instance, box, &ScalarFastBox::Finalize, arena.get(), nullptr) != napi_ok) {
+    arena->Free(box);
+    return false;
+  }
+  return true;
+}
+
+inline bool InvalidatePointerFastBox(napi_env env, const ScalarBoxArena& arena, napi_value instance) noexcept {
+  if (!IsObjectOrFunction(env, instance)) {
+    return false;
+  }
+  void* raw = nullptr;
+  if (napi_unwrap(env, instance, &raw) != napi_ok || raw == nullptr || !arena.OwnsLive(raw)) {
+    return false;
+  }
+  auto* const box = static_cast<ScalarFastBox*>(raw);
+  if (!box->is_pointer_box) {
+    return false;
+  }
+  box->invalidated = true;
+  return true;
+}
+
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryUnwrapPointerFastBoxKnownObject(napi_env env,
+                                                                           const ScalarBoxArena* arena,
+                                                                           napi_value val,
+                                                                           uintptr_t& out_addr,
+                                                                           bool& out_invalidated) noexcept {
+  out_invalidated = false;
+  if (arena == nullptr) [[unlikely]] {
+    return false;
+  }
+  void* raw = nullptr;
+  if (napi_unwrap(env, val, &raw) != napi_ok || raw == nullptr || !arena->OwnsLive(raw)) {
+    return false;
+  }
+  const auto* const box = static_cast<const ScalarFastBox*>(raw);
+  if (!box->is_pointer_box) {
+    return false;
+  }
+  if (box->invalidated) [[unlikely]] {
+    out_invalidated = true;
+    return false;
+  }
+  out_addr = static_cast<uintptr_t>(box->inline_word);
+  return true;
+}
+
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryUnwrapPointerFastBox(napi_env env,
+                                                                const ScalarBoxArena* arena,
+                                                                napi_value val,
+                                                                uintptr_t& out_addr,
+                                                                bool& out_invalidated) noexcept {
+  out_invalidated = false;
+  if (arena == nullptr || !IsObjectOrFunction(env, val)) {
+    return false;
+  }
+  return TryUnwrapPointerFastBoxKnownObject(env, arena, val, out_addr, out_invalidated);
+}
+
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryUnwrapPointerFastBox(napi_env env,
+                                                                const ScalarBoxArena& arena,
+                                                                napi_value val,
+                                                                uintptr_t& out_addr,
+                                                                bool& out_invalidated) noexcept {
+  return TryUnwrapPointerFastBox(env, &arena, val, out_addr, out_invalidated);
+}
+
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryUnwrapScalarFastBox(napi_env env,
+                                                               const ScalarBoxArena* arena,
+                                                               napi_value val,
+                                                               int32_t& out_ctype,
+                                                               const uint8_t*& out_bytes,
+                                                               bool* out_allow_fixed = nullptr) noexcept {
+  if (arena == nullptr || !IsObjectOrFunction(env, val)) {
+    return false;
+  }
+  void* raw = nullptr;
+  if (napi_unwrap(env, val, &raw) != napi_ok || raw == nullptr || !arena->OwnsLive(raw)) {
+    return false;
+  }
+  const auto* const box = static_cast<const ScalarFastBox*>(raw);
+  if (box->invalidated) [[unlikely]] {
+    return false;
+  }
+  if (box->fixed_data != nullptr) {
+    out_ctype = box->ctype_code;
+    out_bytes = box->fixed_data;
+    if (out_allow_fixed != nullptr) {
+      *out_allow_fixed = box->allow_fixed_arg;
+    }
+    return true;
+  }
+  if (box->view_ref == nullptr) [[unlikely]] {
+    return false;
+  }
+  napi_value view = nullptr;
+  if (napi_get_reference_value(env, box->view_ref, &view) != napi_ok || view == nullptr) [[unlikely]] {
+    return false;
+  }
+  void* data = nullptr;
+  size_t len = 0;
+  if (napi_get_buffer_info(env, view, &data, &len) != napi_ok || len < box->byte_size || data == nullptr) [[unlikely]] {
+    return false;
+  }
+  out_ctype = box->ctype_code;
+  out_bytes = static_cast<const uint8_t*>(data);
+  if (out_allow_fixed != nullptr) {
+    *out_allow_fixed = box->allow_fixed_arg;
+  }
+  return true;
+}
+
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryUnwrapScalarFastBox(napi_env env,
+                                                               const ScalarBoxArena& arena,
+                                                               napi_value val,
+                                                               int32_t& out_ctype,
+                                                               const uint8_t*& out_bytes,
+                                                               bool* out_allow_fixed = nullptr) noexcept {
+  return TryUnwrapScalarFastBox(env, &arena, val, out_ctype, out_bytes, out_allow_fixed);
 }
 
 }  // namespace ctypes::napi_fast

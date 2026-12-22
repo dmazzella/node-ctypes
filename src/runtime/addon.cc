@@ -116,6 +116,7 @@ CTypesAddon::CTypesAddon(Napi::Env env, Napi::Object exports) {
   errcheck_owner_set = Napi::Persistent(owners.Get("set").As<Napi::Function>());
   errcheck_owner_delete = Napi::Persistent(owners.Get("delete").As<Napi::Function>());
   key_buffer = Napi::Persistent(napi_fast::PropertyKeyLatin1(env, "_buffer"));
+  async_resource_name = Napi::Persistent(Napi::String::New(env, "ctypes:callAsync"));
   {
     const Napi::Object global = env.Global();
     const Napi::Value at = global.Get("Uint8Array").As<Napi::Function>().Get("prototype").As<Napi::Object>().Get("at");
@@ -222,6 +223,10 @@ CTypesAddon::CTypesAddon(Napi::Env env, Napi::Object exports) {
       InstanceMethod("setAggregateOwnershipHooks", &CTypesAddon::SetAggregateOwnershipHooks),
       InstanceMethod("setEntryExtrasConverter", &CTypesAddon::SetEntryExtrasConverter),
       InstanceMethod("setFuncPtrFallbackResolver", &CTypesAddon::SetFuncPtrFallbackResolver),
+      InstanceMethod("attachScalarBox", &CTypesAddon::AttachScalarBox),
+      InstanceMethod("rebindScalarBox", &CTypesAddon::RebindScalarBox),
+      InstanceMethod("attachPointerBox", &CTypesAddon::AttachPointerBox),
+      InstanceMethod("invalidatePointerBox", &CTypesAddon::InvalidatePointerBox),
       InstanceMethod("checkArgument", &CTypesAddon::CheckArgument),
       InstanceMethod("getCallbackPoolStats", &CTypesAddon::GetCallbackPoolStats),
 
@@ -319,6 +324,46 @@ Napi::Value CTypesAddon::SetFuncPtrFallbackResolver(const Napi::CallbackInfo& in
   }
   funcptr_fallback_resolver = Napi::Persistent(info[0].As<Napi::Function>());
   return info.Env().Undefined();
+}
+
+Napi::Value CTypesAddon::AttachScalarBox(const Napi::CallbackInfo& info) {
+  const Napi::Env env = info.Env();
+  if (info.Length() < 6 || !info[0].IsObject() || !info[1].IsObject() || !info[2].IsNumber() || !info[3].IsNumber()) {
+    return Napi::Boolean::New(env, false);
+  }
+  const int32_t ctype_code = info[2].As<Napi::Number>().Int32Value();
+  const auto byte_size = static_cast<uint8_t>(info[3].As<Napi::Number>().Uint32Value());
+  const bool allow_fixed = info[4].ToBoolean().Value();
+  const bool immutable = info[5].ToBoolean().Value();
+  return Napi::Boolean::New(env, napi_fast::AttachScalarFastBox(env, scalar_box_arena, info[0], info[1], ctype_code,
+                                                                byte_size, allow_fixed, immutable));
+}
+
+Napi::Value CTypesAddon::RebindScalarBox(const Napi::CallbackInfo& info) {
+  const Napi::Env env = info.Env();
+  if (info.Length() < 3 || !info[0].IsObject() || !info[1].IsObject()) {
+    return Napi::Boolean::New(env, false);
+  }
+  const bool immutable = info[2].ToBoolean().Value();
+  return Napi::Boolean::New(env, napi_fast::RebindScalarFastBox(env, *scalar_box_arena, info[0], info[1], immutable));
+}
+
+Napi::Value CTypesAddon::AttachPointerBox(const Napi::CallbackInfo& info) {
+  const Napi::Env env = info.Env();
+  uint64_t addr = 0;
+  if (info.Length() < 2 || !info[0].IsObject() || !napi_fast::TryBigIntWord(info[1], addr)) {
+    return Napi::Boolean::New(env, false);
+  }
+  return Napi::Boolean::New(env, napi_fast::AttachPointerFastBox(env, scalar_box_arena, info[0], addr,
+                                                                 static_cast<int32_t>(CType::CTYPES_POINTER)));
+}
+
+Napi::Value CTypesAddon::InvalidatePointerBox(const Napi::CallbackInfo& info) {
+  const Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsObject()) {
+    return Napi::Boolean::New(env, false);
+  }
+  return Napi::Boolean::New(env, napi_fast::InvalidatePointerFastBox(env, *scalar_box_arena, info[0]));
 }
 
 Napi::Value CTypesAddon::CheckArgument(const Napi::CallbackInfo& info) {

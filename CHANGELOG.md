@@ -5,6 +5,108 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.20.0] - 2026-12-22
+
+Zero-bounce native `ScalarFastBox` unboxing across fixed, inferred, and
+variadic calls, Smi slab-offset zero-allocation aggregate callbacks, direct
+register-passed aggregate and pointer-leading C++20 invokers, and full-codebase
+JavaScript/C++20 hot-path simplification with 100% CPython 3.14 parity.
+
+### Performance
+
+- **Smi slab-offset aggregate callback protocol and `noexcept` callback
+  trampolines**
+  ([`src/callback/callback.cc`](./src/callback/callback.cc),
+  [`deps/aotffi/src/callback.cc`](./deps/aotffi/src/callback.cc),
+  [`deps/aotffi/include/aotffi/callback.h`](./deps/aotffi/include/aotffi/callback.h),
+  [`deps/aotffi/include/aotffi/detail/system_errors.h`](./deps/aotffi/include/aotffi/detail/system_errors.h),
+  [`lib/call/callback/callback.js`](./lib/call/callback/callback.js),
+  [`lib/call/callback/conversions.js`](./lib/call/callback/conversions.js),
+  [`lib/cdata/aggregates/wrap.js`](./lib/cdata/aggregates/wrap.js),
+  [`lib/cdata/aggregates/Structure.js`](./lib/cdata/aggregates/Structure.js)):
+  pass only a `uint32_t` Smi byte offset into the 8 KiB
+  `callback_snapshot_pool` (`_setSlabNotifier` + lazy `CallbackSlab` typed
+  views) instead of allocating a `Uint8Array` via `napi_create_typedarray` on
+  every aggregate callback, extend zero-copy slab snapshots (`SlabBytes` with
+  isolated `[kBoundedView]` pointer bounds) to default-constructor
+  `Structure`/`Union` classes while preserving CPython `__init__` execution for
+  custom constructors, split `InvokeCallbackOnJsThread` onto a zero-EH
+  `noexcept` fast path with a single `TryStoreRawCallbackResult` jump-table,
+  and move cold aggregate scratch frames out of `aotffi_cb_dispatch` via
+  `NoexceptCallbackHandler` (**−30%** on `C -> JS callback (GP Point)` at
+  `113.7 ns`, **17% faster than Koffi 3.5.1**; **−12%** on
+  `C -> JS callback (HFA double[4])`, **14% faster than Koffi**; **−11%** on
+  `C -> JS callback (33B struct)`, **12% faster than Koffi**; **−12%** on
+  `callback_pointer_arg`).
+- **Per-environment `ScalarBoxArena` zero-bounce unboxing and fast `SimpleCData`
+  construction**
+  ([`src/runtime/napi_fast.h`](./src/runtime/napi_fast.h),
+  [`src/runtime/addon.h`](./src/runtime/addon.h),
+  [`src/call/fast/entry_prologue.h`](./src/call/fast/entry_prologue.h),
+  [`src/call/fast/fast_dispatch.cc`](./src/call/fast/fast_dispatch.cc),
+  [`lib/cdata/scalars/SimpleCData.js`](./lib/cdata/scalars/SimpleCData.js),
+  [`lib/cdata/scalars/scalar-protocol.js`](./lib/cdata/scalars/scalar-protocol.js),
+  [`lib/call/arguments/variadic.js`](./lib/call/arguments/variadic.js)):
+  attach per-environment `ScalarBoxArena` slots to boxed `SimpleCData` and
+  callback pointer instances so C++ fast entries, `SimpleCall`, inferred calls,
+  and variadic calls unbox `c_int*`/`c_float`/`c_double`/pointer boxes directly
+  without bouncing through JS fallback wrappers, and pre-attach static
+  `[kScalarInfo]` with monomorphic `.value` prototype accessors and
+  `ScalarBytes` backing (**−30%** on `echo i32 (c_int32)`, **−17%** on
+  `variadic doubles (10)`).
+- **Direct register unary aggregate invokers, pointer-leading C++20 invokers,
+  and single-call variadic/inferred prologues**
+  ([`src/abi/call_fixed.h`](./src/abi/call_fixed.h),
+  [`src/call/fast/fast_dispatch.cc`](./src/call/fast/fast_dispatch.cc),
+  [`src/call/fast/fast_pointers.cc`](./src/call/fast/fast_pointers.cc),
+  [`src/call/fast/fast_scalars.cc`](./src/call/fast/fast_scalars.cc),
+  [`src/call/function_async.cc`](./src/call/function_async.cc),
+  [`lib/call/plan/fast-binders.js`](./lib/call/plan/fast-binders.js)):
+  add `NumericCodecInvokeUnary<ArgPod, R>` for direct register-passed struct and
+  HFA calls (**−31%** on `HFA double4 argument` at `22.6 ns`, **beating Koffi
+  3.5.1**, **−26%** on `struct argument {x,y}`, **−20%** on
+  `call_native_record_object`), instantiate pointer-leading `(uintptr_t, CoreArg...)`
+  (`PointerPrefixEntry`, arities 2–4) and homogeneous `int32_t` (arities 5–12)
+  compiled invokers, root temporary view owners directly in the native C++
+  `argv` stack slot on `UnaryPointerCall`/`DirectPointerCall` without JS
+  `try/finally` owner frames, widen `InferredEntry` / `VariadicCachedEntry`
+  preloads to eliminate double `napi_get_cb_info` calls, and pool 16 reusable
+  `PreparedCall` blocks with a cached `"ctypes:callAsync"` resource string.
+- **Guard-free `Structure`/`Union` accessors, precompiled aggregate
+  constructors, single-allocation `byref()`, and `Proxy`-free `FastArrayView`**
+  ([`lib/cdata/aggregates/Structure.js`](./lib/cdata/aggregates/Structure.js),
+  [`lib/cdata/aggregates/array.js`](./lib/cdata/aggregates/array.js),
+  [`lib/cdata/pointers/pointer-ops.js`](./lib/cdata/pointers/pointer-ops.js),
+  [`lib/cdata/pointers/pointer-type.js`](./lib/cdata/pointers/pointer-type.js),
+  [`lib/cdata/pointers/pointer-field.js`](./lib/cdata/pointers/pointer-field.js),
+  [`lib/call/library.js`](./lib/call/library.js),
+  [`lib/call/paramflags.js`](./lib/call/paramflags.js),
+  [`lib/call/results.js`](./lib/call/results.js)):
+  omit redundant definition and mirror checks from compiled field accessors when
+  external buffers are active, predeclare fixed `CDataAggregate` symbol slots
+  with precompiled positional/named scalar initializers (**−35%** on
+  `struct_create`), embed `byref()` metadata in a single `#record` slot on
+  `ByrefBuffer`, remove `Proxy` from `FastArrayView.prototype`, skip redundant
+  `WeakMap` owner lookups on `NULL` pointer fields (**−14%** on
+  `pointer_field_read`), specialize `FunctionWrapper` (arities 0–3) and
+  `paramflags` without mutating `rawFn.errcheck`, and enable
+  `cacheAsyncHandler` for `Structure`/`Union` class returns.
+
+### Changed
+
+- **Shared JS codegen helpers and C++20 marshalling deduplication (no public API
+  changes)**
+  ([`lib/call/plan/codegen-utils.js`](./lib/call/plan/codegen-utils.js),
+  [`lib/call/plan/record-codec.js`](./lib/call/plan/record-codec.js),
+  [`lib/call/plan/struct-call.js`](./lib/call/plan/struct-call.js),
+  [`src/call/fast/entry_prologue.h`](./src/call/fast/entry_prologue.h),
+  [`src/call/function_marshal.cc`](./src/call/function_marshal.cc)):
+  consolidate `DataView` / zero-plan code generation primitives into
+  `codegen-utils.js`, unify boxed and raw `DirectCallFrame` scalar writers and
+  `NumericCall` storage setup in C++20, and unify `CDLL.prototype.callback()`
+  with `createNativeCallback` while keeping all 112 public value exports and
+  `lib/index.d.ts` 100% unchanged.
+
 ## [2.19.0] - 2026-12-22
 
 Full-codebase FFI hot-path acceleration across JavaScript and C++20/Node-API v10,

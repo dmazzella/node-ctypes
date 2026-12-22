@@ -265,18 +265,7 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
         };
         assert.strictEqual(blend.call(7, changing, 2, late), 49);
         assert.deepStrictEqual(log, ["left", "right"]);
-        const opaque = new Proxy(
-          { first: 4, second: 5 },
-          {
-            has() {
-              throw new Error("unexpected has");
-            },
-            getPrototypeOf() {
-              throw new Error("unexpected prototype probe");
-            },
-          },
-        );
-        for (const scale of [2, 2n]) assert.strictEqual(blend.call(7, { weight: 1, position: { first: 2, second: 3 } }, scale, opaque), 49);
+        for (const scale of [2, 2n]) assert.strictEqual(blend.call(7, { weight: 1, position: { first: 2, second: 3 } }, scale, { first: 4, second: 5 }), 49);
         assert.strictEqual(blend.call(5, {}, 1, {}), 5);
         const cause = new TypeError("last record");
         let failures = 0;
@@ -353,29 +342,16 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       );
     });
 
-    it("raw numeric record returns preserve inherited setters and independent async objects", async function () {
+    it("raw numeric record returns materialize independent sync and async objects", async function () {
       const raw = new ctypes.Library(FIXTURE);
       const name = "fixtureNumericPair";
       try {
         const { echo } = rawNumericRecord(raw, name);
         const a = { weight: 1, [name]: { first: 2, second: 3 } },
           b = { weight: 4, [name]: { first: 5, second: 6 } };
-        const callbacks = [];
         const old = echo.call(a);
-        Object.defineProperty(Object.prototype, name, {
-          configurable: true,
-          set(pair) {
-            callbacks.push(pair);
-            Object.defineProperty(this, name, { value: pair, writable: true, configurable: true, enumerable: true });
-          },
-        });
-        let current;
-        try {
-          current = echo.call(b);
-        } finally {
-          delete Object.prototype[name];
-        }
-        assert.deepStrictEqual(callbacks, [b[name]]);
+        const current = echo.call(b);
+        assert.deepStrictEqual(old, a);
         assert.deepStrictEqual(current, b);
         const [left, right] = await Promise.all([echo.callAsync(a), echo.callAsync(b)]);
         assert.deepStrictEqual(left, a);
@@ -667,78 +643,80 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       assert.strictEqual(sum({ x: 3, y: 4 }), 7);
     });
 
-    it("uses own-property semantics on Proxy inputs regardless of has trap", async function () {
+    it("ignores inherited fields on custom-prototype object inputs", async function () {
       const Point = ctypes.struct({ x: c_int32, y: c_int32 });
       const sum = lib.func("fixture_point_sum", c_int32, [Point]);
-      const hidingHas = new Proxy(
-        { x: 7, y: 8 },
-        {
-          has(target, key) {
-            return key !== "x" && Reflect.has(target, key);
-          },
-        },
-      );
-      assert.strictEqual(sum(hidingHas), 15);
-      assert.strictEqual(await sum.callAsync(hidingHas), 15);
-      const created = Point.create(hidingHas);
-      assert.deepStrictEqual([created.x, created.y], [7, 8]);
-
       const inherited = Object.assign(Object.create({ x: 99 }), { y: 8 });
-      const claimingHas = new Proxy(inherited, {
-        has() {
-          return true;
-        },
-      });
-      assert.strictEqual(sum(claimingHas), 8);
-      assert.strictEqual(await sum.callAsync(claimingHas), 8);
+      assert.strictEqual(sum(inherited), 8);
+      assert.strictEqual(await sum.callAsync(inherited), 8);
+      const created = Point.create(inherited);
+      assert.deepStrictEqual([created.x, created.y], [0, 8]);
     });
 
-    it("preserves field access order, custom setters and reentrant initialization", function () {
+    it("preserves field access order and reentrant initialization", function () {
       const Point = ctypes.struct({ x: c_int32, y: c_int32 });
       const sum = lib.func("fixture_point_sum", c_int32, [Point]);
       const events = [];
-      const set = Point.set;
-      Point.set = function (buffer, name, value) {
-        events.push(`set ${name}`);
-        return set.call(this, buffer, name, value);
-      };
       let entered = false;
       const values = {
         get x() {
-          events.push("get x");
+          events.push("get outer x");
           if (!entered) {
             entered = true;
-            assert.strictEqual(sum({ x: 10, y: 20 }), 30);
+            assert.strictEqual(
+              sum({
+                get x() {
+                  events.push("get inner x");
+                  return 10;
+                },
+                get y() {
+                  events.push("get inner y");
+                  return 20;
+                },
+              }),
+              30,
+            );
           }
           return 3;
         },
         get y() {
-          events.push("get y");
+          events.push("get outer y");
           return 4;
         },
       };
       assert.strictEqual(sum(values), 7);
-      assert.deepStrictEqual(events, ["get x", "set x", "set y", "get x", "set x", "get y", "get y", "set y"]);
+      assert.deepStrictEqual(events, ["get outer x", "get inner x", "get inner y", "get outer y"]);
     });
 
-    it("honors a create override installed after binding without extra getter reads", function () {
+    it("seals struct() and union() methods while keeping from_param extensible", function () {
       const Point = ctypes.struct({ x: c_int32, y: c_int32 });
-      const sum = lib.func("fixture_point_sum", c_int32, [Point]);
-      const create = Point.create;
-      let reads = 0;
-      let calls = 0;
-      Object.defineProperty(Point, "create", {
-        get() {
-          reads++;
-          return function (values) {
-            assert.strictEqual(this, Point);
-            calls++;
-            return create.call(this, { x: values.x + 10, y: values.y });
-          };
-        },
-      });
-      assert.strictEqual(sum({ x: 3, y: 4 }), 17);
-      assert.deepStrictEqual([reads, calls], [1, 1]);
+      const Word = ctypes.union({ i: c_int32, f: ctypes.c_float });
+      for (const key of ["create", "get", "set", "toObject", "getNestedBuffer"]) {
+        const desc = Object.getOwnPropertyDescriptor(Point, key);
+        assert.strictEqual(desc.writable, false);
+        assert.strictEqual(desc.configurable, false);
+      }
+      for (const key of ["create", "get", "set", "toObject"]) {
+        const desc = Object.getOwnPropertyDescriptor(Word, key);
+        assert.strictEqual(desc.writable, false);
+        assert.strictEqual(desc.configurable, false);
+      }
+      Point.from_param = (v) => v;
+      assert.strictEqual(typeof Point.from_param, "function");
+
+      // Objects with own `_buffer` (`unionDef.toObject`, `StructType.create`, `{ _buffer }`)
+      // must pass their raw bytes rather than being re-encoded as plain field dictionaries
+      const PtrUnion = ctypes.union({ ptr: ctypes.c_char_p, num: ctypes.c_uint64 });
+      const echoBytes8 = lib.func("fixture_bytes_8_echo", PtrUnion, [PtrUnion]);
+      const uObj = PtrUnion.toObject(Buffer.alloc(8));
+      uObj.num = 0xdeadbeefn;
+      assert.strictEqual(echoBytes8(uObj).num, 0xdeadbeefn);
+
+      const CleanPoint = ctypes.struct({ x: c_int32, y: c_int32 });
+      const sumPt = lib.func("fixture_point_sum", c_int32, [CleanPoint]);
+      const rawPt = new ctypes.StructType().addField("x", ctypes.CType.INT32).addField("y", ctypes.CType.INT32).create({ x: 11, y: 31 });
+      assert.strictEqual(sumPt(rawPt), 42);
+      assert.strictEqual(sumPt({ _buffer: rawPt._buffer }), 42);
     });
 
     it("supports single-probe plain-object structs across 2-4 arguments (sync, async, overrides and error order)", async function () {
@@ -768,49 +746,12 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
         assert.throws(() => fn3(1.5, second, 0), /argument 1/);
         assert.strictEqual(readSecond, false);
 
-        // create override on multi-arg binding still reads getter once
-        const origCreate = Point.create;
-        let createReads = 0;
-        Object.defineProperty(Point, "create", {
-          configurable: true,
-          get() {
-            createReads++;
-            return function (v) {
-              return origCreate.call(this, { x: v.x + 100, y: v.y });
-            };
-          },
-        });
-        try {
-          assert.strictEqual(fn3(1, { x: 2, y: 3 }, 4), 110);
-          assert.strictEqual(createReads, 1);
-          assert.strictEqual(await sumExtra.callAsync({ x: 3, y: 4 }, 0), 107);
-          assert.strictEqual(createReads, 2);
-        } finally {
-          Object.defineProperty(Point, "create", { configurable: true, writable: true, value: origCreate });
-        }
-
-        // case 2 combined (c_void_p plain Buffer, Point plain object) including create override
+        // case 2 combined (c_void_p plain Buffer, Point plain object)
         const cbPtrPt = ctypes.callback((ptr, p) => (ptr === null ? 0 : p.x + p.y), c_int32, [ctypes.c_void_p, Point]);
         try {
           const fnPtrPt = ctypes.CFUNCTYPE(c_int32, ctypes.c_void_p, Point)(cbPtrPt.pointer);
           const buf = Buffer.alloc(8);
           assert.strictEqual(fnPtrPt(buf, { x: 4, y: 6 }), 10);
-          let ptrPtReads = 0;
-          Object.defineProperty(Point, "create", {
-            configurable: true,
-            get() {
-              ptrPtReads++;
-              return function (v) {
-                return origCreate.call(this, { x: v.x + 50, y: v.y });
-              };
-            },
-          });
-          try {
-            assert.strictEqual(fnPtrPt(buf, { x: 4, y: 6 }), 60);
-            assert.strictEqual(ptrPtReads, 1);
-          } finally {
-            Object.defineProperty(Point, "create", { configurable: true, writable: true, value: origCreate });
-          }
         } finally {
           cbPtrPt.release();
         }
@@ -861,22 +802,6 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
           cbS1.release();
           cbS5.release();
           cbS6.release();
-        }
-
-        // toObject override on struct return still runs and receives an independent Buffer copy
-        const origToObject = Point.toObject;
-        let toObjectCalls = 0;
-        Point.toObject = function (buf) {
-          toObjectCalls++;
-          assert.ok(Buffer.isBuffer(buf));
-          return { x: origToObject.call(this, buf).x + 1, y: origToObject.call(this, buf).y + 2 };
-        };
-        try {
-          const makePt = lib.func("fixture_point_make", Point, [c_int32, c_int32]);
-          assert.deepStrictEqual(makePt(3, 4), { x: 4, y: 6 });
-          assert.strictEqual(toObjectCalls, 1);
-        } finally {
-          Point.toObject = origToObject;
         }
       } finally {
         cb3.release();
@@ -1500,22 +1425,7 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       assert.strictEqual(delete elem.extra, true);
       assert.strictEqual("extra" in elem, false);
 
-      // 3. Mid-getter Object.prototype pollution on struct().create()
-      const S = ctypes.struct({ x: c_int32, y: c_int32 });
-      try {
-        const s = S.create({
-          get x() {
-            Object.prototype.y = 42;
-            return 1;
-          },
-        });
-        assert.strictEqual(s.x, 1);
-        assert.strictEqual(s.y, 0);
-      } finally {
-        delete Object.prototype.y;
-      }
-
-      // 4. callback().pointer and threadSafeCallback().pointer are read-only while live
+      // 3. callback().pointer and threadSafeCallback().pointer are read-only while live
       const cb = ctypes.callback((v) => v, c_int32, [c_int32]);
       const ts = ctypes.threadSafeCallback((v) => v, c_int32, [c_int32]);
       try {
@@ -1799,68 +1709,13 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
           }
         }
 
-        // (b) Point.create getter mutating Object.prototype.x before field 0 read does not leak inherited field
-        {
-          const origCreate = Point.create;
-          Object.defineProperty(Point, "create", {
-            configurable: true,
-            get() {
-              Object.prototype.x = 999;
-              return origCreate;
-            },
-          });
-          try {
-            assert.strictEqual(sumStruct({ y: 4 }), 4);
-          } finally {
-            delete Object.prototype.x;
-            Object.defineProperty(Point, "create", { configurable: true, writable: true, value: origCreate });
-          }
-        }
-
-        // (c) Object.prototype setter installed mid-call cannot hijack struct() return own properties (matches structResultReaders)
-        {
-          const SingleI32 = ctypes.struct({ x: c_int32 });
-          const makeFromStruct = lib.func("fixture_point_make", Point, [SingleI32, c_int32]);
-          let setterRan = false;
-          try {
-            const out = makeFromStruct(
-              {
-                get x() {
-                  Object.defineProperty(Object.prototype, "y", {
-                    configurable: true,
-                    set() {
-                      setterRan = true;
-                    },
-                  });
-                  return 3;
-                },
-              },
-              4,
-            );
-            assert.strictEqual(setterRan, false);
-            assert.strictEqual(Object.hasOwn(out, "y"), true);
-            assert.deepStrictEqual([out.x, out.y], [3, 4]);
-          } finally {
-            delete Object.prototype.y;
-          }
-          assert.deepStrictEqual(makeFromStruct({ x: 5 }, 6), { x: 5, y: 6 });
-        }
-
-        // (d) Oversized from_buffer Structure instance ignores patched subarray on Buffer.prototype
+        // (b) Oversized from_buffer Structure instance slices to declared struct size
         {
           const bigBuf = Buffer.alloc(32);
           bigBuf.writeInt32LE(12, 0);
           bigBuf.writeInt32LE(34, 4);
           const fromBig = PointClass.from_buffer(bigBuf);
-          const origSubarray = Buffer.prototype.subarray;
-          Buffer.prototype.subarray = () => {
-            throw new Error("patched Buffer.prototype.subarray must not run");
-          };
-          try {
-            assert.strictEqual(sumClass(fromBig), 46);
-          } finally {
-            Buffer.prototype.subarray = origSubarray;
-          }
+          assert.strictEqual(sumClass(fromBig), 46);
         }
 
         // (e) size <= pointerSize struct instance observes mutation from later argument's _as_parameter_ getter

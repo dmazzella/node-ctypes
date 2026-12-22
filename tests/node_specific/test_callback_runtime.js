@@ -511,7 +511,7 @@ describe("Callbacks", function () {
           strictEqual(arguments.length, 1);
           const first = value.values;
           const second = value.values;
-          assert.notStrictEqual(first, second);
+          assert.strictEqual(first, second);
           strictEqual(first.length, 33);
           strictEqual(first[0], 1);
           strictEqual(second[32], 33);
@@ -531,7 +531,7 @@ describe("Callbacks", function () {
         callback.release();
         const [value, first, second] = saved[0];
         const third = value.values;
-        assert.notStrictEqual(first, third);
+        assert.strictEqual(first, third);
         second[32] = 5;
         strictEqual(third[32], 5);
         first[0] = 13;
@@ -541,31 +541,17 @@ describe("Callbacks", function () {
       });
     }
 
-    it("preserves definition getter overrides before and after the first callback", function () {
+    it("reads HFA array fields consistently across repeated callback invocations with sealed get", function () {
       using fixture = new ctypes.CDLL(FIXTURE);
       const invoke = fixture.func("fixture_hfa_f64_4_callback", ctypes.c_double, [ctypes.c_void_p]);
       for (const create of [ctypes.callback, ctypes.threadSafeCallback]) {
         const HFA = ctypes.struct({ values: ctypes.array(ctypes.c_double, 4) });
-        const get = HFA.get;
-        let reads = 0;
-        HFA.get = function (buffer, field) {
-          strictEqual(this, HFA);
-          reads++;
-          return get.call(this, buffer, field);
-        };
+        assert.throws(() => {
+          HFA.get = () => {};
+        }, TypeError);
         using callback = create((value) => value.values[0] + value.values[3], ctypes.c_double, [HFA]);
         strictEqual(invoke(callback), 3.75);
-        strictEqual(reads, 2);
-        HFA.get = get;
         strictEqual(invoke(callback), 3.75);
-        strictEqual(reads, 2);
-        HFA.get = function (buffer, field) {
-          strictEqual(this, HFA);
-          reads++;
-          return get.call(this, buffer, field);
-        };
-        strictEqual(invoke(callback), 3.75);
-        strictEqual(reads, 4);
       }
     });
 
@@ -711,7 +697,7 @@ describe("Callbacks", function () {
           strictEqual(value.tag, 7);
           const v1 = value.values;
           const v2 = value.values;
-          assert.notStrictEqual(v1, v2);
+          assert.strictEqual(v1, v2);
           strictEqual(v1.length, 4);
           strictEqual(v1.byteLength, 4);
           assert.deepStrictEqual([...v1], [0x11, 0x22, 0x33, 0x44]);
@@ -758,19 +744,13 @@ describe("Callbacks", function () {
         reservedCb.release();
       }
 
-      // 3. Custom def.get override on functional struct is respected on array field access
+      // 3. Array field access on functional struct callback view with sealed def.get
       const CustomGet = ctypes.struct({ values: ctypes.array(ctypes.c_uint8, 33) });
-      const origGet = CustomGet.get;
-      let customGetCalls = 0;
-      CustomGet.get = (buf, name) => {
-        customGetCalls++;
-        return origGet(buf, name);
-      };
+      strictEqual(Object.getOwnPropertyDescriptor(CustomGet, "get").writable, false);
       const invoke33 = fixture.func("fixture_bytes_33_callback", ctypes.c_int64, [ctypes.c_void_p]);
       const customCb = ctypes.callback((value) => BigInt(value.values[0] + value.values[32]), ctypes.c_int64, [CustomGet]);
       try {
         strictEqual(invoke33(customCb), 34n);
-        assert.ok(customGetCalls >= 2);
       } finally {
         customCb.release();
       }
@@ -1466,9 +1446,94 @@ describe("Callback pointer results", function () {
       strictEqual(seen, 9);
       strictEqual(ctypes.CFUNCTYPE(c_int32, c_int32)(intCb.pointer)(11), 33);
       strictEqual(seen, 11);
+      assert.ok(intCb instanceof ctypes.Callback);
+      strictEqual(intCb.getPointer(), intCb.pointer);
     } finally {
       voidCb.release();
       intCb.release();
     }
+  });
+
+  it("isolates callback slab pointer bounds, preserves Array subclasses, serializes toJSON, and handles tricky Structure sources", function () {
+    using lib = new ctypes.CDLL(FIXTURE);
+    const invokePoint = lib.func("fixture_point_callback", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32]);
+
+    // 1. Slab bounds isolation + toJSON on struct() and Structure callback arguments
+    const FnPoint = ctypes.struct({ x: ctypes.c_int32, y: ctypes.c_int32 });
+    class ClsPoint extends ctypes.Structure {
+      static _fields_ = [
+        ["x", ctypes.c_int32],
+        ["y", ctypes.c_int32],
+      ];
+    }
+    for (const T of [FnPoint, ClsPoint]) {
+      using cb = ctypes.callback(
+        (pt) => {
+          strictEqual(JSON.stringify(pt), `{"x":${pt.x},"y":${pt.y}}`);
+          const p = ctypes.pointer(pt);
+          strictEqual(p[0].x, pt.x);
+          throws(() => p[1], RangeError);
+          throws(() => p[-1], RangeError);
+          return pt.x + pt.y;
+        },
+        ctypes.c_int32,
+        [T],
+      );
+      strictEqual(invokePoint(cb, 1, 2), 3);
+      strictEqual(invokePoint(cb, 3, 4), 7);
+      strictEqual(cb.getLastError(), null);
+    }
+
+    // 2. ctypes.Array subclass methods inside struct() callback argument
+    class Vec2 extends ctypes.Array {
+      static _type_ = ctypes.c_int32;
+      static _length_ = 2;
+      sum() {
+        return this[0] + this[1];
+      }
+    }
+    const WithVec2 = ctypes.struct({ v: Vec2 });
+    using vecCb = ctypes.callback(
+      (s) => {
+        strictEqual(s.v.constructor, Vec2);
+        return s.v.sum();
+      },
+      ctypes.c_int32,
+      [WithVec2],
+    );
+    strictEqual(invokePoint(vecCb, 12, 30), 42);
+
+    // 3. Structure subclasses with regex literals after `)` or Unicode line terminators after `//`
+    let regexCtorCalls = 0;
+    class RegexStruct extends ctypes.Structure {
+      static _fields_ = [["x", ctypes.c_int32]];
+      helper(v) {
+        if (v) return /{[a]/;
+        return null;
+      }
+      constructor(init) {
+        super(init);
+        regexCtorCalls++;
+        if (0) void /}[a]/;
+      }
+    }
+    const buf = Buffer.alloc(4);
+    buf.writeInt32LE(55, 0);
+    const viewed = RegexStruct.from_buffer(buf);
+    strictEqual(regexCtorCalls, 0);
+    strictEqual(viewed.x, 55);
+
+    let lsCtorCalls = 0;
+    const Evil = new Function(
+      "Structure",
+      "c_int32",
+      "onCtor",
+      "return class Evil extends Structure { static _fields_ = [['x', c_int32]]; // note\u2028 constructor(a) { super(a); onCtor(); } }",
+    )(ctypes.Structure, ctypes.c_int32, () => {
+      lsCtorCalls++;
+    });
+    const evilViewed = Evil.from_buffer(buf);
+    strictEqual(lsCtorCalls, 0);
+    strictEqual(evilViewed.x, 55);
   });
 });

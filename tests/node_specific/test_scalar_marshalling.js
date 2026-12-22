@@ -63,30 +63,31 @@ describe("Scalar argument storage", function () {
     assert.equal(fn(values[0], { _as_parameter_: values[1] }, values[2], values[3]), 4n);
   });
 
-  it("copies each scalar before the next storage getter and recovers after failure", function () {
+  it("copies each scalar before the next adapter getter and recovers after failure", function () {
     const fn = bind();
     const values = data();
-    const buffer = values[1]._buffer;
+    assert.throws(() => {
+      values[1]._buffer = Buffer.alloc(8);
+    }, TypeError);
     let fail = true;
     let reads = 0;
     const sentinel = new Error("storage sentinel");
-    Object.defineProperty(values[1], "_buffer", {
-      get() {
+    const adapter = {
+      get _as_parameter_() {
         reads++;
         values[0].value = 8n;
         if (fail) throw sentinel;
-        return buffer;
+        return values[1];
       },
-      configurable: true,
-    });
+    };
     assert.throws(
-      () => fn(...values),
-      (error) => error === sentinel,
+      () => fn(values[0], adapter, values[2], values[3]),
+      (error) => error.cause === sentinel,
     );
     assert.equal(activeOwnerStack.length, 0);
     fail = false;
     values[0].value = 1n;
-    assert.equal(fn(...values), 4n);
+    assert.equal(fn(values[0], adapter, values[2], values[3]), 4n);
     assert.equal(values[0].value, 8n);
     assert.equal(reads, 2);
   });
@@ -128,7 +129,7 @@ describe("Scalar argument storage", function () {
     }
   });
 
-  it("preserves aliases, replacement buffers and constructor-free views", function () {
+  it("preserves aliases, resized buffers and constructor-free views", function () {
     const fn = bind();
     const value = new c.c_uint64(1n);
     const bytes = value._buffer;
@@ -136,7 +137,8 @@ describe("Scalar argument storage", function () {
     assert.equal(value.value, 7n);
     value.value = 9n;
     assert.equal(bytes.readBigUInt64LE(), 9n);
-    value._buffer = Buffer.alloc(8);
+    assert.equal(fn(value, 2n, 3n, 4n), 12n);
+    c.resize(value, 16);
     value.value = 1n;
     assert.equal(fn(value, 2n, 3n, 4n), 4n);
     assert.equal(bytes.readBigUInt64LE(), 9n);
@@ -152,16 +154,28 @@ describe("Scalar argument storage", function () {
     assert.equal(fn(value, 2n, 3n, 4n), 2n);
   });
 
-  it("preserves type reader overrides", function () {
-    const fn = bind();
-    const values = data();
-    const reader = Object.getOwnPropertyDescriptor(c.c_uint64, "_reader");
-    try {
-      Object.defineProperty(c.c_uint64, "_reader", { ...reader, value: () => 99n });
-      assert.equal(fn(...values), 0n);
-    } finally {
-      Object.defineProperty(c.c_uint64, "_reader", reader);
+  it("seals built-in scalar codecs while preserving subclass value overrides", function () {
+    for (const key of ["_size", "_type", "_reader", "_writer", "_readerBE", "_writerBE"]) {
+      const desc = Object.getOwnPropertyDescriptor(c.c_uint64, key);
+      assert.equal(desc.writable, false);
+      assert.equal(desc.configurable, false);
     }
+    assert.throws(() => {
+      c.c_uint64._reader = () => 99n;
+    }, TypeError);
+    class CustomU64 extends c.c_uint64 {
+      get value() {
+        return super.value + 98n;
+      }
+      set value(v) {
+        super.value = v;
+      }
+    }
+    const first = new CustomU64(1n);
+    assert.equal(first.value, 99n);
+    const fn = bind();
+    const values = [first, new CustomU64(2n), new CustomU64(3n), new CustomU64(4n)];
+    assert.equal(fn(...values), 4n);
   });
 
   it("preserves logical swapped-view values and refreshes mirrors", function () {

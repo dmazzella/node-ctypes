@@ -515,23 +515,16 @@ describe("Node aggregate field assignment, inspection and definition options", f
     assert.strictEqual(JSON.stringify(IA(1, 2)), "[1,2]");
   });
 
-  it("struct()/union() create() zero-fills and still routes values through an overridden set", function () {
+  it("struct()/union() create() zero-fills omitted fields and seals set", function () {
     const Pt = ctypes.struct({ x: ctypes.c_int32, y: ctypes.c_int32 });
     const p = Pt.create({ x: 1, y: 2 });
     assert.deepStrictEqual([p.x, p.y], [1, 2]);
     assert.deepStrictEqual([Pt.create().x, Pt.create().y], [0, 0]);
-    const seen = [];
-    const set = Pt.set;
-    Pt.set = function (buf, name, value) {
-      seen.push(name);
-      return set.call(this, buf, name, value);
-    };
-    try {
-      assert.strictEqual(Pt.create({ x: 3 }).x, 3);
-      assert.deepStrictEqual(seen, ["x"]);
-    } finally {
-      Pt.set = set;
-    }
+    const partial = Pt.create({ x: 3 });
+    assert.deepStrictEqual([partial.x, partial.y], [3, 0]);
+    assert.throws(() => {
+      Pt.set = () => {};
+    }, TypeError);
     const U = ctypes.union({ i: ctypes.c_int32, f: ctypes.c_float });
     assert.strictEqual(U.create({ i: 0x3f800000 }).f, 1);
     assert.deepStrictEqual([...ctypes.ARRAY(ctypes.c_int32, 3)(1)], [1, 0, 0]);
