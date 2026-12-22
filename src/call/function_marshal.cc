@@ -550,7 +550,7 @@ Napi::Function FFIFunction::MakeNumericCall(Napi::Env env, Napi::Function raw_ca
   spec.DefineProperty(Napi::PropertyDescriptor::Value("args", args_shapes));
   spec.DefineProperty(Napi::PropertyDescriptor::Value("ret", ret_shape));
 
-  const Napi::Function invoke = napi_fast::NewFunction(env, "invoke", &FFIFunction::NumericCodecInvoke, this);
+  const Napi::Function invoke = napi_fast::NewFunction(env, "invoke", SelectNumericCodecInvoker(), this);
   const Napi::Function slow_arg = Napi::Function::New<&FFIFunction::NumericCodecSlowArg>(env, "slowArg", this);
   const Napi::Function slow_field = Napi::Function::New(env, UnusualNumericField);
   const Napi::Function wrap_error = Napi::Function::New<&FFIFunction::NumericCodecWrapError>(env, "wrapError", this);
@@ -656,7 +656,7 @@ Napi::Value FFIFunction::InitNumericCall(const Napi::CallbackInfo& info) {
   const Napi::Object self = Value();
   const napi_property_descriptor owner_prop = {"_ffiFunction", nullptr, nullptr,      nullptr,
                                                nullptr,        self,    napi_default, nullptr};
-  const Napi::Function invoke = napi_fast::NewFunction(env, "invoke", &FFIFunction::NumericCodecInvoke, this);
+  const Napi::Function invoke = napi_fast::NewFunction(env, "invoke", SelectNumericCodecInvoker(), this);
   napi_fast::DefineProperties(env, invoke, std::span(&owner_prop, 1));
   const Napi::Function slow_arg = Napi::Function::New<&FFIFunction::NumericCodecSlowArg>(env, "slowArg", this);
   napi_fast::DefineProperties(env, slow_arg, std::span(&owner_prop, 1));

@@ -33,11 +33,17 @@ multi-resolution terminal raytracer demo enhancements.
   ([`lib/call/plan/struct-call.js`](./lib/call/plan/struct-call.js),
   [`lib/call/invocation.js`](./lib/call/invocation.js),
   [`lib/cdata/aggregates/Structure.js`](./lib/cdata/aggregates/Structure.js),
-  [`lib/cdata/aggregates/struct-factory.js`](./lib/cdata/aggregates/struct-factory.js)):
+  [`lib/cdata/aggregates/struct-factory.js`](./lib/cdata/aggregates/struct-factory.js),
+  [`src/call/fast/fast_dispatch.cc`](./src/call/fast/fast_dispatch.cc)):
   compile monomorphic JS call wrappers for `ctypes.Structure` / `Union`
-  by-value arguments, `byref()` out-parameters, and aggregate return codecs
-  (**2.40×** on `call_byref_outparam`, **1.57×** on `call_aggregate_hfa_arg`,
-  **1.44×** on `call_aggregate_point_result`, **1.27×** on
+  by-value arguments, `byref()` out-parameters, and aggregate return codecs,
+  with padding-only upfront zeroing for non-overlapping structs, direct
+  `_buffer` copies for matching `struct()`/`Structure` instances, single-copy
+  `Structure` return materialization, and specialized `NumericCodecInvokeFixed<R>`
+  native invokers (**6.55×** on matching `struct()` instance arguments,
+  **2.40×** on `call_byref_outparam`, **2.00×** on `Structure` instance
+  arguments, **1.40×–1.57×** additional gain on plain-object `struct` / HFA
+  arguments, **1.44×** on `call_aggregate_point_result`, **1.27×** on
   `call_scalar_i32_cdata`, and **1.23×** on `call_errcheck_sync`).
 - **Zero-Proxy fast paths for `POINTER(T)` instantiation, `.contents`, field
   reads, and pointer return values**
@@ -52,14 +58,22 @@ multi-resolution terminal raytracer demo enhancements.
   `call_ptr_restype`, **2.16×** on `pointer_field_read`, **1.76×** on
   `structure_array_field_read`, **1.58×** on `callback_pointer_arg`, and
   **1.52×** on `pointer_address_read`).
-- **Native `CFUNCTYPE(addr)` fast trampolines and direct `T(T)` scalar calls**
+- **Native `CFUNCTYPE(addr)` fast trampolines, direct `T(T)` / `T(T, T)` /
+  unrolled `CoreDirectEntry` / typed string & pointer calls, and wrapper-free
+  scalar callbacks**
   ([`src/call/fast/fast_funcptr.cc`](./src/call/fast/fast_funcptr.cc),
   [`src/call/fast/fast_scalars.cc`](./src/call/fast/fast_scalars.cc),
+  [`src/call/fast/fast_pointers.cc`](./src/call/fast/fast_pointers.cc),
+  [`src/callback/callback.cc`](./src/callback/callback.cc),
+  [`lib/call/callback/conversions.js`](./lib/call/callback/conversions.js),
   [`lib/call/funcptr.js`](./lib/call/funcptr.js)): bind eligible nullary and
   `T(T)` function-pointer instances directly to lightweight native N-API
   callbacks with lazy JS fallback materialization (**2.79×** on
-  `funcptr_instantiate`) and expose direct `SelectUnarySameCall` trampolines for
-  wrapped `T(T)` functions.
+  `funcptr_instantiate`), add direct `BinarySameEntry<T>`, arity-unrolled
+  `CoreDirectEntry<R, Arity>`, and return-typed `UnaryStringEntry<R>` /
+  `UnaryPointerCall<VerifiedView, R>` trampolines with `RawFastCallGuard`, and
+  invoke pure scalar JS callbacks directly from C++ with a cold-path object
+  result fallback.
 - **Startup-bound no-op mirror strategy and cached `StructType` / callback
   descriptors** ([`lib/memory/mirror.js`](./lib/memory/mirror.js),
   [`lib/call/callback/callback.js`](./lib/call/callback/callback.js),

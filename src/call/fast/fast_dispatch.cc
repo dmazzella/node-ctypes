@@ -48,6 +48,67 @@ Napi::Value FFIFunction::SetEntryDefer(const Napi::CallbackInfo& info) {
   return info.Env().Undefined();
 }
 
+template <typename R>
+napi_value FFIFunction::NumericCodecInvokeFixed(napi_env env, napi_callback_info info) noexcept {
+  void* data = nullptr;
+  size_t argc = 0;
+  if (!napi_fast::TryGetArityAndData(env, info, argc, data)) [[unlikely]] {
+    return napi_fast::RaiseNapiStatusError(env, napi_generic_failure);
+  }
+  auto* const self = static_cast<FFIFunction*>(data);
+  Library* const lib = self->library_;
+  if ((lib != nullptr && !lib->IsLoaded()) || self->capture_last_error_ || self->capture_errno_) [[unlikely]] {
+    return NumericCodecInvoke(env, info);
+  }
+  auto* const nc = self->numeric_call_.get();
+  RawFastCallGuard guard;
+  guard.Enter(lib, self->addon_, self->call_depth_);
+#if defined(_WIN32) && defined(_MSC_VER)
+  ForeignFault fault;
+  __try {
+    self->native_plan_.plan.fixed(self->fn_ptr_, nc->arg_ptrs.data(), nc->return_ptr);
+  } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+    if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+      _resetstkoflw();
+    }
+    guard.Leave();
+    return RaiseForeignFault(env, fault);
+  }
+#else
+  self->native_plan_.plan.fixed(self->fn_ptr_, nc->arg_ptrs.data(), nc->return_ptr);
+#endif
+  guard.Leave();
+  if constexpr (std::same_as<R, StructReturn> || std::is_void_v<R>) {
+    return napi_fast::RawUndefined(env);
+  } else if constexpr (std::same_as<R, AnyScalarReturn>) {
+    return RawReturnScalar(env, self->return_type_, nc->return_ptr);
+  } else {
+    return RawArithmeticToJS<R>(env, LoadReturnValue<R>(nc->return_ptr));
+  }
+}
+
+napi_callback FFIFunction::SelectNumericCodecInvoker() const noexcept {
+  if (!native_plan_.plan.fixed || capture_last_error_ || capture_errno_) {
+    return &FFIFunction::NumericCodecInvoke;
+  }
+  switch (return_type_) {
+    case CType::CTYPES_STRUCT:
+      return &FFIFunction::NumericCodecInvokeFixed<StructReturn>;
+    case CType::CTYPES_VOID:
+      return &FFIFunction::NumericCodecInvokeFixed<void>;
+    case CType::CTYPES_INT32:
+      return &FFIFunction::NumericCodecInvokeFixed<int32_t>;
+    case CType::CTYPES_UINT32:
+      return &FFIFunction::NumericCodecInvokeFixed<uint32_t>;
+    case CType::CTYPES_FLOAT:
+      return &FFIFunction::NumericCodecInvokeFixed<float>;
+    case CType::CTYPES_DOUBLE:
+      return &FFIFunction::NumericCodecInvokeFixed<double>;
+    default:
+      return &FFIFunction::NumericCodecInvokeFixed<AnyScalarReturn>;
+  }
+}
+
 Napi::Value FFIFunction::CallFromInfo(const Napi::CallbackInfo& info, TypedExtras typed) {
   if (errcheck_callback_.IsEmpty()) [[likely]] {
     return InvokeCall<Napi::CallbackInfo, false>(info, nullptr, typed);
@@ -80,6 +141,9 @@ Napi::Value FFIFunction::MakeCheckedCall(const Napi::CallbackInfo& info) {
   // evitando un secondo passaggio N-API e senza eseguire l'errcheck raw.
   if (simple_call_ && arg_types_.size() <= 3 && !has_string_args_) {
     napi_callback entry = SelectUnarySameCall(true);
+    if (entry == nullptr) {
+      entry = SelectBinarySameCall(true);
+    }
     if (entry == nullptr) {
       entry = arg_types_.size() <= 2 ? &FastCall<2, true> : &FastCall<4, true>;
     }
@@ -426,6 +490,8 @@ void FFIFunction::InstallFastCall(Napi::Env env) {
   if (callback == default_callback) {
     if (const napi_callback unary = SelectUnarySameCall(false); unary != nullptr) {
       callback = unary;
+    } else if (const napi_callback binary = SelectBinarySameCall(false); binary != nullptr) {
+      callback = binary;
     }
   }
   Napi::Function fast_call = napi_fast::NewFunction(env, "call", callback, this);

@@ -209,17 +209,17 @@ template <size_t Count>
                                                                     const napi_value* argv,
                                                                     size_t argc,
                                                                     uint32_t memory_args) noexcept {
-  bool threw = false;
+  bool ok = false;
   static_cast<void>(GuardNapiCall(env, [&]() -> napi_value {
     for (size_t i = 0; memory_args != 0 && i < argc; i++, memory_args >>= 1) {
       if ((memory_args & 1u) != 0 && IsDetachedView(Napi::Value(env, argv[i]))) {
-        threw = true;
         throw Napi::Error::New(env, std::format("argument {}: {}", i + 1, kDetachedArgumentMessage));
       }
     }
+    ok = true;
     return nullptr;
   }));
-  return threw;
+  return !ok;
 }
 
 // Risolve un puntatore (Buffer/TypedArray, BigInt, null/undefined) aggiornando

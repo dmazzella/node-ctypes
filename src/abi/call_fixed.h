@@ -222,6 +222,20 @@ void Invoke(void* fn, void** args, void* ret) {
   InvokeImpl<R, A...>(fn, args, ret, std::index_sequence_for<A...>{});
 }
 
+template <ScalarResult R, Scalar A0, Scalar A1>
+[[nodiscard]] inline R InvokeBinaryScalar(void* fn, A0 a0, A1 a1) {
+  if constexpr (kAbi == Abi::SysV && (kSysvUsesSse<A0> || kSysvUsesSse<A1>)) {
+    using Fn = R (*)(A0, A1, ...);
+    return reinterpret_cast<Fn>(fn)(a0, a1);
+  } else if constexpr (kAbi == Abi::Win64 && (std::is_floating_point_v<A0> || std::is_floating_point_v<A1>)) {
+    using Fn = R (*)(...);
+    return reinterpret_cast<Fn>(fn)(ToWin64DualReg(a0), ToWin64DualReg(a1));
+  } else {
+    using Fn = R (*)(A0, A1);
+    return reinterpret_cast<Fn>(fn)(a0, a1);
+  }
+}
+
 enum class AggregateShape : uint8_t {
   kNone,
   kBytes4,
@@ -739,6 +753,12 @@ template <typename Layout, typename LayoutPtr>
 }
 
 #else
+
+template <typename R, typename A0, typename A1>
+[[nodiscard]] inline R InvokeBinaryScalar(void* fn, A0 a0, A1 a1) {
+  using Fn = R (*)(A0, A1);
+  return reinterpret_cast<Fn>(fn)(a0, a1);
+}
 
 template <typename Layout, typename LayoutPtr>
 [[nodiscard]] inline Invoker Select(CType, std::span<const CType>, const Layout*, std::span<const LayoutPtr>) noexcept {

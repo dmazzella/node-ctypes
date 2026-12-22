@@ -208,6 +208,8 @@ FFIFunction::FFIFunction(const Napi::CallbackInfo& info) : Napi::ObjectWrap<FFIF
     numeric_result_ = src.numeric_result_;
     group_first_ = src.group_first_;
     group_end_ = src.group_end_;
+    fast_arg_count_ = src.fast_arg_count_;
+    fast_arg_types_ = src.fast_arg_types_;
     return_array_info_ = src.return_array_info_;
     arg_struct_infos_ = src.arg_struct_infos_;
     arg_array_infos_ = src.arg_array_infos_;
@@ -404,6 +406,10 @@ bool FFIFunction::PrepareCall(Napi::Env env) {
   simple_call_ = arg_types_.size() <= kMaxSimpleArgs && simple_return;
   needs_large_scratch_ = native_plan_.plan.NeedsExternalScratch(&return_type_);
   has_string_args_ = false;
+  fast_arg_count_ = static_cast<uint8_t>(std::min(arg_types_.size(), abi::kMaxDirectArgs));
+  for (size_t i = 0; i < fast_arg_count_; ++i) {
+    fast_arg_types_[i] = arg_types_[i];
+  }
   // c_wchar_p dichiarato: SimpleCall converte le stringhe corte (il resto passa a Call()).
   for (size_t i = 0; i < arg_types_.size(); i++) {
     if (arg_types_[i] == CType::CTYPES_STRING || arg_types_[i] == CType::CTYPES_WSTRING) {

@@ -196,46 +196,10 @@ CTYPES_NOINLINE napi_value FFIFunction::UnaryStringEntrySlow(napi_env env, napi_
   });
 }
 
-napi_value FFIFunction::UnaryStringEntry(napi_env env, napi_callback_info info) noexcept {
-  std::array<napi_value, 1> args;
-  size_t argc = 0;
-  void* data = nullptr;
-  if (!napi_fast::TryGetArguments(env, info, args, argc, data)) [[unlikely]] {
-    return UnaryStringEntrySlow(env, info);
-  }
-  auto* const self = static_cast<FFIFunction*>(data);
+CTYPES_NOINLINE napi_value FFIFunction::UnaryStringCapturedEntry(napi_env env,
+                                                                 FFIFunction* self,
+                                                                 const char* str) noexcept {
   Library* const lib = self->library_;
-  if (argc != 1 || self->entry_defer_ || self->call_depth_ != 0 || !self->errcheck_callback_.IsEmpty() ||
-      (lib != nullptr && !lib->IsLoaded())) [[unlikely]] {
-    return UnaryStringEntrySlow(env, info);
-  }
-  const char* str = nullptr;
-  bool is_string = false;
-  size_t copied = 0;
-  if ((self->long_string_hints_ & 1u) == 0) {
-    if (napi_fast::TryRawCopyUtf8IfString(env, args[0], std::span(self->inline_strings_), copied, is_string))
-      [[likely]] {
-      str = self->inline_strings_.data();
-    } else if (!is_string) [[unlikely]] {
-      return UnaryStringEntrySlow(env, info);
-    }
-  }
-  if (str == nullptr) [[unlikely]] {
-    // Scratch già dimensionato e entro la soglia di ritenzione: copia con una sola chiamata N-API.
-    if (self->scratch_.strings.capacity() <= 10 * 1024 * 1024 &&
-        self->scratch_.strings.size() >= napi_fast::kMaxUtf8CharBytes + 2) {
-      if (napi_fast::TryRawCopyUtf8IfString(env, args[0], std::span(self->scratch_.strings), copied, is_string)) {
-        if (copied + napi_fast::kMaxUtf8CharBytes + 1 <= kInlineStringBufferSize) {
-          self->long_string_hints_ &= ~1u;
-        }
-        str = self->scratch_.strings.data();
-      }
-    }
-    if (str == nullptr) {
-      return UnaryStringEntrySlow(env, info);
-    }
-  }
-
   CTypesAddon* const addon = self->addon_;
   uint32_t saved_budget = 0;
   if (lib != nullptr) {
@@ -275,6 +239,107 @@ napi_value FFIFunction::UnaryStringEntry(napi_env env, napi_callback_info info) 
   return RawReturnScalar(env, self->return_type_, &out);
 }
 
+template <typename R>
+napi_value FFIFunction::UnaryStringEntry(napi_env env, napi_callback_info info) noexcept {
+  std::array<napi_value, 1> args;
+  size_t argc = 0;
+  void* data = nullptr;
+  if (!napi_fast::TryGetArguments(env, info, args, argc, data)) [[unlikely]] {
+    return UnaryStringEntrySlow(env, info);
+  }
+  auto* const self = static_cast<FFIFunction*>(data);
+  Library* const lib = self->library_;
+  if (argc != 1 || self->entry_defer_ || self->call_depth_ != 0 || !self->errcheck_callback_.IsEmpty() ||
+      (lib != nullptr && !lib->IsLoaded())) [[unlikely]] {
+    return UnaryStringEntrySlow(env, info);
+  }
+  const char* str = nullptr;
+  bool is_string = false;
+  size_t copied = 0;
+  if ((self->long_string_hints_ & 1u) == 0) {
+    if (napi_fast::TryRawCopyUtf8IfString(env, args[0], std::span(self->inline_strings_), copied, is_string))
+      [[likely]] {
+      str = self->inline_strings_.data();
+    } else if (!is_string) [[unlikely]] {
+      return UnaryStringEntrySlow(env, info);
+    }
+  }
+  if (str == nullptr) [[unlikely]] {
+    // Scratch già dimensionato e entro la soglia di ritenzione: copia con una sola chiamata N-API.
+    if (self->scratch_.strings.capacity() <= 10 * 1024 * 1024 &&
+        self->scratch_.strings.size() >= napi_fast::kMaxUtf8CharBytes + 2) {
+      if (napi_fast::TryRawCopyUtf8IfString(env, args[0], std::span(self->scratch_.strings), copied, is_string)) {
+        if (copied + napi_fast::kMaxUtf8CharBytes + 1 <= kInlineStringBufferSize) {
+          self->long_string_hints_ &= ~1u;
+        }
+        str = self->scratch_.strings.data();
+      }
+    }
+    if (str == nullptr) {
+      return UnaryStringEntrySlow(env, info);
+    }
+  }
+  if (self->capture_last_error_ || self->capture_errno_) [[unlikely]] {
+    return UnaryStringCapturedEntry(env, self, str);
+  }
+  RawFastCallGuard guard;
+  guard.Enter(lib, self->addon_, self->call_depth_);
+  if constexpr (std::is_void_v<R>) {
+#if defined(_WIN32) && defined(_MSC_VER)
+    ForeignFault fault;
+    __try {
+      reinterpret_cast<void (*)(const char*) noexcept>(self->fn_ptr_)(str);
+    } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+      if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+        _resetstkoflw();
+      }
+      guard.Leave();
+      return RaiseForeignFault(env, fault);
+    }
+#else
+    reinterpret_cast<void (*)(const char*) noexcept>(self->fn_ptr_)(str);
+#endif
+    guard.Leave();
+    return napi_fast::RawUndefined(env);
+  } else if constexpr (std::same_as<R, AnyScalarReturn>) {
+    uint64_t out = 0;
+#if defined(_WIN32) && defined(_MSC_VER)
+    ForeignFault fault;
+    __try {
+      InvokeUnaryPointer(self->fn_ptr_, self->return_type_, str, &out);
+    } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+      if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+        _resetstkoflw();
+      }
+      guard.Leave();
+      return RaiseForeignFault(env, fault);
+    }
+#else
+    InvokeUnaryPointer(self->fn_ptr_, self->return_type_, str, &out);
+#endif
+    guard.Leave();
+    return RawReturnScalar(env, self->return_type_, &out);
+  } else {
+    R out{};
+#if defined(_WIN32) && defined(_MSC_VER)
+    ForeignFault fault;
+    __try {
+      out = reinterpret_cast<R (*)(const char*) noexcept>(self->fn_ptr_)(str);
+    } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+      if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+        _resetstkoflw();
+      }
+      guard.Leave();
+      return RaiseForeignFault(env, fault);
+    }
+#else
+    out = reinterpret_cast<R (*)(const char*) noexcept>(self->fn_ptr_)(str);
+#endif
+    guard.Leave();
+    return RawArithmeticToJS<R>(env, out);
+  }
+}
+
 template <bool VerifiedView>
 CTYPES_NOINLINE napi_value FFIFunction::UnaryPointerCallSlow(napi_env env, napi_callback_info info) noexcept {
   return GuardNapiCall(env, [&]() -> napi_value {
@@ -293,38 +358,12 @@ CTYPES_NOINLINE napi_value FFIFunction::UnaryPointerCallSlow(napi_env env, napi_
   });
 }
 
-template <bool VerifiedView>
-napi_value FFIFunction::UnaryPointerCall(napi_env env, napi_callback_info info) noexcept {
-  std::array<napi_value, 1> args;
-  size_t argc = 0;
-  void* data = nullptr;
-  if (!napi_fast::TryGetArguments(env, info, args, argc, data)) [[unlikely]] {
-    return UnaryPointerCallSlow<VerifiedView>(env, info);
-  }
-  auto* const self = static_cast<FFIFunction*>(data);
-  if (self->pending_typed_extras_ != 0 || self->pending_struct_extras_ != nullptr ||
-      self->pending_struct_set_ != nullptr) [[unlikely]] {
-    return UnaryPointerCallSlow<VerifiedView>(env, info);
-  }
+CTYPES_NOINLINE napi_value FFIFunction::UnaryPointerCapturedCall(napi_env env,
+                                                                 FFIFunction* self,
+                                                                 void* ptr,
+                                                                 bool memory,
+                                                                 const napi_value* args) noexcept {
   Library* const lib = self->library_;
-  if (argc != 1 || !self->simple_call_ || self->call_depth_ != 0 || !self->errcheck_callback_.IsEmpty() ||
-      (lib != nullptr && !lib->IsLoaded())) [[unlikely]] {
-    return UnaryPointerCallSlow<VerifiedView>(env, info);
-  }
-  void* ptr = nullptr;
-  bool memory = false;
-  bool accepted = false;
-  if constexpr (VerifiedView) {
-    ptr = napi_fast::TryRawVerifiedViewData(env, args[0]);
-    memory = ptr != nullptr;
-    accepted = memory;
-  } else {
-    accepted = ResolveRawHintedPointer(env, args[0], self->pointer_hints_[0], ptr, memory);
-  }
-  if (!accepted) [[unlikely]] {
-    return UnaryPointerCallSlow<VerifiedView>(env, info);
-  }
-
   CTypesAddon* const addon = self->addon_;
   const uint64_t epoch = addon != nullptr ? addon->callback_epoch : 0;
   uint32_t saved_budget = 0;
@@ -363,11 +402,121 @@ napi_value FFIFunction::UnaryPointerCall(napi_env env, napi_callback_info info) 
 #endif
   leave();
   if (memory && (addon != nullptr ? addon->callback_epoch : 0) != epoch) [[unlikely]] {
-    if (CheckDetachedRawArguments(env, args.data(), 1, 1u)) {
+    if (CheckDetachedRawArguments(env, args, 1, 1u)) {
       return nullptr;
     }
   }
   return RawReturnScalar(env, self->return_type_, &out);
+}
+
+template <bool VerifiedView, typename R>
+napi_value FFIFunction::UnaryPointerCall(napi_env env, napi_callback_info info) noexcept {
+  std::array<napi_value, 1> args;
+  size_t argc = 0;
+  void* data = nullptr;
+  if (!napi_fast::TryGetArguments(env, info, args, argc, data)) [[unlikely]] {
+    return UnaryPointerCallSlow<VerifiedView>(env, info);
+  }
+  auto* const self = static_cast<FFIFunction*>(data);
+  if (self->pending_typed_extras_ != 0 || self->pending_struct_extras_ != nullptr ||
+      self->pending_struct_set_ != nullptr) [[unlikely]] {
+    return UnaryPointerCallSlow<VerifiedView>(env, info);
+  }
+  Library* const lib = self->library_;
+  if (argc != 1 || !self->simple_call_ || self->call_depth_ != 0 || !self->errcheck_callback_.IsEmpty() ||
+      (lib != nullptr && !lib->IsLoaded())) [[unlikely]] {
+    return UnaryPointerCallSlow<VerifiedView>(env, info);
+  }
+  void* ptr = nullptr;
+  bool memory = false;
+  bool accepted = false;
+  if constexpr (VerifiedView) {
+    ptr = napi_fast::TryRawVerifiedViewData(env, args[0]);
+    memory = ptr != nullptr;
+    accepted = memory;
+  } else {
+    accepted = ResolveRawHintedPointer(env, args[0], self->pointer_hints_[0], ptr, memory);
+  }
+  if (!accepted) [[unlikely]] {
+    return UnaryPointerCallSlow<VerifiedView>(env, info);
+  }
+  if (self->capture_last_error_ || self->capture_errno_) [[unlikely]] {
+    return UnaryPointerCapturedCall(env, self, ptr, memory, args.data());
+  }
+
+  CTypesAddon* const addon = self->addon_;
+  const uint64_t epoch = addon != nullptr ? addon->callback_epoch : 0;
+  RawFastCallGuard guard;
+  guard.Enter(lib, addon, self->call_depth_);
+  if constexpr (std::is_void_v<R>) {
+#if defined(_WIN32) && defined(_MSC_VER)
+    ForeignFault fault;
+    __try {
+      reinterpret_cast<void (*)(void*) noexcept>(self->fn_ptr_)(ptr);
+    } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+      if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+        _resetstkoflw();
+      }
+      guard.Leave();
+      return RaiseForeignFault(env, fault);
+    }
+#else
+    reinterpret_cast<void (*)(void*) noexcept>(self->fn_ptr_)(ptr);
+#endif
+    guard.Leave();
+    if (memory && (addon != nullptr ? addon->callback_epoch : 0) != epoch) [[unlikely]] {
+      if (CheckDetachedRawArguments(env, args.data(), 1, 1u)) {
+        return nullptr;
+      }
+    }
+    return napi_fast::RawUndefined(env);
+  } else if constexpr (std::same_as<R, AnyScalarReturn>) {
+    uint64_t out = 0;
+#if defined(_WIN32) && defined(_MSC_VER)
+    ForeignFault fault;
+    __try {
+      InvokeUnaryPointer(self->fn_ptr_, self->return_type_, ptr, &out);
+    } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+      if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+        _resetstkoflw();
+      }
+      guard.Leave();
+      return RaiseForeignFault(env, fault);
+    }
+#else
+    InvokeUnaryPointer(self->fn_ptr_, self->return_type_, ptr, &out);
+#endif
+    guard.Leave();
+    if (memory && (addon != nullptr ? addon->callback_epoch : 0) != epoch) [[unlikely]] {
+      if (CheckDetachedRawArguments(env, args.data(), 1, 1u)) {
+        return nullptr;
+      }
+    }
+    return RawReturnScalar(env, self->return_type_, &out);
+  } else {
+    R out{};
+#if defined(_WIN32) && defined(_MSC_VER)
+    ForeignFault fault;
+    __try {
+      out = reinterpret_cast<R (*)(void*) noexcept>(self->fn_ptr_)(ptr);
+    } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+      if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+        _resetstkoflw();
+      }
+      guard.Leave();
+      return RaiseForeignFault(env, fault);
+    }
+#else
+    out = reinterpret_cast<R (*)(void*) noexcept>(self->fn_ptr_)(ptr);
+#endif
+    guard.Leave();
+    if (memory && (addon != nullptr ? addon->callback_epoch : 0) != epoch) [[unlikely]] {
+      if (CheckDetachedRawArguments(env, args.data(), 1, 1u)) {
+        return nullptr;
+      }
+    }
+    return RawArithmeticToJS<R>(env, out);
+  }
 }
 
 template <bool ReturnsStruct>
@@ -797,7 +946,26 @@ napi_callback FFIFunction::SelectPointerFastEntry(napi_callback default_callback
   }
   if (!scalar_as_buffer_ && declared == 1 && arg_types_[0] == CType::CTYPES_STRING &&
       IsDirectPointerReturn(return_type_)) {
-    return &FFIFunction::UnaryStringEntry;
+    switch (return_type_) {
+      case CType::CTYPES_VOID:
+        return &FFIFunction::UnaryStringEntry<void>;
+      case CType::CTYPES_INT32:
+        return &FFIFunction::UnaryStringEntry<int32_t>;
+      case CType::CTYPES_UINT32:
+        return &FFIFunction::UnaryStringEntry<uint32_t>;
+      case CType::CTYPES_INT64:
+      case CType::CTYPES_SSIZE_T:
+        static_assert(sizeof(ssize_t) == sizeof(int64_t));
+        return &FFIFunction::UnaryStringEntry<int64_t>;
+      case CType::CTYPES_UINT64:
+      case CType::CTYPES_SIZE_T:
+        static_assert(sizeof(size_t) == sizeof(uint64_t));
+        return &FFIFunction::UnaryStringEntry<uint64_t>;
+      case CType::CTYPES_DOUBLE:
+        return &FFIFunction::UnaryStringEntry<double>;
+      default:
+        return &FFIFunction::UnaryStringEntry<AnyScalarReturn>;
+    }
   }
   return default_callback;
 }
@@ -810,9 +978,29 @@ napi_callback FFIFunction::SelectDirectCallEntry(napi_callback default_callback,
   const size_t declared = arg_types_.size();
   if (declared == 1 && arg_types_[0] == CType::CTYPES_POINTER && !scalar_as_buffer_ &&
       IsDirectPointerReturn(return_type_)) {
-    aux_callback = &FFIFunction::UnaryPointerCall<true>;
     aux_name = "_callView";
-    return &FFIFunction::UnaryPointerCall<false>;
+    switch (return_type_) {
+      case CType::CTYPES_VOID:
+        aux_callback = &FFIFunction::UnaryPointerCall<true, void>;
+        return &FFIFunction::UnaryPointerCall<false, void>;
+      case CType::CTYPES_INT32:
+        aux_callback = &FFIFunction::UnaryPointerCall<true, int32_t>;
+        return &FFIFunction::UnaryPointerCall<false, int32_t>;
+      case CType::CTYPES_UINT32:
+        aux_callback = &FFIFunction::UnaryPointerCall<true, uint32_t>;
+        return &FFIFunction::UnaryPointerCall<false, uint32_t>;
+      case CType::CTYPES_INT64:
+      case CType::CTYPES_SSIZE_T:
+        aux_callback = &FFIFunction::UnaryPointerCall<true, int64_t>;
+        return &FFIFunction::UnaryPointerCall<false, int64_t>;
+      case CType::CTYPES_UINT64:
+      case CType::CTYPES_SIZE_T:
+        aux_callback = &FFIFunction::UnaryPointerCall<true, uint64_t>;
+        return &FFIFunction::UnaryPointerCall<false, uint64_t>;
+      default:
+        aux_callback = &FFIFunction::UnaryPointerCall<true, AnyScalarReturn>;
+        return &FFIFunction::UnaryPointerCall<false, AnyScalarReturn>;
+    }
   }
   if (declared == 1 && arg_types_[0] == CType::CTYPES_STRUCT && native_plan_.plan.fixed != nullptr &&
       !scalar_as_buffer_ && !arg_struct_infos_.empty() && arg_struct_infos_[0] != nullptr &&

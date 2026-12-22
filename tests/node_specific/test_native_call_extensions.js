@@ -393,14 +393,7 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       const { Library, StructType, CType } = ctypes;
       const raw = new Library(FIXTURE);
       try {
-        const ints16 = new StructType()
-          .addField("flag", CType.BOOL)
-          .addField("i8", CType.INT8)
-          .addField("i16", CType.INT16)
-          .addField("u16", CType.UINT16)
-          .addField("u8", CType.UINT8)
-          .addField("i32", CType.INT32)
-          .addField("u32", CType.UINT32);
+        const ints16 = new StructType().addField("flag", CType.BOOL).addField("i8", CType.INT8).addField("i16", CType.INT16).addField("u16", CType.UINT16).addField("u8", CType.UINT8).addField("i32", CType.INT32).addField("u32", CType.UINT32);
         assert.strictEqual(ints16.getSize(), 16);
         const echoInts = raw.func("fixture_bytes_16_echo", ints16, [ints16]);
 
@@ -496,11 +489,7 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
         );
 
         // #pragma pack(1) unaligned fields + top-level narrow integer scalar args
-        const packed = new StructType()
-          .addField("a", CType.UINT8, { alignment: 1 })
-          .addField("b", CType.UINT32, { alignment: 1 })
-          .addField("c", CType.DOUBLE, { alignment: 1 })
-          .addField("d", CType.UINT16, { alignment: 1 });
+        const packed = new StructType().addField("a", CType.UINT8, { alignment: 1 }).addField("b", CType.UINT32, { alignment: 1 }).addField("c", CType.DOUBLE, { alignment: 1 }).addField("d", CType.UINT16, { alignment: 1 });
         assert.strictEqual(packed.getSize(), 15);
         const packedMake = raw.func("fixture_packed_make", packed, [CType.UINT8, CType.UINT32, CType.DOUBLE, CType.UINT16]);
         const packedSum = raw.func("fixture_packed_sum", CType.DOUBLE, [packed]);
@@ -1602,6 +1591,307 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
         assert.strictEqual(fnWithFfi(new c_int32(23)), 46);
       } finally {
         doubleCb.release();
+      }
+    });
+
+    it("exercises BinarySameEntry, CoreDirectEntry arities 1..4, UnaryStringEntry<R>, UnaryPointerCall<R> and struct-call zero/copy plans", function () {
+      const { c_bool, c_double, c_float, c_int64, c_size_t, c_uint8, c_void, c_void_p, c_char_p } = ctypes;
+
+      // 1. BinarySameEntry<T> across int32, double, int64, bool (entry, .call, errcheck, object fallback, wrong arity)
+      const addI32Cb = ctypes.callback((a, b) => (a + b) | 0, c_int32, [c_int32, c_int32]);
+      const addF64Cb = ctypes.callback((a, b) => a + b, c_double, [c_double, c_double]);
+      const addI64Cb = ctypes.callback((a, b) => a + b, c_int64, [c_int64, c_int64]);
+      const xorBoolCb = ctypes.callback((a, b) => a !== b, c_bool, [c_bool, c_bool]);
+      // 2. CoreDirectEntry<R, 1..4>
+      const core1Cb = ctypes.callback((a) => a * 1.5, c_double, [c_int32]);
+      const core2Cb = ctypes.callback((a, b) => Math.trunc(a + b), c_int32, [c_int32, c_double]);
+      const core3Cb = ctypes.callback((a, b, c) => a + b + c, c_double, [c_int32, c_double, c_float]);
+      const core4Cb = ctypes.callback((a, b, c, d) => Math.trunc(a + b + c + d), c_int32, [c_int32, c_double, c_float, c_int32]);
+      let voidAcc = 0;
+      const coreVoidCb = ctypes.callback(
+        (a, b) => {
+          voidAcc = Math.trunc(a + b);
+        },
+        c_void,
+        [c_int32, c_double],
+      );
+      // 3. UnaryStringEntry<R> (size_t, int32, double, void) & UnaryPointerCall<VerifiedView, R>
+      const strLenCb = ctypes.callback((s) => (s === null ? 999n : BigInt(Buffer.byteLength(s, "utf8"))), c_size_t, [c_char_p]);
+      const strCodeCb = ctypes.callback((s) => (s === null ? -1 : s.charCodeAt(0) || 0), c_int32, [c_char_p]);
+      let detachNext = null;
+      const ptrReadCb = ctypes.callback(
+        (p) => {
+          if (p === null) return -7;
+          const v = ctypes.POINTER(c_int32).fromAddress(p)[0];
+          if (detachNext !== null) {
+            const ab = detachNext;
+            detachNext = null;
+            ab.transfer();
+          }
+          return v;
+        },
+        c_int32,
+        [c_void_p],
+      );
+
+      // 4. struct-call padding-only zeroing, omitted fields, union overlap, instance copy, custom from_param, Structure return
+      const Padded = ctypes.struct({ a: c_uint8, b: c_int32 });
+      const PaddedBytes = ctypes.struct({ raw: ctypes.array(c_uint8, 8) });
+      const inspectPaddedCb = ctypes.callback(
+        (v) => {
+          // Verify padding bytes 1..3 are always zeroed
+          assert.strictEqual(v.raw[1], 0);
+          assert.strictEqual(v.raw[2], 0);
+          assert.strictEqual(v.raw[3], 0);
+          const view = new DataView(v._buffer.buffer, v._buffer.byteOffset, 8);
+          return v.raw[0] + view.getInt32(4, true) * 1000;
+        },
+        c_int32,
+        [PaddedBytes],
+      );
+      const NumUnion = ctypes.union({ i: c_int32, d: c_double });
+      const readUnionCb = ctypes.callback((u) => u.i, c_int32, [NumUnion]);
+
+      class PointClass extends ctypes.Structure {
+        static _fields_ = [
+          ["x", c_int32],
+          ["y", c_int32],
+        ];
+      }
+      let customFromParamCalls = 0;
+      class CustomPointClass extends ctypes.Structure {
+        static _fields_ = [
+          ["x", c_int32],
+          ["y", c_int32],
+        ];
+        static from_param(val) {
+          customFromParamCalls++;
+          return super.from_param(val);
+        }
+      }
+
+      try {
+        const addI32 = ctypes.CFUNCTYPE(c_int32, c_int32, c_int32)(addI32Cb.pointer);
+        const addF64 = ctypes.CFUNCTYPE(c_double, c_double, c_double)(addF64Cb.pointer);
+        const addI64 = ctypes.CFUNCTYPE(c_int64, c_int64, c_int64)(addI64Cb.pointer);
+        const xorBool = ctypes.CFUNCTYPE(c_bool, c_bool, c_bool)(xorBoolCb.pointer);
+        assert.strictEqual(addI32(14, 28), 42);
+        assert.strictEqual(addI32(new c_int32(5), { _as_parameter_: 6 }), 11);
+        assert.throws(() => addI32(5, { valueOf: () => 6 }), /'dict' object cannot be interpreted as an integer/);
+        assert.throws(() => addI32(1), /takes at least 2 arguments/);
+        addI32.errcheck = (res) => res + 100;
+        assert.strictEqual(addI32(2, 3), 105);
+        addI32.errcheck = null;
+        assert.strictEqual(addF64(1.25, 2.75), 4.0);
+        assert.strictEqual(addI64(10000000000n, 23n), 10000000023n);
+        assert.strictEqual(xorBool(true, false), true);
+        assert.strictEqual(xorBool(true, true), false);
+
+        // Also exercise CDLL.prototype.func fast entries directly (CoreDirectEntry<double, 4>, UnaryStringEntry<uint64_t>, UnaryPointerCall<true, uint64_t>)
+        const exactMixed = lib.func("fixture_exact_mixed", c_double, [c_int32, c_double, c_float, c_int32]);
+        const fixtureStrLen = lib.func("fixture_string_length", c_size_t, [c_char_p]);
+        const fixtureAddr = lib.func("fixture_address", c_size_t, [c_void_p]);
+        assert.strictEqual(exactMixed(1, 2.5, 0.5, 4), exactMixed(new c_int32(1), 2.5, 0.5, 4));
+        assert.strictEqual(fixtureStrLen("hello world"), 11n);
+        const addrBuf = Buffer.alloc(8);
+        assert.strictEqual(fixtureAddr(addrBuf), ctypes.addressof(addrBuf));
+
+        const core1 = ctypes.CFUNCTYPE(c_double, c_int32)(core1Cb.pointer);
+        const core2 = ctypes.CFUNCTYPE(c_int32, c_int32, c_double)(core2Cb.pointer);
+        const core3 = ctypes.CFUNCTYPE(c_double, c_int32, c_double, c_float)(core3Cb.pointer);
+        const core4 = ctypes.CFUNCTYPE(c_int32, c_int32, c_double, c_float, c_int32)(core4Cb.pointer);
+        const coreVoid = ctypes.CFUNCTYPE(c_void, c_int32, c_double)(coreVoidCb.pointer);
+        assert.strictEqual(core1(6), 9.0);
+        assert.strictEqual(core2(10, 2.75), 12);
+        assert.strictEqual(core3(1, 2.5, 0.5), 4.0);
+        assert.strictEqual(core4(1, 2.0, 3.0, 4), 10);
+        assert.strictEqual(core4(new c_int32(1), 2.0, 3.0, 4), 10);
+        assert.strictEqual(coreVoid(7, 8.9), undefined);
+        assert.strictEqual(voidAcc, 15);
+
+        const strLen = ctypes.CFUNCTYPE(c_size_t, c_char_p)(strLenCb.pointer);
+        const strCode = ctypes.CFUNCTYPE(c_int32, c_char_p)(strCodeCb.pointer);
+        assert.strictEqual(strLen("hello"), 5n);
+        assert.strictEqual(strLen(null), 999n);
+        // Multibyte boundary near 512 B inline string buffer and >512 B long string hint
+        const nearBoundary = "a".repeat(506) + "😀";
+        assert.strictEqual(strLen(nearBoundary), BigInt(Buffer.byteLength(nearBoundary, "utf8")));
+        const longStr = "x".repeat(1200);
+        assert.strictEqual(strLen(longStr), 1200n);
+        assert.strictEqual(strCode("Z"), 90);
+        assert.strictEqual(strCode(Buffer.from("A\0")), 65);
+
+        const ptrRead = ctypes.CFUNCTYPE(c_int32, c_void_p)(ptrReadCb.pointer);
+        const i32View = new Int32Array([12345]);
+        assert.strictEqual(ptrRead(i32View), 12345);
+        assert.strictEqual(ptrRead(null), -7);
+        const detachableAb = new ArrayBuffer(4);
+        new Int32Array(detachableAb)[0] = 777;
+        detachNext = detachableAb;
+        assert.throws(() => ptrRead(new Int32Array(detachableAb)), /memory was detached/);
+
+        // Padding-only zeroing + omitted field clearing after dirty slot
+        const callPadded = ctypes.CFUNCTYPE(c_int32, Padded)(inspectPaddedCb.pointer);
+        assert.strictEqual(callPadded({ a: 9, b: 77 }), 77009);
+        assert.strictEqual(callPadded({ a: 5 }), 5);
+        assert.strictEqual(callPadded({}), 0);
+
+        // Union omitted second field must NOT overwrite field 0
+        const callUnion = ctypes.CFUNCTYPE(c_int32, NumUnion)(readUnionCb.pointer);
+        assert.strictEqual(callUnion({ i: 4242 }), 4242);
+
+        // Direct instance copy for struct() and class extends Structure + custom from_param + Proxy
+        const Point = ctypes.struct({ x: c_int32, y: c_int32 });
+        const sumStruct = lib.func("fixture_point_sum", c_int32, [Point]);
+        const sumClass = lib.func("fixture_point_sum", c_int32, [PointClass]);
+        const sumCustomClass = lib.func("fixture_point_sum", c_int32, [CustomPointClass]);
+        const makeClass = lib.func("fixture_point_make", PointClass, [c_int32, c_int32]);
+
+        const ptStruct = Point.create({ x: 11, y: 22 });
+        assert.strictEqual(sumStruct(ptStruct), 33);
+        let proxyGets = 0;
+        const proxiedPlain = new Proxy(
+          { x: 4, y: 6 },
+          {
+            get(target, prop, recv) {
+              if (prop === "x" || prop === "y") proxyGets++;
+              return Reflect.get(target, prop, recv);
+            },
+          },
+        );
+        assert.strictEqual(sumStruct(proxiedPlain), 10);
+        assert.ok(proxyGets >= 2);
+
+        const ptClass = new PointClass({ x: 15, y: 25 });
+        assert.strictEqual(sumClass(ptClass), 40);
+        const ptCustom = new CustomPointClass({ x: 8, y: 9 });
+        assert.strictEqual(sumCustomClass(ptCustom), 17);
+        assert.strictEqual(customFromParamCalls, 1);
+
+        // Single-copy Structure return produces independent instances across calls
+        const r1 = makeClass(3, 4);
+        const r2 = makeClass(30, 40);
+        assert.ok(r1 instanceof PointClass);
+        assert.ok(r2 instanceof PointClass);
+        assert.deepStrictEqual([r1.x, r1.y], [3, 4]);
+        assert.deepStrictEqual([r2.x, r2.y], [30, 40]);
+
+        // Adversarial struct-call guards:
+        // (a) mid-getter lib.close() blocked by scope.active on struct-call (or rejected as closed in mirror mode)
+        {
+          using tempLib = new ctypes.CDLL(FIXTURE);
+          const tempSum = tempLib.func("fixture_point_sum", c_int32, [Point]);
+          const expectedCloseErr = process.env.NODE_CTYPES_NO_EXTERNAL_BUFFERS === "1" ? /Library is closed/ : /Cannot close the library while calls to its functions are in progress/;
+          assert.throws(
+            () =>
+              tempSum({
+                get x() {
+                  tempLib.close();
+                  return 1;
+                },
+                y: 2,
+              }),
+            expectedCloseErr,
+          );
+          if (process.env.NODE_CTYPES_NO_EXTERNAL_BUFFERS !== "1") {
+            assert.strictEqual(tempLib._lib.loaded, true);
+            assert.strictEqual(tempSum({ x: 10, y: 20 }), 30);
+          }
+        }
+
+        // (b) Point.create getter mutating Object.prototype.x before field 0 read does not leak inherited field
+        {
+          const origCreate = Point.create;
+          Object.defineProperty(Point, "create", {
+            configurable: true,
+            get() {
+              Object.prototype.x = 999;
+              return origCreate;
+            },
+          });
+          try {
+            assert.strictEqual(sumStruct({ y: 4 }), 4);
+          } finally {
+            delete Object.prototype.x;
+            Object.defineProperty(Point, "create", { configurable: true, writable: true, value: origCreate });
+          }
+        }
+
+        // (c) Object.prototype setter installed mid-call cannot hijack struct() return own properties (matches structResultReaders)
+        {
+          const SingleI32 = ctypes.struct({ x: c_int32 });
+          const makeFromStruct = lib.func("fixture_point_make", Point, [SingleI32, c_int32]);
+          let setterRan = false;
+          try {
+            const out = makeFromStruct(
+              {
+                get x() {
+                  Object.defineProperty(Object.prototype, "y", {
+                    configurable: true,
+                    set() {
+                      setterRan = true;
+                    },
+                  });
+                  return 3;
+                },
+              },
+              4,
+            );
+            assert.strictEqual(setterRan, false);
+            assert.strictEqual(Object.hasOwn(out, "y"), true);
+            assert.deepStrictEqual([out.x, out.y], [3, 4]);
+          } finally {
+            delete Object.prototype.y;
+          }
+          assert.deepStrictEqual(makeFromStruct({ x: 5 }, 6), { x: 5, y: 6 });
+        }
+
+        // (d) Oversized from_buffer Structure instance ignores patched subarray on Buffer.prototype
+        {
+          const bigBuf = Buffer.alloc(32);
+          bigBuf.writeInt32LE(12, 0);
+          bigBuf.writeInt32LE(34, 4);
+          const fromBig = PointClass.from_buffer(bigBuf);
+          const origSubarray = Buffer.prototype.subarray;
+          Buffer.prototype.subarray = () => {
+            throw new Error("patched Buffer.prototype.subarray must not run");
+          };
+          try {
+            assert.strictEqual(sumClass(fromBig), 46);
+          } finally {
+            Buffer.prototype.subarray = origSubarray;
+          }
+        }
+
+        // (e) size <= pointerSize struct instance observes mutation from later argument's _as_parameter_ getter
+        {
+          const sumExtra = lib.func("fixture_point_sum_extra", c_int32, [Point, c_int32]);
+          const mutablePt = Point.create({ x: 1, y: 2 });
+          assert.strictEqual(
+            sumExtra(mutablePt, {
+              get _as_parameter_() {
+                mutablePt.x = 100;
+                return 0;
+              },
+            }),
+            102,
+          );
+        }
+      } finally {
+        addI32Cb.release();
+        addF64Cb.release();
+        addI64Cb.release();
+        xorBoolCb.release();
+        core1Cb.release();
+        core2Cb.release();
+        core3Cb.release();
+        core4Cb.release();
+        coreVoidCb.release();
+        strLenCb.release();
+        strCodeCb.release();
+        ptrReadCb.release();
+        inspectPaddedCb.release();
+        readUnionCb.release();
       }
     });
 

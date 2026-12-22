@@ -9,11 +9,10 @@ architetturale interna C++20 ed ESM senza modifiche all'API pubblica con DAG
 statici verificati in CI da [check_native_includes.mjs](./tests/check_native_includes.mjs)
 e [check_modules.mjs](./tests/check_modules.mjs), wrapper sincroni compilati per
 `Structure` / `Union` / `byref()` / `POINTER(T)` in
-[struct-call.js](./lib/call/plan/struct-call.js), fast-path `POINTER(T)` con
+[struct-call.js](./lib/call/plan/struct-call.js) (con azzeramento selettivo dei soli gap di padding per struct non sovrapposte, copia diretta di `_buffer` per istanze `struct()`/`Structure` corrispondenti e `NumericCodecInvokeFixed<R>`), fast-path `POINTER(T)` con
 allocazione pigra di `_slot` e dereferenziazione rapida, trampolini nativi
 `CFUNCTYPE(addr)` in [fast_funcptr.cc](./src/call/fast/fast_funcptr.cc) con
-clonazione leggera `_cloneAtAddress` e fallback JS pigro, `SelectUnarySameCall`
-per firme `(T) -> T` avvolte, Startup Mirror Strategy con live-binding no-op in
+clonazione leggera `_cloneAtAddress` e fallback JS pigro, `SelectUnarySameCall` / `SelectBinarySameCall` (`BinarySameEntry<T>`) per firme `(T) -> T` e `(T, T) -> T`, specializzazioni tipizzate `UnaryStringEntry<R>`, `UnaryPointerCall<VerifiedView, R>` e `CoreDirectEntry<R, Arity>`, callback scalari diretti senza closure wrapper JS con fallback oggetto cold-path (`adaptCallbackWithFallback` / `_setObjectResultConverter`), Startup Mirror Strategy con live-binding no-op in
 [mirror.js](./lib/memory/mirror.js), descrittori null-proto precalcolati in
 `StructType.create()` e wrapper class-based per i callback; oltre a
 [2.18.4](./CHANGELOG.md#2184---2026-12-21): `NAPI_VERSION=10`, invocazioni
@@ -628,10 +627,8 @@ Alcuni percorsi specializzati trattano diversamente i temporanei:
 - per le chiamate sincrone con parametri `Structure`/`Union` (o `struct()`/`union()`) per valore,
   parametri `byref()` / `POINTER(T)` / scalari `SimpleCData`, ritorni aggregati o `errcheck`,
   `buildCtypesStructEntry` in [struct-call.js](./lib/call/plan/struct-call.js) compila e memorizza
-  in cache (LRU da 128 programmi) un wrapper JS monomorfico per la firma del binding: valida e
-  copia gli argomenti direttamente in buffer/slot preallocati del binding ed esegue la decodifica
-  del risultato senza allocazioni intermedie, ricadendo automaticamente sul percorso generale in
-  caso di rientranza (`busy`), `from_param` custom o argomenti che richiedono gestione owner estesa;
+  in cache (LRU da 128 programmi) un wrapper JS monomorfico per la firma del binding (supportato lato nativo da `NumericCodecInvokeFixed<R>` con `RawFastCallGuard` quando è attivo un invoker fisso senza cattura errori): per struct non sovrapposte azzera in anticipo soltanto i gap di padding (`computeStructZeroPlan`) e azzera i singoli campi omessi (`undefined`), mantenendo l'azzeramento completo per le union; copia direttamente i byte di `_buffer` tramite intrinseci catturati per istanze `struct()` (`[structLayout]`) e `Structure` (`[structClass]` con `from_param` di default) corrispondenti (differendo la copia immediatamente prima di `invoke()` quando `size <= sizeof(void*)` e seguono altri argomenti, in parità con CPython), materializza i ritorni `Structure` con una singola copia (`kFromBytes`) e mantiene `ResultScope` attivo per impedire `lib.close()` durante i getter degli argomenti, ricadendo automaticamente sul percorso generale in
+  caso di rientranza (`busy`), `from_param` custom, `Proxy` o argomenti che richiedono gestione owner estesa;
 - i wrapper di `callback()` e `threadSafeCallback()` hanno un marchio interno con
   il loro pointer costante: vengono trattenuti come owner e risolti senza leggere
   `_as_parameter_`, che resta comunque disponibile con lo stesso valore.
@@ -710,35 +707,29 @@ usa normalmente `FastEntry`; altrimenti espone `callMethod`. Quando il risultato
 non è richiesto come buffer (`!scalar_as_buffer_`), `_makeEntry` può scegliere un
 ingresso specializzato al posto del generico `FastEntry`:
 
-- **Prototipi esatti `() → T` (`NullaryEntry<T>`) e `(T) → T` (`UnarySameEntry<T>` / `SelectUnarySameCall`)**: con invoker
+- **Prototipi esatti `() → T` (`NullaryEntry<T>`), `(T) → T` (`UnarySameEntry<T>` / `SelectUnarySameCall`) e `(T, T) → T` (`BinarySameEntry<T>` / `SelectBinarySameCall`)**: con invoker
   diretto disponibile, per `T` tra `void` (solo nullario), `bool`, `int8`, `uint8`, `int16`, `uint16`,
   `int32`, `uint32`, `int64`, `uint64`, `float` e `double`. Ingressi `noexcept` senza frame C++ EH (con helper Node-API grezzi controllati in `napi_fast.h` e `RawFastCallGuard` + guardia SEH `__try/__except` inline su MSVC): con arità esatta,
-  senza defer, rientranza, cattura errori o `errcheck` nativo, convertono l'eventuale valore (`bool` con
-  `TryRawBool` o conversione truthy per i non-oggetti; `number`, `bigint` o `boolean` per
-  gli altri) e chiamano il prototipo C esatto (`SelectUnarySameCall` espone lo stesso trampolino anche sul metodo `.call` quando la funzione è avvolta da un wrapper JS per `errcheck` o conversione del risultato). Per `float` e `double` il risultato
+  senza defer, rientranza, cattura errori o `errcheck` nativo, convertono gli argomenti (`TryExtractRawArithmeticArg<T>`) e chiamano direttamente il prototipo C esatto in registri (`InvokeBinaryScalar` per il caso binario; `SelectUnarySameCall` e `SelectBinarySameCall` espongono gli stessi trampolini anche sul metodo `.call` e su `MakeCheckedCall.direct` quando la funzione è avvolta da un wrapper JS per `errcheck` o conversione del risultato). Per `float` e `double` il risultato
   è un `number` e un argomento `bigint` è arrotondato a `double` (su x86-64 System V
   la chiamata usa `R (*)(A..., ...)` per impostare `AL` e su Win64
   `R (*)(...)` con `ToWin64DualReg` per duplicare i registri nei casi
   multi-argomento FP). Tra gli interi, solo `int64` e `uint64` restituiscono
   `bigint`. Un oggetto o funzione passa al wrapper JS prima della chiamata C;
   arità diverse o casi lenti ricadono su `FastEntry`.
-- **Singola stringa `c_char_p → R` (`UnaryStringEntry`)**: con `sig_.CanDirectFrame()`
-  disponibile e ritorno diretto puntatore/scalare (`IsDirectPointerReturn`:
-  `void`, `bool`, interi fino a 64 bit, `long`/`ulong`, `size_t`/`ssize_t`,
-  `float`, `double`, `void*`, `c_char_p`). Con
-  arità 1, senza defer/rientranza/`errcheck`, copia la stringa UTF-8 in
-  `inline_strings_` (o direttamente in `scratch_.strings` se `long_string_hints_`
-  ha il bit 0 impostato) e invoca `InvokeUnaryPointer` (`R(*)(const void*)`)
-  con `ReturnScalar`, evitando la preparazione degli slot e del `DirectCallFrame`;
-  i valori non stringa ricadono su `FastEntry<2>`.
-- **Firme direct 0–4 argomenti `{int32, double, float}` con ritorno scalare
-  o struct (`CoreDirectEntry<R>` e `CoreDirectEntry<StructReturn>`)**: con
-  un invoker fisso disponibile, copre `void`, `int32`, `float`, `double`, tutti
+- **Singola stringa `c_char_p → R` (`UnaryStringEntry<R>`)**: ingresso `noexcept` specializzato per `R` (`void`, `int32_t`, `uint32_t`, `int64_t`/`ssize_t`, `uint64_t`/`size_t`, `double` e `AnyScalarReturn` per gli altri scalari/puntatori diretti `IsDirectPointerReturn`, inclusi `c_long`/`c_ulong` LLP64). Con
+  arità 1, senza defer/rientranza/`errcheck`, copia la stringa UTF-8 direttamente in
+  `inline_strings_` tramite `TryRawCopyUtf8IfString` (o in `scratch_.strings` se `long_string_hints_`
+  ha il bit 0 impostato o la stringa supera i 512 B inline) e, in assenza di cattura errori, usa `RawFastCallGuard` invocando direttamente il puntatore C tipizzato `R (*)(const char*)` (o `InvokeUnaryPointer` + `RawReturnScalar` per `AnyScalarReturn`), evitando la preparazione degli slot, del `DirectCallFrame` e lo scambio di `errno`/last-error;
+  i valori non stringa/nullish ricadono su `UnaryStringSlow` / `FastEntry<2>`.
+- **Firme direct 1–4 argomenti `{int32, double, float}` con ritorno scalare
+  o struct (`CoreDirectEntry<R, Arity>` e `CoreDirectEntry<StructReturn, Arity>`)**: con
+  un invoker fisso disponibile e arità srotolata `Arity ∈ {1..4}` sui tipi inline `fast_arg_types_`, copre `void`, `int32`, `float`, `double`, tutti
   gli altri ritorni scalari/puntatore tramite `AnyScalarReturn` (`uint32`,
   `int64`, `uint64`, interi a 8/16 bit, `bool`, `void*`) e ritorni `struct`
   fino a 64 byte e allineamento fino a 16 tramite `StructReturn` (`StructResult`).
-  Converte gli argomenti direttamente in un piccolo array di 4 slot sullo stack
-  (senza `DirectCallFrame`, stringhe o puntatori), invoca l'indirizzo tipizzato del piano (su percorso `noexcept` per i ritorni scalari) e
+  Converte gli argomenti direttamente in un piccolo array di `Arity` slot sullo stack
+  (senza `DirectCallFrame`, stringhe, puntatori o indirizzamento `std::vector`), invoca l'indirizzo tipizzato del piano tramite `RawFastCallGuard` (senza scambio errori quando non richiesto) e
   converte direttamente il ritorno. Un oggetto o funzione rinvia a
   `CallEntryFallback`; arità o valori non gestiti ricadono su `FastEntry<4>`.
 - **Firme omogenee di soli `int32` da 1 a 32 argomenti (`AllInt32Entry<Capacity>`)**:
@@ -770,7 +761,7 @@ Per qualsiasi firma unaria `POINTER → R` con `sig_.CanDirectFrame()` disponibi
 `!scalar_as_buffer_` e ritorno diretto (`IsDirectPointerReturn`: `void`, `bool`,
 interi, `long`/`ulong`, `size_t`/`ssize_t`, `float`, `double`, `void*`,
 `c_char_p`), `InstallFastCall` specializza il metodo `call` con
-`UnaryPointerCall` (e per firme unarie `CTYPES_STRUCT → R` / `Struct` fino a
+`UnaryPointerCall<VerifiedView, R>` (specializzato per `void`, `int32_t`, `uint32_t`, `int64_t`, `uint64_t` e `AnyScalarReturn` con `RawFastCallGuard` quando non è attiva la cattura errori; e per firme unarie `CTYPES_STRUCT → R` / `Struct` fino a
 64 byte con allineamento fino a 16 byte, se il piano dispone di un invoker fisso,
 con `UnaryStructCall<ReturnsStruct>`; per firme `2–4` argomenti di
 puntatori/interi con ritorno diretto, con l'ingresso `noexcept` `DirectPointerCall`). Con `argc == 1`,
@@ -2004,9 +1995,9 @@ passato esplicitamente a una chiamata C in corso. Il pool ruota a esaurimento;
 se il backing `ArrayBuffer` viene staccato dal codice utente (`transfer()`),
 la chiamata successiva alloca un nuovo pool.
 
-**Viste prototipali e adapter per i callback `struct()`/`union()` e `POINTER()`.**
+**Viste prototipali e adapter per i callback scalari, `struct()`/`union()` e `POINTER()`.**
 In [conversions.js](./lib/call/callback/conversions.js),
-`adaptCallbackFunction` specializza i casi a 0–3 argomenti per soli scalari e i
+`adaptCallbackWithFallback` (usato da `callback()`, `threadSafeCallback()` e `CDLL.prototype.callback()`) evita del tutto la closure JS intermedia per i callback puramente scalari (senza sottoclassi scalari o `__ctype_be__` negli argomenti, senza `VARIANT_BOOL`, puntatori o struct, e con ritorno `void` o scalare numerico nativo standard): registra direttamente la funzione utente `fn` presso l'addon C++ (`InvokeCallbackOnJsThread`, che risolve il `FunctionReference` direttamente dentro lo `HandleScope` attivo senza consultare `fn.call`/`fn.apply`) e installa su `CallbackBaseData` un convertitore JS cold-path opzionale (`_setObjectResultConverter` -> `object_result_converter_ref`), invocato da C++ soltanto quando `StoreNumberResult` non trova un `number`/`BigInt` e il risultato restituito da `fn` è un oggetto o funzione (`SimpleCData` o `valueOf`/`_as_parameter_`). Negli altri casi `adaptCallbackFunction` specializza i casi a 0–3 argomenti per soli scalari e i
 casi a 1, 2 e 3 argomenti sia per firme con soli aggregati sia per firme con
 soli puntatori (`T.fromAddress(a)`), evitando l'array rest `...args` e `Reflect.apply`. Per i tipi `struct()`/`union()`
 funzionali (`_isStructType === true`), sia in modalità default sia in modalità mirror, `structView`

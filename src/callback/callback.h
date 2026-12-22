@@ -33,6 +33,7 @@ struct CallbackBaseData {
                                          std::shared_ptr<void> strong_owner);
 
   Napi::FunctionReference js_function_ref;
+  Napi::FunctionReference object_result_converter_ref;
   Napi::FunctionReference buffer_allocator_ref;
   Napi::FunctionReference error_handler_ref;  // Error handler opzionale
   bool use_native_snapshot_pool = false;
@@ -66,7 +67,7 @@ Napi::Function PrepareCallbackFunction(const Napi::CallbackInfo& info, CallbackB
 Napi::FunctionReference CallbackBufferAllocator(const Napi::CallbackInfo& info, bool& use_native_pool);
 void RecordCallbackError(CallbackBaseData* data, std::string message);
 void InvokeCallbackOnJsThread(Napi::Env env,
-                              const Napi::Function& fn,
+                              napi_value raw_fn,
                               CallbackBaseData* data,
                               void** args,
                               void* ret,
@@ -100,6 +101,7 @@ class Callback : public Napi::ObjectWrap<Callback> {
   Napi::Value GetPointer(const Napi::CallbackInfo& info);
   Napi::Value Release(const Napi::CallbackInfo& info);
   Napi::Value SetErrorHandler(const Napi::CallbackInfo& info);
+  Napi::Value SetObjectResultConverter(const Napi::CallbackInfo& info);
   Napi::Value GetLastError(const Napi::CallbackInfo& info);
 
  private:
@@ -207,6 +209,7 @@ class ThreadSafeCallback : public Napi::ObjectWrap<ThreadSafeCallback> {
   Napi::Value GetPointer(const Napi::CallbackInfo& info);
   Napi::Value Release(const Napi::CallbackInfo& info);
   Napi::Value SetErrorHandler(const Napi::CallbackInfo& info);
+  Napi::Value SetObjectResultConverter(const Napi::CallbackInfo& info);
   Napi::Value GetLastError(const Napi::CallbackInfo& info);
   Napi::Value Ref(const Napi::CallbackInfo& info);
   Napi::Value Unref(const Napi::CallbackInfo& info);

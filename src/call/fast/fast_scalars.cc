@@ -1,5 +1,6 @@
 #include <algorithm>
 
+#include "abi/call_fixed.h"
 #include "call/fast/entry_prologue.h"
 #include "runtime/addon.h"
 
@@ -183,6 +184,143 @@ napi_value FFIFunction::UnarySameEntry(napi_env env, napi_callback_info info) no
   }
 #else
   out = reinterpret_cast<CallT (*)(CallT) noexcept>(self->fn_ptr_)(static_cast<CallT>(arg));
+#endif
+  guard.Leave();
+  return RawArithmeticToJS<T>(env, out);
+}
+
+template <typename T>
+CTYPES_NOINLINE napi_value
+FFIFunction::BinarySameCapturedEntry(napi_env env, FFIFunction* self, T arg0, T arg1) noexcept {
+  Library* const lib = self->library_;
+  CTypesAddon* const addon = self->addon_;
+  uint32_t saved_budget = 0;
+  if (lib != nullptr) {
+    lib->BeginCall();
+  }
+  self->call_depth_ = 1;
+  if (addon != nullptr) [[likely]] {
+    saved_budget = addon->EnterScopelessCallbacks();
+  }
+  const SavedErrorState saved_errors = self->SwapInErrorState();
+  const auto leave = [&]() CTYPES_INLINE_LAMBDA {
+    self->CaptureErrorState(saved_errors);
+    if (addon != nullptr) [[likely]] {
+      addon->LeaveScopelessCallbacks(saved_budget);
+    }
+    self->call_depth_ = 0;
+    if (lib != nullptr) {
+      lib->EndCall();
+    }
+  };
+  using CallT = std::conditional_t<std::same_as<T, bool>, uint8_t, T>;
+  CallT out{};
+#if defined(_WIN32) && defined(_MSC_VER)
+  ForeignFault fault;
+  __try {
+    out = abi::direct::InvokeBinaryScalar<CallT, CallT, CallT>(self->fn_ptr_, static_cast<CallT>(arg0),
+                                                               static_cast<CallT>(arg1));
+  } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+    if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+      _resetstkoflw();
+    }
+    leave();
+    return RaiseForeignFault(env, fault);
+  }
+#else
+  out = abi::direct::InvokeBinaryScalar<CallT, CallT, CallT>(self->fn_ptr_, static_cast<CallT>(arg0),
+                                                             static_cast<CallT>(arg1));
+#endif
+  leave();
+  return RawArithmeticToJS<T>(env, out);
+}
+
+template <typename T>
+CTYPES_NOINLINE napi_value FFIFunction::BinarySameObjectOrSlow(napi_env env,
+                                                               napi_callback_info info,
+                                                               FFIFunction* self,
+                                                               const napi_value* argv,
+                                                               size_t argc) noexcept {
+  if (argc == 2 && !self->entry_fallback_.IsEmpty()) [[likely]] {
+    napi_valuetype k0 = napi_undefined;
+    napi_valuetype k1 = napi_undefined;
+    if (self->entry_defer_ || (napi_fast::TryRawType(env, argv[0], k0) && (k0 == napi_object || k0 == napi_function)) ||
+        (napi_fast::TryRawType(env, argv[1], k1) && (k1 == napi_object || k1 == napi_function))) [[likely]] {
+      const napi_value fn = napi_fast::RawRefValue(env, self->entry_fallback_);
+      if (fn != nullptr) [[likely]] {
+        napi_value res = nullptr;
+        const napi_value recv = napi_fast::RawReceiverOrUndefined(env, info);
+        const napi_status status = napi_fast::CallFunctionStatus(env, recv, fn, 2, argv, res);
+        if (status == napi_ok) [[likely]] {
+          return res;
+        }
+        return napi_fast::RaiseNapiStatusError(env, status);
+      }
+    }
+  }
+  return FastEntry<2>(env, info);
+}
+
+template <typename T, bool PublicCall, bool RawCall>
+napi_value FFIFunction::BinarySameEntry(napi_env env, napi_callback_info info) noexcept {
+  static_assert(std::is_arithmetic_v<T>);
+  static_assert(!(PublicCall && RawCall));
+  const auto slow = [&]([[maybe_unused]] const napi_value* argv, [[maybe_unused]] size_t argc,
+                        [[maybe_unused]] FFIFunction* self) -> napi_value {
+    if constexpr (PublicCall) {
+      return FastCall<2, true>(env, info);
+    } else if constexpr (RawCall) {
+      return FastCall<2, false>(env, info);
+    } else {
+      return BinarySameObjectOrSlow<T>(env, info, self, argv, argc);
+    }
+  };
+  std::array<napi_value, 2> argv;
+  size_t argc = 0;
+  void* data = nullptr;
+  if (!napi_fast::TryGetArguments(env, info, argv, argc, data)) [[unlikely]] {
+    return slow(nullptr, 0, nullptr);
+  }
+  auto* const self = static_cast<FFIFunction*>(data);
+  Library* const lib = self->library_;
+  if constexpr (PublicCall || RawCall) {
+    if (self->pending_typed_extras_ != 0 || self->pending_struct_extras_ != nullptr ||
+        self->pending_struct_set_ != nullptr) [[unlikely]] {
+      return slow(argv.data(), argc, self);
+    }
+  }
+  if (argc != 2 || (!PublicCall && !RawCall && self->entry_defer_) || self->call_depth_ != 0 ||
+      (!PublicCall && !self->errcheck_callback_.IsEmpty()) || (lib != nullptr && !lib->IsLoaded())) [[unlikely]] {
+    return slow(argv.data(), argc, self);
+  }
+  T arg0{};
+  T arg1{};
+  if (!TryExtractRawArithmeticArg<T>(env, argv[0], arg0) || !TryExtractRawArithmeticArg<T>(env, argv[1], arg1))
+    [[unlikely]] {
+    return slow(argv.data(), argc, self);
+  }
+  if (self->capture_last_error_ || self->capture_errno_) [[unlikely]] {
+    return BinarySameCapturedEntry<T>(env, self, arg0, arg1);
+  }
+  RawFastCallGuard guard;
+  guard.Enter(lib, self->addon_, self->call_depth_);
+  using CallT = std::conditional_t<std::same_as<T, bool>, uint8_t, T>;
+  CallT out{};
+#if defined(_WIN32) && defined(_MSC_VER)
+  ForeignFault fault;
+  __try {
+    out = abi::direct::InvokeBinaryScalar<CallT, CallT, CallT>(self->fn_ptr_, static_cast<CallT>(arg0),
+                                                               static_cast<CallT>(arg1));
+  } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+    if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+      _resetstkoflw();
+    }
+    guard.Leave();
+    return RaiseForeignFault(env, fault);
+  }
+#else
+  out = abi::direct::InvokeBinaryScalar<CallT, CallT, CallT>(self->fn_ptr_, static_cast<CallT>(arg0),
+                                                             static_cast<CallT>(arg1));
 #endif
   guard.Leave();
   return RawArithmeticToJS<T>(env, out);
@@ -509,18 +647,18 @@ CTYPES_NOINLINE napi_value FFIFunction::CoreDirectEntrySlow(napi_env env, napi_c
   });
 }
 
-template <typename R>
+template <typename R, size_t Arity>
 napi_value FFIFunction::CoreDirectEntry(napi_env env, napi_callback_info info) noexcept {
-  std::array<napi_value, abi::kMaxDirectArgs> args;
+  static_assert(Arity >= 1 && Arity <= abi::kMaxDirectArgs);
+  std::array<napi_value, Arity> args;
   size_t argc = 0;
   void* data = nullptr;
   if (!napi_fast::TryGetArguments(env, info, args, argc, data)) [[unlikely]] {
     return CoreDirectEntrySlow<R>(env, info);
   }
   auto* const self = static_cast<FFIFunction*>(data);
-  const size_t expected = self->arg_types_.size();
   Library* const lib = self->library_;
-  if (argc != expected || self->entry_defer_ || self->call_depth_ != 0 || !self->errcheck_callback_.IsEmpty() ||
+  if (argc != Arity || self->entry_defer_ || self->call_depth_ != 0 || !self->errcheck_callback_.IsEmpty() ||
       (lib != nullptr && !lib->IsLoaded())) [[unlikely]] {
     return CoreDirectEntrySlow<R>(env, info);
   }
@@ -529,16 +667,16 @@ napi_value FFIFunction::CoreDirectEntry(napi_env env, napi_callback_info info) n
       return CoreDirectEntrySlow<R>(env, info);
     }
   }
-  alignas(16) std::array<uint64_t, abi::kMaxDirectArgs> slots;
-  std::array<void*, abi::kMaxDirectArgs> ptrs;
-  for (size_t i = 0; i < expected; i++) {
+  alignas(16) std::array<uint64_t, Arity> slots;
+  std::array<void*, Arity> ptrs;
+  for (size_t i = 0; i < Arity; i++) {
     uint8_t* const slot = reinterpret_cast<uint8_t*>(&slots[i]);
     ptrs[i] = slot;
     double number = 0;
     if (!napi_fast::TryRawDouble(env, args[i], number)) [[unlikely]] {
       return CoreDirectEntrySlow<R>(env, info);
     }
-    const CType type = self->arg_types_[i];
+    const CType type = self->fast_arg_types_[i];
     if (type == CType::CTYPES_DOUBLE) {
       StoreArgument(slot, number);
     } else if (type == CType::CTYPES_FLOAT) {
@@ -551,46 +689,67 @@ napi_value FFIFunction::CoreDirectEntry(napi_env env, napi_callback_info info) n
       StoreArgument(slot, v);
     }
   }
-  CTypesAddon* const addon = self->addon_;
-  uint32_t saved_budget = 0;
-  if (lib != nullptr) {
-    lib->BeginCall();
-  }
-  self->call_depth_ = 1;
-  if (addon != nullptr) [[likely]] {
-    saved_budget = addon->EnterScopelessCallbacks();
-  }
-  const SavedErrorState saved_errors = self->SwapInErrorState();
-  const auto leave = [&]() CTYPES_INLINE_LAMBDA {
-    self->CaptureErrorState(saved_errors);
-    if (addon != nullptr) [[likely]] {
-      addon->LeaveScopelessCallbacks(saved_budget);
-    }
-    self->call_depth_ = 0;
-    if (lib != nullptr) {
-      lib->EndCall();
-    }
-  };
   uint64_t out = 0;
   void* const ret_ptr =
     std::same_as<R, StructReturn> ? static_cast<void*>(self->struct_result_data_) : static_cast<void*>(&out);
-#if defined(_WIN32) && defined(_MSC_VER)
-  ForeignFault fault;
-  __try {
-    self->native_plan_.plan.fixed(self->fn_ptr_, ptrs.data(), ret_ptr);
-  } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
-    if (fault.code == EXCEPTION_STACK_OVERFLOW) {
-      _resetstkoflw();
+  if (self->capture_last_error_ || self->capture_errno_) [[unlikely]] {
+    CTypesAddon* const addon = self->addon_;
+    uint32_t saved_budget = 0;
+    if (lib != nullptr) {
+      lib->BeginCall();
     }
-    leave();
-    return RaiseForeignFault(env, fault);
-  }
+    self->call_depth_ = 1;
+    if (addon != nullptr) [[likely]] {
+      saved_budget = addon->EnterScopelessCallbacks();
+    }
+    const SavedErrorState saved_errors = self->SwapInErrorState();
+    const auto leave = [&]() CTYPES_INLINE_LAMBDA {
+      self->CaptureErrorState(saved_errors);
+      if (addon != nullptr) [[likely]] {
+        addon->LeaveScopelessCallbacks(saved_budget);
+      }
+      self->call_depth_ = 0;
+      if (lib != nullptr) {
+        lib->EndCall();
+      }
+    };
+#if defined(_WIN32) && defined(_MSC_VER)
+    ForeignFault fault;
+    __try {
+      self->native_plan_.plan.fixed(self->fn_ptr_, ptrs.data(), ret_ptr);
+    } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+      if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+        _resetstkoflw();
+      }
+      leave();
+      return RaiseForeignFault(env, fault);
+    }
 #else
-  self->native_plan_.plan.fixed(self->fn_ptr_, ptrs.data(), ret_ptr);
+    self->native_plan_.plan.fixed(self->fn_ptr_, ptrs.data(), ret_ptr);
 #endif
-  leave();
+    leave();
+  } else {
+    RawFastCallGuard guard;
+    guard.Enter(lib, self->addon_, self->call_depth_);
+#if defined(_WIN32) && defined(_MSC_VER)
+    ForeignFault fault;
+    __try {
+      self->native_plan_.plan.fixed(self->fn_ptr_, ptrs.data(), ret_ptr);
+    } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+      if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+        _resetstkoflw();
+      }
+      guard.Leave();
+      return RaiseForeignFault(env, fault);
+    }
+#else
+    self->native_plan_.plan.fixed(self->fn_ptr_, ptrs.data(), ret_ptr);
+#endif
+    guard.Leave();
+  }
   if constexpr (std::same_as<R, StructReturn>) {
-    return napi_fast::RawRefValue(env, self->struct_result_);
+    const napi_value res = napi_fast::RawRefValue(env, self->struct_result_);
+    return res != nullptr ? res : napi_fast::RaiseNapiStatusError(env, napi_generic_failure);
   } else if constexpr (std::is_void_v<R>) {
     return napi_fast::RawUndefined(env);
   } else if constexpr (std::floating_point<R>) {
@@ -1027,6 +1186,16 @@ napi_callback FFIFunction::SelectUnarySameCall(bool public_call) const noexcept 
   });
 }
 
+napi_callback FFIFunction::SelectBinarySameCall(bool public_call) const noexcept {
+  if (!simple_call_ || fn_ptr_ == nullptr || !native_plan_.plan.fixed || scalar_as_buffer_ || arg_types_.size() != 2 ||
+      arg_types_[0] != return_type_ || arg_types_[1] != return_type_) {
+    return nullptr;
+  }
+  return DispatchArithmeticCType(return_type_, nullptr, [public_call]<typename T>() -> napi_callback {
+    return public_call ? &BinarySameEntry<T, true, false> : &BinarySameEntry<T, false, true>;
+  });
+}
+
 napi_callback FFIFunction::SelectNullaryFastEntry(napi_callback default_callback) const noexcept {
   if (arg_types_.size() != 0 || !native_plan_.plan.fixed || scalar_as_buffer_) {
     return default_callback;
@@ -1039,37 +1208,55 @@ napi_callback FFIFunction::SelectScalarFastEntry(napi_callback default_callback)
   const size_t declared = arg_types_.size();
   napi_callback callback = default_callback;
   constexpr std::array mixed = {CType::CTYPES_INT8, CType::CTYPES_UINT8, CType::CTYPES_INT16, CType::CTYPES_UINT16};
-  // Solo prototipi esatti T(T), già ammessi dall'invoker per questa ABI.
+  // Solo prototipi esatti T(T) o T(T, T), già ammessi dall'invoker per questa ABI.
   if (native_plan_.plan.fixed && !scalar_as_buffer_ && declared == 1 && arg_types_[0] == return_type_) {
     callback = DispatchArithmeticCType(return_type_, default_callback,
                                        []<typename T>() -> napi_callback { return &UnarySameEntry<T>; });
   }
+  if (callback == default_callback && native_plan_.plan.fixed && !scalar_as_buffer_ && declared == 2 &&
+      arg_types_[0] == return_type_ && arg_types_[1] == return_type_) {
+    callback = DispatchArithmeticCType(return_type_, default_callback,
+                                       []<typename T>() -> napi_callback { return &BinarySameEntry<T>; });
+  }
   if (callback == default_callback && !scalar_as_buffer_) {
-    if (native_plan_.plan.fixed && declared <= abi::kMaxDirectArgs && std::ranges::all_of(arg_types_, [](CType t) {
+    if (native_plan_.plan.fixed && declared >= 1 && declared <= abi::kMaxDirectArgs &&
+        std::ranges::all_of(arg_types_, [](CType t) {
           return t == CType::CTYPES_INT32 || t == CType::CTYPES_DOUBLE || t == CType::CTYPES_FLOAT;
         })) {
+      const auto select_arity = [declared]<typename R>() -> napi_callback {
+        switch (declared) {
+          case 1:
+            return &FFIFunction::CoreDirectEntry<R, 1>;
+          case 2:
+            return &FFIFunction::CoreDirectEntry<R, 2>;
+          case 3:
+            return &FFIFunction::CoreDirectEntry<R, 3>;
+          default:
+            return &FFIFunction::CoreDirectEntry<R, 4>;
+        }
+      };
       switch (return_type_) {
         case CType::CTYPES_VOID:
-          callback = &FFIFunction::CoreDirectEntry<void>;
+          callback = select_arity.template operator()<void>();
           break;
         case CType::CTYPES_INT32:
-          callback = &FFIFunction::CoreDirectEntry<int32_t>;
+          callback = select_arity.template operator()<int32_t>();
           break;
         case CType::CTYPES_FLOAT:
-          callback = &FFIFunction::CoreDirectEntry<float>;
+          callback = select_arity.template operator()<float>();
           break;
         case CType::CTYPES_DOUBLE:
-          callback = &FFIFunction::CoreDirectEntry<double>;
+          callback = select_arity.template operator()<double>();
           break;
         case CType::CTYPES_STRUCT:
           if (struct_result_data_ != nullptr && return_struct_info_ != nullptr &&
               return_struct_info_->GetSize() <= kMaxSimpleStructReturn) {
-            callback = &FFIFunction::CoreDirectEntry<StructReturn>;
+            callback = select_arity.template operator()<StructReturn>();
           }
           break;
         default:
           if (IsDirectScalarReturn(return_type_)) {
-            callback = &FFIFunction::CoreDirectEntry<AnyScalarReturn>;
+            callback = select_arity.template operator()<AnyScalarReturn>();
           }
           break;
       }

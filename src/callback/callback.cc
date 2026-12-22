@@ -404,7 +404,7 @@ void RecordCallbackError(CallbackBaseData* data, std::string message) {
 // converte gli argomenti C -> JS, invoca la funzione JS, gestisce gli errori e
 // converte il ritorno JS -> C nello slot ABI.
 void InvokeCallbackOnJsThread(Napi::Env env,
-                              const Napi::Function& fn,
+                              napi_value raw_fn,
                               CallbackBaseData* data,
                               void** args,
                               void* ret,
@@ -434,17 +434,22 @@ void InvokeCallbackOnJsThread(Napi::Env env,
   if (!CTypesAddon::ScopelessCallbacks::Take(data->addon)) {
     scope.emplace(env);
   }
+  const napi_value fn = raw_fn != nullptr ? raw_fn : napi_fast::RawRefValue(env, data->js_function_ref);
+  if (fn == nullptr) [[unlikely]] {
+    ZeroCallbackReturn(*data, ret);
+    return;
+  }
   const size_t nargs = data->arg_types.size();
 
   // SBO: usa stack buffer per callback comuni, heap solo se necessario
   std::array<napi_value, kMaxInlineCallbackArgs> inline_args;
-  std::vector<napi_value> heap_args;
+  std::unique_ptr<napi_value[]> heap_args;
   napi_value* js_args = inline_args.data();
 
   try {
     if (nargs > kMaxInlineCallbackArgs) [[unlikely]] {
-      heap_args.resize(nargs);
-      js_args = heap_args.data();
+      heap_args = std::make_unique<napi_value[]>(nargs);
+      js_args = heap_args.get();
     }
     if (data->simple_args) [[likely]] {
       for (size_t i = 0; i < nargs; i++) {
@@ -458,8 +463,8 @@ void InvokeCallbackOnJsThread(Napi::Env env,
     }
 
     napi_value raw_result = nullptr;
-    const napi_status call_status =
-      napi_fast::CallFunctionStatus(env, napi_fast::Undefined(env), fn, nargs, js_args, raw_result);
+    const napi_value undef = napi_fast::Undefined(env);
+    const napi_status call_status = napi_fast::CallFunctionStatus(env, undef, fn, nargs, js_args, raw_result);
     if (call_status != napi_ok) [[unlikely]] {
       HandleCallbackCallFailure(env, call_status, data, ret, default_error, warning_type);
       return;
@@ -468,8 +473,28 @@ void InvokeCallbackOnJsThread(Napi::Env env,
     // Converti risultato JS -> C direttamente nel buffer di ret, senza
     // heap-allocare un vettore temporaneo e memcpy in ogni invocazione.
     if (data->return_type != CType::CTYPES_VOID) {
-      if (!StoreJSCallbackResult(Napi::Value(env, raw_result), *data, ret)) [[unlikely]] {
-        ZeroCallbackReturn(*data, ret);
+      Napi::Value js_result(env, raw_result);
+      if (!StoreNumberResult(js_result, data->return_type, ret)) [[unlikely]] {
+        if (!data->object_result_converter_ref.IsEmpty()) {
+          napi_valuetype kind = napi_undefined;
+          if (napi_fast::TryRawType(env, raw_result, kind) &&
+              (kind == napi_object || kind == napi_function || kind == napi_external)) {
+            const napi_value converter = napi_fast::RawRefValue(env, data->object_result_converter_ref);
+            if (converter != nullptr) [[likely]] {
+              napi_value converted_result = nullptr;
+              const napi_status conv_status =
+                napi_fast::CallFunctionStatus(env, undef, converter, 1, &raw_result, converted_result);
+              if (conv_status != napi_ok) {
+                HandleCallbackCallFailure(env, conv_status, data, ret, default_error, warning_type);
+                return;
+              }
+              js_result = Napi::Value(env, converted_result);
+            }
+          }
+        }
+        if (!StoreJSCallbackResult(js_result, *data, ret)) [[unlikely]] {
+          ZeroCallbackReturn(*data, ret);
+        }
       }
     }
   } catch (const std::exception& e) {
@@ -514,8 +539,8 @@ void DispatchCallback(CallbackData* data, void* ret, void** args) {
   }
 
   if (!(data->use_errno || data->use_last_error) || data->addon == nullptr) [[likely]] {
-    InvokeCallbackOnJsThread(data->js_function_ref.Env(), data->js_function_ref.Value(), data, args, ret,
-                             "Unknown error in callback", "CallbackError");
+    InvokeCallbackOnJsThread(data->js_function_ref.Env(), nullptr, data, args, ret, "Unknown error in callback",
+                             "CallbackError");
     return;
   }
   // CPython _CallPythonObject: scambia errno / GetLastError() con gli slot
@@ -534,8 +559,8 @@ void DispatchCallback(CallbackData* data, void* ret, void** args) {
 #endif
   };
   swap_slots();
-  InvokeCallbackOnJsThread(data->js_function_ref.Env(), data->js_function_ref.Value(), data, args, ret,
-                           "Unknown error in callback", "CallbackError");
+  InvokeCallbackOnJsThread(data->js_function_ref.Env(), nullptr, data, args, ret, "Unknown error in callback",
+                           "CallbackError");
   swap_slots();
 }
 
@@ -546,6 +571,7 @@ Napi::Function Callback::GetClass(Napi::Env env) {
                        InstanceAccessor("pointer", &Callback::GetPointer, nullptr),
                        InstanceMethod("release", &Callback::Release),
                        InstanceMethod("setErrorHandler", &Callback::SetErrorHandler),
+                       InstanceMethod("_setObjectResultConverter", &Callback::SetObjectResultConverter),
                        InstanceMethod("getLastError", &Callback::GetLastError),
                      });
 }
@@ -630,6 +656,10 @@ Napi::Value Callback::Release(const Napi::CallbackInfo& info) {
 
 Napi::Value Callback::SetErrorHandler(const Napi::CallbackInfo& info) {
   return CallbackSetErrorHandler(info, data_.get(), "Callback has been released");
+}
+
+Napi::Value Callback::SetObjectResultConverter(const Napi::CallbackInfo& info) {
+  return CallbackSetObjectResultConverter(info, data_.get(), "Callback has been released");
 }
 
 Napi::Value Callback::GetLastError(const Napi::CallbackInfo& info) {

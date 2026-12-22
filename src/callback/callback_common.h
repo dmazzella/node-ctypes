@@ -8,6 +8,9 @@ inline void ResetCallbackRefs(CallbackBaseData& data) {
   if (!data.js_function_ref.IsEmpty()) {
     data.js_function_ref.Reset();
   }
+  if (!data.object_result_converter_ref.IsEmpty()) {
+    data.object_result_converter_ref.Reset();
+  }
   if (!data.error_handler_ref.IsEmpty()) {
     data.error_handler_ref.Reset();
   }
@@ -48,6 +51,26 @@ inline Napi::Value CallbackSetErrorHandler(const Napi::CallbackInfo& info,
     return env.Undefined();
   }
   data->error_handler_ref = Napi::Persistent(info[0].As<Napi::Function>());
+  return env.Undefined();
+}
+
+inline Napi::Value CallbackSetObjectResultConverter(const Napi::CallbackInfo& info,
+                                                    CallbackBaseData* data,
+                                                    const char* released_msg) {
+  Napi::Env env = info.Env();
+  if (data == nullptr || data->released.load()) {
+    Napi::Error::New(env, released_msg).ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  if (info.Length() < 1 || info[0].IsNull() || info[0].IsUndefined()) {
+    data->object_result_converter_ref.Reset();
+    return env.Undefined();
+  }
+  if (!info[0].IsFunction()) {
+    Napi::TypeError::New(env, "Object result converter must be a function").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  data->object_result_converter_ref = Napi::Persistent(info[0].As<Napi::Function>());
   return env.Undefined();
 }
 

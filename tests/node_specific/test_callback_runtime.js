@@ -1378,4 +1378,97 @@ describe("Callback pointer results", function () {
       rawLib.close();
     }
   });
+
+  it("direct scalar callbacks support object result fallback, non-Error throws, CData parity, own fn.call ignore and shared fn reuse", function () {
+    const { c_int32, c_void } = ctypes;
+
+    // 1. Object result fallback: _as_parameter_, dict rejection, non-Error throw (throw 42), and SimpleCData instance parity
+    let mode = "number";
+    const handler = (x) => {
+      switch (mode) {
+        case "number":
+          return x + 1;
+        case "bool":
+          return true;
+        case "asParam":
+          return { _as_parameter_: x + 20 };
+        case "dict":
+          return { valueOf: () => x + 10 };
+        case "throwPrimitive":
+          return {
+            get _as_parameter_() {
+              throw 42;
+            },
+          };
+        case "cdata":
+          return new c_int32(x + 30);
+        default:
+          return 0;
+      }
+    };
+
+    for (const makeCb of [(fn) => ctypes.callback(fn, c_int32, [c_int32]), (fn) => ctypes.threadSafeCallback(fn, c_int32, [c_int32])]) {
+      const errors = [];
+      const cb = makeCb(handler);
+      cb.setErrorHandler((msg) => errors.push(msg));
+      try {
+        const invoke = ctypes.CFUNCTYPE(c_int32, c_int32)(cb.pointer);
+        mode = "number";
+        strictEqual(invoke(5), 6);
+        mode = "bool";
+        strictEqual(invoke(5), 1);
+        mode = "asParam";
+        strictEqual(invoke(5), 25);
+        strictEqual(errors.length, 0);
+
+        mode = "dict";
+        strictEqual(invoke(5), 0);
+        strictEqual(errors.length, 1);
+        assert.match(errors[0], /cannot be interpreted as an integer/);
+
+        mode = "throwPrimitive";
+        strictEqual(invoke(5), 0);
+        strictEqual(errors.length, 2);
+
+        mode = "cdata";
+        strictEqual(invoke(5), 0);
+        strictEqual(errors.length, 3);
+        assert.match(errors[2], /cannot be interpreted as an integer/);
+      } finally {
+        cb.release();
+      }
+    }
+
+    // Raw CType.INT32 callback accepts SimpleCData instance via instanceResult fallback
+    const rawCb = ctypes.callback((x) => new c_int32(x + 7), ctypes.CType.INT32, [c_int32]);
+    try {
+      strictEqual(ctypes.CFUNCTYPE(c_int32, c_int32)(rawCb.pointer)(10), 17);
+    } finally {
+      rawCb.release();
+    }
+
+    // 2. Direct void callback ignores own fn.call / fn.apply properties and same fn works across return types
+    let seen = 0;
+    function sharedFn(x) {
+      seen = x;
+      return { _as_parameter_: x * 3 };
+    }
+    sharedFn.call = () => {
+      throw new Error("own fn.call must not be consulted");
+    };
+    sharedFn.apply = () => {
+      throw new Error("own fn.apply must not be consulted");
+    };
+    const voidCb = ctypes.callback(sharedFn, c_void, [c_int32]);
+    const intCb = lib.callback(sharedFn, c_int32, [c_int32]);
+    try {
+      strictEqual(ctypes.CFUNCTYPE(c_void, c_int32)(voidCb.pointer)(9), undefined);
+      strictEqual(seen, 9);
+      strictEqual(ctypes.CFUNCTYPE(c_int32, c_int32)(intCb.pointer)(11), 33);
+      strictEqual(seen, 11);
+    } finally {
+      voidCb.release();
+      intCb.release();
+    }
+  });
 });

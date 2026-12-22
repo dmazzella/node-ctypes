@@ -193,7 +193,17 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
                                                           size_t argc) noexcept;
   template <typename T>
   CTYPES_NOINLINE static napi_value UnarySameCapturedEntry(napi_env env, FFIFunction* self, T arg) noexcept;
-  template <typename R>
+  template <typename T, bool PublicCall = false, bool RawCall = false>
+  static napi_value BinarySameEntry(napi_env env, napi_callback_info info) noexcept;
+  template <typename T>
+  CTYPES_NOINLINE static napi_value BinarySameObjectOrSlow(napi_env env,
+                                                           napi_callback_info info,
+                                                           FFIFunction* self,
+                                                           const napi_value* argv,
+                                                           size_t argc) noexcept;
+  template <typename T>
+  CTYPES_NOINLINE static napi_value BinarySameCapturedEntry(napi_env env, FFIFunction* self, T arg0, T arg1) noexcept;
+  template <typename R, size_t Arity>
   static napi_value CoreDirectEntry(napi_env env, napi_callback_info info) noexcept;
   template <typename R>
   CTYPES_NOINLINE static napi_value CoreDirectEntrySlow(napi_env env, napi_callback_info info) noexcept;
@@ -220,14 +230,21 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   CTYPES_NOINLINE static napi_value InferredEntryWithSelf(napi_env env,
                                                           napi_callback_info info,
                                                           FFIFunction* self) noexcept;
+  template <typename R>
   static napi_value UnaryStringEntry(napi_env env, napi_callback_info info) noexcept;
   CTYPES_NOINLINE static napi_value UnaryStringEntrySlow(napi_env env, napi_callback_info info) noexcept;
+  CTYPES_NOINLINE static napi_value UnaryStringCapturedEntry(napi_env env, FFIFunction* self, const char* str) noexcept;
   // VerifiedView: `_callView` del wrapper JS, che ha appena letto byteLength
   // diverso da zero (vedi napi_fast::TryVerifiedViewData); altrimenti `call`.
-  template <bool VerifiedView>
+  template <bool VerifiedView, typename R>
   static napi_value UnaryPointerCall(napi_env env, napi_callback_info info) noexcept;
   template <bool VerifiedView>
   CTYPES_NOINLINE static napi_value UnaryPointerCallSlow(napi_env env, napi_callback_info info) noexcept;
+  CTYPES_NOINLINE static napi_value UnaryPointerCapturedCall(napi_env env,
+                                                             FFIFunction* self,
+                                                             void* ptr,
+                                                             bool memory,
+                                                             const napi_value* args) noexcept;
   template <bool ReturnsStruct>
   static napi_value UnaryStructCall(napi_env env, napi_callback_info info);
   static napi_value DirectPointerCall(napi_env env, napi_callback_info info) noexcept;
@@ -266,6 +283,7 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   napi_callback SelectNullaryFastEntry(napi_callback default_callback) const noexcept;
   napi_callback SelectScalarFastEntry(napi_callback default_callback) const noexcept;
   napi_callback SelectUnarySameCall(bool public_call) const noexcept;
+  napi_callback SelectBinarySameCall(bool public_call) const noexcept;
   napi_callback SelectPointerFastEntry(napi_callback default_callback) const noexcept;
   napi_callback SelectDirectCallEntry(napi_callback default_callback,
                                       napi_callback& aux_callback,
@@ -695,6 +713,8 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   std::unique_ptr<NumericGroup> numeric_group_;
   uint8_t group_first_ = MAX_INLINE_ARGS;
   uint8_t group_end_ = 0;
+  uint8_t fast_arg_count_ = 0;
+  std::array<CType, abi::kMaxDirectArgs> fast_arg_types_{};
   std::unique_ptr<NumericGroup> MakeNumericGroup(Napi::Env env) const;
   [[nodiscard]] bool MarshalNumericGroup(CallContext& ctx, size_t& index);
 
@@ -715,7 +735,10 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   };
   std::unique_ptr<NumericCall> numeric_call_;
   [[nodiscard]] Napi::Function MakeNumericCall(Napi::Env env, Napi::Function raw_call);
+  [[nodiscard]] napi_callback SelectNumericCodecInvoker() const noexcept;
   static napi_value NumericCodecInvoke(napi_env env, napi_callback_info info) noexcept;
+  template <typename R>
+  static napi_value NumericCodecInvokeFixed(napi_env env, napi_callback_info info) noexcept;
   static Napi::Value NumericCodecSlowArg(const Napi::CallbackInfo& info);
   static Napi::Value NumericCodecWrapError(const Napi::CallbackInfo& info);
   static Napi::Value NumericCodecReadReturn(const Napi::CallbackInfo& info);
