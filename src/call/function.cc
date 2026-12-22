@@ -1,7 +1,7 @@
 #include <aotffi/format.h>
 
-#include "addon.h"
 #include "call/function_marshal.h"
+#include "runtime/addon.h"
 #include "types/array.h"
 
 namespace ctypes {
@@ -116,7 +116,10 @@ Napi::Function FFIFunction::GetClass(Napi::Env env) {
                        InstanceMethod("_makeCheckedCall", &FFIFunction::MakeCheckedCall),
                        InstanceMethod("_makeEntry", &FFIFunction::MakeEntry),
                        InstanceMethod("_setEntryDefer", &FFIFunction::SetEntryDefer),
+                       InstanceMethod("_initNumericCall", &FFIFunction::InitNumericCall),
                        InstanceMethod("_cloneAtAddress", &FFIFunction::CloneAtAddress),
+                       InstanceMethod("_makeFastFuncPtr", &FFIFunction::MakeFastFuncPtr),
+                       InstanceMethod("_updateFastFuncPtr", &FFIFunction::UpdateFastFuncPtr),
                        InstanceMethod("_installFastAsync", &FFIFunction::InstallFastAsync),
                        InstanceMethod("_inspectPlan", &FFIFunction::InspectPlan),
                        InstanceMethod("_setStructExtras", &FFIFunction::SetStructExtras),
@@ -185,16 +188,7 @@ Napi::Value FFIFunction::CloneAtAddress(const Napi::CallbackInfo& info) {
   }
 }
 
-FFIFunction::FFIFunction(const Napi::CallbackInfo& info)
-  : Napi::ObjectWrap<FFIFunction>(info),
-    fn_ptr_(nullptr),
-    return_type_(CType::CTYPES_VOID),
-    next_cache_slot_(0),
-    capture_last_error_(false),
-    capture_errno_(false),
-    last_error_(0),
-    last_errno_(0),
-    addon_(nullptr) {
+FFIFunction::FFIFunction(const Napi::CallbackInfo& info) : Napi::ObjectWrap<FFIFunction>(info) {
   Napi::Env env = info.Env();
   addon_ = env.GetInstanceData<CTypesAddon>();
 
@@ -221,6 +215,7 @@ FFIFunction::FFIFunction(const Napi::CallbackInfo& info)
     capture_errno_ = src.capture_errno_;
     struct_as_buffer_ = src.struct_as_buffer_;
     scalar_as_buffer_ = src.scalar_as_buffer_;
+    raw_call_ = src.raw_call_;
     has_string_args_ = src.has_string_args_;
     needs_large_scratch_ = src.needs_large_scratch_;
     if (arg_types_.size() > MAX_INLINE_ARGS) {
@@ -312,6 +307,7 @@ FFIFunction::FFIFunction(const Napi::CallbackInfo& info)
     }
     struct_as_buffer_ = opts.Get("struct_buffer").ToBoolean().Value();
     scalar_as_buffer_ = opts.Get("scalar_buffer").ToBoolean().Value();
+    raw_call_ = opts.HasOwnProperty("raw_call") && opts.Get("raw_call").ToBoolean().Value();
     if (scalar_as_buffer_ && CTypeSize(return_type_) == 0) {
       throw Napi::TypeError::New(env, "scalar_buffer requires a non-void primitive return type");
     }
@@ -360,6 +356,11 @@ FFIFunction::FFIFunction(const Napi::CallbackInfo& info)
 void FFIFunction::AttachLibrary(Napi::Object library) {
   library_ = Napi::ObjectWrap<Library>::Unwrap(library);
   library_ref_ = Napi::Persistent(library);
+  if (numeric_call_ != nullptr && !numeric_call_->bind_scope.IsEmpty() && library_ != nullptr) {
+    const Napi::Env env = library.Env();
+    numeric_call_->bind_scope.Call({library_->ResultScope(env)});
+    numeric_call_->bind_scope.Reset();
+  }
 }
 
 FFIFunction::~FFIFunction() {
@@ -1050,6 +1051,13 @@ Napi::Value FFIFunction::SetErrcheck(const Napi::CallbackInfo& info) {
     addon_->errcheck_owner_set.Call(addon_->errcheck_owners.Value(), {Value(), callback});
   }
   errcheck_callback_ = std::move(next);
+  if (numeric_call_ != nullptr) {
+    if (errcheck_callback_.IsEmpty()) {
+      *numeric_call_->ctrl &= ~NumericCall::kHasErrcheck;
+    } else {
+      *numeric_call_->ctrl |= NumericCall::kHasErrcheck;
+    }
+  }
 
   return env.Undefined();
 }

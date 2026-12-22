@@ -4,6 +4,7 @@
 // tra chiamata generale, ingressi del backend e worker asincroni.
 
 #include "call/function.h"
+#include "marshal/scalar_raw.h"
 
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -196,27 +197,6 @@ CTYPES_ALWAYS_INLINE void ThrowIfEmbeddedNull(Napi::Env env, std::u16string_view
     ThrowEmbeddedNull(env);
   }
 }
-CTYPES_ALWAYS_INLINE int32_t Int32FromNumber(const Napi::Value& val, double d) {
-  if (int32_t v; TryExactInt(d, v)) [[likely]] {
-    return v;
-  }
-  return static_cast<int32_t>(static_cast<uint32_t>(IntegerBitsFromDouble(val, d)));
-}
-
-CTYPES_ALWAYS_INLINE uint32_t Uint32FromNumber(const Napi::Value& val, double d) {
-  if (uint32_t v; TryExactInt(d, v)) [[likely]] {
-    return v;
-  }
-  return static_cast<uint32_t>(IntegerBitsFromDouble(val, d));
-}
-
-CTYPES_ALWAYS_INLINE int64_t Int64FromNumber(const Napi::Value& val, double d) {
-  if (int64_t v; TryExactInt(d, v)) [[likely]] {
-    return v;
-  }
-  return static_cast<int64_t>(IntegerBitsFromDouble(val, d));
-}
-
 CTYPES_ALWAYS_INLINE int32_t Int32Arg(const Napi::Value& val) {
   if (double d; napi_fast::TryDouble(val, d)) [[likely]] {
     return Int32FromNumber(val, d);
@@ -254,42 +234,6 @@ CTYPES_ALWAYS_INLINE double DoubleArg(const Napi::Value& val) {
   return DoubleArgSlow(val);
 }
 
-// Confine Node-API condiviso dagli ingressi nativi grezzi: converte ogni
-// eccezione C++ in eccezione JS, come details::WrapCallback di node-addon-api.
-template <typename Fn>
-CTYPES_ALWAYS_INLINE napi_value GuardNapiCall(napi_env env, Fn&& fn) noexcept {
-  try {
-    return fn();
-  } catch (const Napi::Error& e) {
-    e.ThrowAsJavaScriptException();
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
-  } catch (...) {
-    Napi::Error::New(env, "A native exception was thrown").ThrowAsJavaScriptException();
-  }
-  return nullptr;
-}
-
-[[nodiscard]] CTYPES_NOINLINE inline napi_value RaiseForeignFault(napi_env env, const ForeignFault& fault) noexcept {
-  return GuardNapiCall(env, [&]() -> napi_value { ThrowForeignFault(Napi::Env(env), fault); });
-}
-
-// Valore di un argomento nel suo slot (almeno 8 byte), sempre come parola
-// intera: gli interi stretti estesi, un float nei 32 bit bassi con zero sopra.
-template <typename T>
-CTYPES_ALWAYS_INLINE void StoreArgument(uint8_t* slot, T value) noexcept {
-  if constexpr (std::is_integral_v<T> && sizeof(T) < sizeof(uint64_t) && std::endian::native == std::endian::little) {
-    const uint64_t word =
-      std::is_signed_v<T> ? static_cast<uint64_t>(static_cast<int64_t>(value)) : static_cast<uint64_t>(value);
-    memcpy(slot, &word, sizeof(word));
-  } else if constexpr (std::same_as<T, float> && std::endian::native == std::endian::little) {
-    const uint64_t word = std::bit_cast<uint32_t>(value);
-    memcpy(slot, &word, sizeof(word));
-  } else {
-    memcpy(slot, &value, sizeof(value));
-  }
-}
-
 // Number senza argtypes già accettato da VariadicNumberType (CTYPES_INT32):
 // un intero entro long / unsigned long, passato come C int (i 32 bit bassi,
 // come ConvParam di CPython).
@@ -301,11 +245,6 @@ CTYPES_ALWAYS_INLINE void StoreVariadicNumber(double number, uint8_t* slot) {
   const uint64_t bits =
     number < 0 ? static_cast<uint64_t>(static_cast<int64_t>(number)) : static_cast<uint64_t>(number);
   StoreArgument(slot, static_cast<int32_t>(static_cast<uint32_t>(bits)));
-}
-
-// Verità di un number come in Python: NaN è vero (bool(float("nan"))).
-[[nodiscard]] CTYPES_ALWAYS_INLINE bool NumberTruth(double number) {
-  return number != 0 || std::isnan(number);
 }
 
 // Argomento extra con il tipo dichiarato dal wrapper JS (TypedExtras): il
@@ -415,203 +354,6 @@ CTYPES_ALWAYS_INLINE void StoreTypedExtraBits(const std::byte* bits, CType type,
       break;
     default:
       break;
-  }
-}
-
-// Argomento intero dai bit di un BigInt (troncati al tipo).
-CTYPES_ALWAYS_INLINE void MarshalIntegerBits(uint64_t bits, CType type, uint8_t* slot) {
-  switch (type) {
-    case CType::CTYPES_INT8:
-      StoreArgument(slot, static_cast<int8_t>(bits));
-      break;
-    case CType::CTYPES_UINT8:
-      StoreArgument(slot, static_cast<uint8_t>(bits));
-      break;
-    case CType::CTYPES_INT16:
-      StoreArgument(slot, static_cast<int16_t>(bits));
-      break;
-    case CType::CTYPES_UINT16:
-      StoreArgument(slot, static_cast<uint16_t>(bits));
-      break;
-    case CType::CTYPES_INT32:
-      StoreArgument(slot, static_cast<int32_t>(static_cast<uint32_t>(bits)));
-      break;
-    case CType::CTYPES_UINT32:
-      StoreArgument(slot, static_cast<uint32_t>(bits));
-      break;
-    case CType::CTYPES_LONG:
-      StoreArgument(slot, static_cast<long>(bits));
-      break;
-    case CType::CTYPES_ULONG:
-      StoreArgument(slot, static_cast<unsigned long>(bits));
-      break;
-    default:
-      memcpy(slot, &bits, sizeof(bits));
-      break;
-  }
-}
-
-template <typename T>
-  requires(std::same_as<T, int8_t> || std::same_as<T, uint8_t> || std::same_as<T, int16_t> || std::same_as<T, uint16_t>)
-[[nodiscard]] CTYPES_ALWAYS_INLINE T NarrowFromNumber(const Napi::Value& value, double number) {
-  // Lo stesso limite per segno e senza segno: il cast a int64 è sempre definito, quello a T conserva i bit bassi.
-  if (std::abs(number) < 0x1p63) [[likely]] {
-    const auto whole = static_cast<int64_t>(number);
-    if (static_cast<double>(whole) == number) [[likely]] {
-      return static_cast<T>(whole);
-    }
-  }
-  return static_cast<T>(IntegerBitsFromDouble(value, number));
-}
-
-CTYPES_ALWAYS_INLINE void MarshalNumber(const Napi::Value& val, double d, CType type, uint8_t* slot) {
-  switch (type) {
-    case CType::CTYPES_INT8:
-      StoreArgument(slot, NarrowFromNumber<int8_t>(val, d));
-      break;
-    case CType::CTYPES_UINT8:
-      StoreArgument(slot, NarrowFromNumber<uint8_t>(val, d));
-      break;
-    case CType::CTYPES_INT16:
-      StoreArgument(slot, NarrowFromNumber<int16_t>(val, d));
-      break;
-    case CType::CTYPES_UINT16:
-      StoreArgument(slot, NarrowFromNumber<uint16_t>(val, d));
-      break;
-    case CType::CTYPES_INT32:
-      StoreArgument(slot, Int32FromNumber(val, d));
-      break;
-    case CType::CTYPES_UINT32:
-      StoreArgument(slot, Uint32FromNumber(val, d));
-      break;
-    case CType::CTYPES_LONG:
-      StoreArgument(slot, static_cast<long>(Int64FromNumber(val, d)));
-      break;
-    case CType::CTYPES_ULONG:
-      StoreArgument(slot, static_cast<unsigned long>(Int64FromNumber(val, d)));
-      break;
-    case CType::CTYPES_FLOAT:
-      StoreArgument(slot, static_cast<float>(d));
-      break;
-    case CType::CTYPES_DOUBLE:
-      StoreArgument(slot, d);
-      break;
-    default: {
-      const int64_t v = Int64FromNumber(val, d);
-      memcpy(slot, &v, sizeof(v));
-      break;
-    }
-  }
-}
-
-// Conversione diretta dei ritorni scalari/puntatore (stesse regole di CToJS);
-// i valori si leggono dallo slot con LoadReturnValue.
-[[nodiscard]] CTYPES_ALWAYS_INLINE Napi::Value ReturnScalar(Napi::Env env, CType type, const void* ret) {
-  switch (type) {
-    case CType::CTYPES_VOID:
-      return env.Undefined();
-    case CType::CTYPES_BOOL:
-      return Napi::Boolean::New(env, LoadReturnValue<uint8_t>(ret) != 0);
-    case CType::CTYPES_INT8:
-      return napi_fast::Int32(env, LoadReturnValue<int8_t>(ret));
-    case CType::CTYPES_UINT8:
-      return napi_fast::Uint32(env, LoadReturnValue<uint8_t>(ret));
-    case CType::CTYPES_INT16:
-      return napi_fast::Int32(env, LoadReturnValue<int16_t>(ret));
-    case CType::CTYPES_UINT16:
-      return napi_fast::Uint32(env, LoadReturnValue<uint16_t>(ret));
-    case CType::CTYPES_INT32:
-      return napi_fast::Int32(env, LoadReturnValue<int32_t>(ret));
-    case CType::CTYPES_UINT32:
-      return napi_fast::Uint32(env, LoadReturnValue<uint32_t>(ret));
-    case CType::CTYPES_INT64:
-      return Napi::BigInt::New(env, LoadReturnValue<int64_t>(ret));
-    case CType::CTYPES_UINT64:
-      return Napi::BigInt::New(env, LoadReturnValue<uint64_t>(ret));
-    case CType::CTYPES_SIZE_T:
-      return Napi::BigInt::New(env, static_cast<uint64_t>(LoadReturnValue<size_t>(ret)));
-    case CType::CTYPES_SSIZE_T:
-      return Napi::BigInt::New(env, static_cast<int64_t>(LoadReturnValue<ssize_t>(ret)));
-    case CType::CTYPES_LONG:
-      return Napi::BigInt::New(env, static_cast<int64_t>(LoadReturnValue<long>(ret)));
-    case CType::CTYPES_ULONG:
-      return Napi::BigInt::New(env, static_cast<uint64_t>(LoadReturnValue<unsigned long>(ret)));
-    case CType::CTYPES_FLOAT:
-      return Napi::Number::New(env, LoadReturnValue<float>(ret));
-    case CType::CTYPES_DOUBLE:
-      return Napi::Number::New(env, LoadReturnValue<double>(ret));
-    case CType::CTYPES_POINTER: {
-      void* const ptr = LoadReturnValue<void*>(ret);
-      return ptr == nullptr ? env.Null()
-                            : Napi::BigInt::New(env, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)));
-    }
-    case CType::CTYPES_STRING: {
-      const char* const str = LoadReturnValue<const char*>(ret);
-      return str == nullptr ? env.Null() : Napi::String::New(env, str);
-    }
-    // CToJS legge i primi byte: il carattere passa da una copia ristretta.
-    case CType::CTYPES_CHAR: {
-      const char value = LoadReturnValue<char>(ret);
-      return CToJS(env, &value, type);
-    }
-    case CType::CTYPES_WCHAR: {
-      const wchar_t value = LoadReturnValue<wchar_t>(ret);
-      return CToJS(env, &value, type);
-    }
-    default:
-      return CToJS(env, ret, type);
-  }
-}
-
-[[nodiscard]] CTYPES_NOINLINE inline napi_value RawReturnScalarSlow(napi_env env,
-                                                                    CType type,
-                                                                    const void* ret) noexcept {
-  return GuardNapiCall(env, [&]() -> napi_value { return ReturnScalar(Napi::Env(env), type, ret); });
-}
-
-[[nodiscard]] CTYPES_ALWAYS_INLINE napi_value RawReturnScalar(napi_env env, CType type, const void* ret) noexcept {
-  switch (type) {
-    case CType::CTYPES_VOID:
-      return napi_fast::RawUndefined(env);
-    case CType::CTYPES_BOOL:
-      return napi_fast::RawBool(env, LoadReturnValue<uint8_t>(ret) != 0);
-    case CType::CTYPES_INT8:
-      return napi_fast::RawInt32(env, LoadReturnValue<int8_t>(ret));
-    case CType::CTYPES_UINT8:
-      return napi_fast::RawUint32(env, LoadReturnValue<uint8_t>(ret));
-    case CType::CTYPES_INT16:
-      return napi_fast::RawInt32(env, LoadReturnValue<int16_t>(ret));
-    case CType::CTYPES_UINT16:
-      return napi_fast::RawUint32(env, LoadReturnValue<uint16_t>(ret));
-    case CType::CTYPES_INT32:
-      return napi_fast::RawInt32(env, LoadReturnValue<int32_t>(ret));
-    case CType::CTYPES_UINT32:
-      return napi_fast::RawUint32(env, LoadReturnValue<uint32_t>(ret));
-    case CType::CTYPES_INT64:
-      return napi_fast::RawInt64BigInt(env, LoadReturnValue<int64_t>(ret));
-    case CType::CTYPES_UINT64:
-      return napi_fast::RawUint64BigInt(env, LoadReturnValue<uint64_t>(ret));
-    case CType::CTYPES_SIZE_T:
-      return napi_fast::RawUint64BigInt(env, static_cast<uint64_t>(LoadReturnValue<size_t>(ret)));
-    case CType::CTYPES_SSIZE_T:
-      return napi_fast::RawInt64BigInt(env, static_cast<int64_t>(LoadReturnValue<ssize_t>(ret)));
-    case CType::CTYPES_LONG:
-      return napi_fast::RawInt64BigInt(env, static_cast<int64_t>(LoadReturnValue<long>(ret)));
-    case CType::CTYPES_ULONG:
-      return napi_fast::RawUint64BigInt(env, static_cast<uint64_t>(LoadReturnValue<unsigned long>(ret)));
-    case CType::CTYPES_FLOAT:
-      return napi_fast::RawDouble(env, static_cast<double>(LoadReturnValue<float>(ret)));
-    case CType::CTYPES_DOUBLE:
-      return napi_fast::RawDouble(env, LoadReturnValue<double>(ret));
-    case CType::CTYPES_POINTER: {
-      void* const ptr = LoadReturnValue<void*>(ret);
-      return ptr == nullptr ? napi_fast::RawNull(env)
-                            : napi_fast::RawUint64BigInt(env, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)));
-    }
-    case CType::CTYPES_STRING:
-      return napi_fast::RawUtf8String(env, LoadReturnValue<const char*>(ret));
-    default:
-      return RawReturnScalarSlow(env, type, ret);
   }
 }
 

@@ -1,6 +1,6 @@
 #include "call/function_marshal.h"
 
-#include "addon.h"
+#include "runtime/addon.h"
 #include "types/array.h"
 
 namespace ctypes {
@@ -45,11 +45,20 @@ CTYPES_NOINLINE int64_t IntegerArgSlow(const Napi::Value& val) {
 // "argument N: TypeError: <messaggio>". TypeError se la classe non è registrata.
 Napi::Error ArgumentErrorFor(Napi::Env env, size_t index, const Napi::Error& cause) {
   std::string kind = "TypeError";
-  Napi::Value name = cause.Value().Get("name");
-  if (name.IsString()) {
-    kind = name.As<Napi::String>().Utf8Value();
+  try {
+    Napi::Value name = cause.Value().Get("name");
+    if (name.IsString()) {
+      kind = name.As<Napi::String>().Utf8Value();
+    }
+  } catch (...) {
   }
-  const std::string message = std::format("argument {}: {}: {}", index + 1, kind, cause.Message());
+  std::string detail;
+  try {
+    detail = cause.Message();
+  } catch (...) {
+    detail = "unknown error";
+  }
+  const std::string message = std::format("argument {}: {}: {}", index + 1, kind, detail);
   CTypesAddon* addon = env.GetInstanceData<CTypesAddon>();
   if (addon != nullptr && !addon->argument_error_ctor.IsEmpty()) {
     Napi::Object options = Napi::Object::New(env);
@@ -246,11 +255,46 @@ CType FFIFunction::InferTypeFromJS(const Napi::Value& val, size_t arg_index) {
 
 namespace {
 
+constexpr bool IsRecordCodecScalar(CType type) noexcept {
+  switch (type) {
+    case CType::CTYPES_BOOL:
+    case CType::CTYPES_INT8:
+    case CType::CTYPES_UINT8:
+    case CType::CTYPES_INT16:
+    case CType::CTYPES_UINT16:
+    case CType::CTYPES_INT32:
+    case CType::CTYPES_UINT32:
+    case CType::CTYPES_FLOAT:
+    case CType::CTYPES_DOUBLE:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // Valori non numerici e viste annidate: stessa conversione/diagnostica del percorso nativo.
 Napi::Value UnusualNumericField(const Napi::CallbackInfo& info) {
   const Napi::Env env = info.Env();
   if (info.Length() == 1) {
     return Napi::Number::New(env, RealFromJS(info[0]));
+  }
+  if (info.Length() == 2 && info[1].IsNumber()) {
+    const auto maybe_type = ToCType(info[1].As<Napi::Number>().DoubleValue());
+    if (!maybe_type || !IsRecordCodecScalar(*maybe_type)) {
+      throw Napi::TypeError::New(env, "Invalid native record field type");
+    }
+    const CType type = *maybe_type;
+    if (type == CType::CTYPES_FLOAT || type == CType::CTYPES_DOUBLE) {
+      return Napi::Number::New(env, RealFromJS(info[0]));
+    }
+    alignas(8) std::array<uint8_t, 8> scratch{};
+    if (JSToC(info[0], type, scratch) < 0) {
+      throw Napi::TypeError::New(env, "Cannot convert native record field");
+    }
+    if (type == CType::CTYPES_BOOL) {
+      return Napi::Number::New(env, scratch[0] != 0 ? 1 : 0);
+    }
+    return CToJS(env, scratch.data(), type);
   }
   if (info.Length() != 3 || !info[1].IsString() || !info[2].IsNumber()) {
     throw Napi::TypeError::New(env, "Expected a field value, name and size");
@@ -280,7 +324,8 @@ Napi::Array DescribeRecord(Napi::Env env, const StructInfo& root, bool input, si
     return {};
   }
   // Limite sul numero totale di campi, anche per layout annidati condivisi.
-  size_t budget = MAX_INLINE_ARGS;
+  static constexpr size_t kMaxRecordFields = 32;
+  size_t budget = kMaxRecordFields;
   const auto describe = [&](auto& self, const StructInfo& layout, size_t base) -> Napi::Array {
     const auto& fields = layout.GetFields();
     if (layout.IsUnion() || fields.empty() || fields.size() > budget) {
@@ -296,7 +341,7 @@ Napi::Array DescribeRecord(Napi::Env env, const StructInfo& root, bool input, si
     }
     size_t i = 0;
     for (const auto& field : fields) {
-      if (field.array_type || field.is_anonymous || field.name.size() > 128 ||
+      if (field.array_type || field.is_anonymous || field.name == "_buffer" || field.name.size() > 128 ||
           field.name.find('\0') != std::string::npos) {
         return {};
       }
@@ -307,8 +352,7 @@ Napi::Array DescribeRecord(Napi::Env env, const StructInfo& root, bool input, si
         if (entry.IsEmpty()) {
           return {};
         }
-      } else if (input ? (field.type == CType::CTYPES_FLOAT || field.type == CType::CTYPES_DOUBLE)
-                       : (IsNumericCType(field.type) || field.type == CType::CTYPES_BOOL)) {
+      } else if (IsRecordCodecScalar(field.type)) {
         entry = NumericField(env, field.type, offset);
       } else {
         return {};
@@ -411,6 +455,376 @@ std::unique_ptr<FFIFunction::NumericGroup> FFIFunction::MakeNumericGroup(Napi::E
   codec.storage = Napi::Persistent(storage);
   codec.convert = Napi::Persistent(writer.As<Napi::Function>());
   return group;
+}
+
+Napi::Function FFIFunction::MakeNumericCall(Napi::Env env, Napi::Function raw_call) {
+  if (!addon_ || addon_->numeric_record_factory.IsEmpty() || fn_ptr_ == nullptr || raw_call_ || struct_as_buffer_ ||
+      scalar_as_buffer_ || needs_large_scratch_ || arg_types_.size() > MAX_INLINE_ARGS) {
+    return {};
+  }
+  bool has_struct = return_type_ == CType::CTYPES_STRUCT;
+  if (return_type_ == CType::CTYPES_STRUCT) {
+    if (!return_struct_info_ || return_struct_info_->GetSize() > kMaxSimpleStructReturn ||
+        return_struct_info_->GetAlignment() > kInlineReturnAlignment) {
+      return {};
+    }
+  } else if (!IsDirectScalarReturn(return_type_)) {
+    return {};
+  }
+
+  std::array<size_t, MAX_INLINE_ARGS> capacities{};
+  size_t data_bytes = kMaxSimpleStructReturn;
+  for (size_t i = 0; i < arg_types_.size(); ++i) {
+    const CType type = arg_types_[i];
+    if (type == CType::CTYPES_STRUCT) {
+      has_struct = true;
+      if (i >= arg_struct_infos_.size() || !arg_struct_infos_[i]) {
+        return {};
+      }
+      const auto& layout = *arg_struct_infos_[i];
+      if (layout.GetSize() > kMaxSimpleStructReturn || layout.GetAlignment() > kInlineReturnAlignment) {
+        return {};
+      }
+      capacities[i] = std::max(ARG_SLOT_SIZE, (layout.GetSize() + 15) & ~size_t{15});
+    } else if (IsRecordCodecScalar(type)) {
+      capacities[i] = ARG_SLOT_SIZE;
+    } else {
+      return {};
+    }
+    data_bytes += capacities[i];
+  }
+  if (!has_struct) {
+    return {};
+  }
+
+  const auto factory = addon_->numeric_record_factory.Value();
+  if (!factory.HasOwnProperty("call")) {
+    return {};
+  }
+  const auto compile = factory.Get("call");
+  if (!compile.IsFunction()) {
+    throw Napi::TypeError::New(env, "Expected a numeric call compiler");
+  }
+
+  auto storage = Napi::ArrayBuffer::New(env, 32 + data_bytes);
+  auto* const raw = static_cast<uint8_t*>(storage.Data());
+  if (raw == nullptr || (reinterpret_cast<uintptr_t>(raw) & 7) != 0) {
+    return {};
+  }
+  const size_t rem = reinterpret_cast<uintptr_t>(raw + 16) & 15;
+  const size_t base = rem == 0 ? 16 : 32 - rem;
+
+  Napi::Value ret_shape = env.Null();
+  if (return_type_ == CType::CTYPES_STRUCT) {
+    const auto described = DescribeRecord(env, *return_struct_info_, false, base);
+    if (described.IsEmpty()) {
+      return {};
+    }
+    ret_shape = described;
+  }
+
+  auto nc = std::make_unique<NumericCall>();
+  nc->ctrl = reinterpret_cast<uint32_t*>(raw);
+  nc->return_ptr = raw + base;
+
+  size_t cursor = base + kMaxSimpleStructReturn;
+  const auto args_shapes = Napi::Array::New(env, arg_types_.size());
+  for (size_t i = 0; i < arg_types_.size(); ++i) {
+    nc->arg_ptrs[i] = raw + cursor;
+    nc->arg_capacities[i] = capacities[i];
+    Napi::Value entry;
+    if (arg_types_[i] == CType::CTYPES_STRUCT) {
+      const auto described = DescribeRecord(env, *arg_struct_infos_[i], true, cursor);
+      if (described.IsEmpty()) {
+        return {};
+      }
+      entry = described;
+    } else {
+      entry = NumericField(env, arg_types_[i], cursor);
+    }
+    args_shapes.DefineProperty(Napi::PropertyDescriptor::Value(std::to_string(i), entry));
+    cursor += capacities[i];
+  }
+
+  const auto spec = Napi::Object::New(env);
+  spec.DefineProperty(Napi::PropertyDescriptor::Value("args", args_shapes));
+  spec.DefineProperty(Napi::PropertyDescriptor::Value("ret", ret_shape));
+
+  const Napi::Function invoke = napi_fast::NewFunction(env, "invoke", &FFIFunction::NumericCodecInvoke, this);
+  const Napi::Function slow_arg = Napi::Function::New<&FFIFunction::NumericCodecSlowArg>(env, "slowArg", this);
+  const Napi::Function slow_field = Napi::Function::New(env, UnusualNumericField);
+  const Napi::Function wrap_error = Napi::Function::New<&FFIFunction::NumericCodecWrapError>(env, "wrapError", this);
+  const Napi::Function read_return = Napi::Function::New<&FFIFunction::NumericCodecReadReturn>(env, "readReturn", this);
+  const Napi::Value initial_scope = library_ != nullptr ? Napi::Value(library_->ResultScope(env)) : env.Null();
+
+  const Napi::Value compiled = compile.As<Napi::Function>().Call(
+    {spec, storage, invoke, raw_call, slow_arg, slow_field, wrap_error, read_return, initial_scope});
+  if (compiled.IsUndefined()) {
+    return {};
+  }
+  if (!compiled.IsObject()) {
+    throw Napi::TypeError::New(env, "Numeric call compiler must return an object");
+  }
+  const auto bundle = compiled.As<Napi::Object>();
+  const Napi::Value call_val = bundle.Get("call");
+  const Napi::Value bind_val = bundle.Get("bindScope");
+  if (!call_val.IsFunction() || !bind_val.IsFunction()) {
+    throw Napi::TypeError::New(env, "Numeric call compiler returned invalid handlers");
+  }
+
+  uint32_t flags = 0;
+  if (!errcheck_callback_.IsEmpty()) {
+    flags |= NumericCall::kHasErrcheck;
+  }
+  if (pending_extras_argc_ != kAnyExtrasArgc || pending_typed_extras_ != 0 || pending_struct_extras_ != nullptr ||
+      pending_struct_set_ != nullptr) {
+    flags |= NumericCall::kHasPendingExtras;
+  }
+  *nc->ctrl = flags;
+  nc->storage = Napi::Persistent(storage);
+  if (library_ == nullptr) {
+    nc->bind_scope = Napi::Persistent(bind_val.As<Napi::Function>());
+  }
+  numeric_call_ = std::move(nc);
+  return call_val.As<Napi::Function>();
+}
+
+Napi::Value FFIFunction::InitNumericCall(const Napi::CallbackInfo& info) {
+  const Napi::Env env = info.Env();
+  if (numeric_call_ != nullptr || !addon_ || fn_ptr_ == nullptr || scalar_as_buffer_ || needs_large_scratch_ ||
+      arg_types_.size() > MAX_INLINE_ARGS) {
+    return env.Undefined();
+  }
+  bool has_struct = return_type_ == CType::CTYPES_STRUCT;
+  if (return_type_ == CType::CTYPES_STRUCT) {
+    if (!return_struct_info_ || return_struct_info_->GetSize() == 0 ||
+        return_struct_info_->GetSize() > kMaxSimpleStructReturn ||
+        return_struct_info_->GetAlignment() > kInlineReturnAlignment) {
+      return env.Undefined();
+    }
+  } else if (!IsDirectScalarReturn(return_type_)) {
+    return env.Undefined();
+  }
+
+  std::array<size_t, MAX_INLINE_ARGS> capacities{};
+  size_t data_bytes = kMaxSimpleStructReturn;
+  for (size_t i = 0; i < arg_types_.size(); ++i) {
+    const CType type = arg_types_[i];
+    if (type == CType::CTYPES_STRUCT) {
+      has_struct = true;
+      if (i >= arg_struct_infos_.size() || !arg_struct_infos_[i]) {
+        return env.Undefined();
+      }
+      const auto& layout = *arg_struct_infos_[i];
+      if (layout.GetSize() > kMaxSimpleStructReturn || layout.GetAlignment() > kInlineReturnAlignment) {
+        return env.Undefined();
+      }
+      capacities[i] = std::max(ARG_SLOT_SIZE, (layout.GetSize() + 15) & ~size_t{15});
+    } else if (IsRecordCodecScalar(type)) {
+      capacities[i] = ARG_SLOT_SIZE;
+    } else {
+      return env.Undefined();
+    }
+    data_bytes += capacities[i];
+  }
+  if (!has_struct) {
+    return env.Undefined();
+  }
+
+  auto storage = Napi::ArrayBuffer::New(env, 32 + data_bytes);
+  auto* const raw = static_cast<uint8_t*>(storage.Data());
+  if (raw == nullptr || (reinterpret_cast<uintptr_t>(raw) & 7) != 0) {
+    return env.Undefined();
+  }
+  const size_t rem = reinterpret_cast<uintptr_t>(raw + 16) & 15;
+  const size_t base = rem == 0 ? 16 : 32 - rem;
+
+  auto nc = std::make_unique<NumericCall>();
+  nc->ctrl = reinterpret_cast<uint32_t*>(raw);
+  nc->return_ptr = raw + base;
+
+  size_t cursor = base + kMaxSimpleStructReturn;
+  const auto arg_offsets = Napi::Array::New(env, arg_types_.size());
+  for (size_t i = 0; i < arg_types_.size(); ++i) {
+    nc->arg_ptrs[i] = raw + cursor;
+    nc->arg_capacities[i] = capacities[i];
+    arg_offsets.DefineProperty(
+      Napi::PropertyDescriptor::Value(std::to_string(i), Napi::Number::New(env, static_cast<double>(cursor))));
+    cursor += capacities[i];
+  }
+
+  const Napi::Object self = Value();
+  const napi_property_descriptor owner_prop = {"_ffiFunction", nullptr, nullptr,      nullptr,
+                                               nullptr,        self,    napi_default, nullptr};
+  const Napi::Function invoke = napi_fast::NewFunction(env, "invoke", &FFIFunction::NumericCodecInvoke, this);
+  napi_fast::DefineProperties(env, invoke, std::span(&owner_prop, 1));
+  const Napi::Function slow_arg = Napi::Function::New<&FFIFunction::NumericCodecSlowArg>(env, "slowArg", this);
+  napi_fast::DefineProperties(env, slow_arg, std::span(&owner_prop, 1));
+
+  uint32_t flags = 0;
+  if (!errcheck_callback_.IsEmpty()) {
+    flags |= NumericCall::kHasErrcheck;
+  }
+  if (pending_extras_argc_ != kAnyExtrasArgc || pending_typed_extras_ != 0 || pending_struct_extras_ != nullptr ||
+      pending_struct_set_ != nullptr) {
+    flags |= NumericCall::kHasPendingExtras;
+  }
+  *nc->ctrl = flags;
+  nc->storage = Napi::Persistent(storage);
+  if (library_ == nullptr && info.Length() >= 1 && info[0].IsFunction()) {
+    nc->bind_scope = Napi::Persistent(info[0].As<Napi::Function>());
+  }
+  numeric_call_ = std::move(nc);
+
+  const auto out = Napi::Object::New(env);
+  out.DefineProperty(Napi::PropertyDescriptor::Value("storage", storage));
+  out.DefineProperty(Napi::PropertyDescriptor::Value("invoke", invoke));
+  out.DefineProperty(Napi::PropertyDescriptor::Value("slowArg", slow_arg));
+  out.DefineProperty(Napi::PropertyDescriptor::Value("retOffset", Napi::Number::New(env, static_cast<double>(base))));
+  out.DefineProperty(Napi::PropertyDescriptor::Value("argOffsets", arg_offsets));
+  out.DefineProperty(Napi::PropertyDescriptor::Value(
+    "scope", library_ != nullptr ? Napi::Value(library_->ResultScope(env)) : env.Null()));
+  return out;
+}
+
+napi_value FFIFunction::NumericCodecInvoke(napi_env env, napi_callback_info info) noexcept {
+  void* data = nullptr;
+  size_t argc = 0;
+  if (!napi_fast::TryGetArityAndData(env, info, argc, data)) [[unlikely]] {
+    return napi_fast::RaiseNapiStatusError(env, napi_generic_failure);
+  }
+  auto* const self = static_cast<FFIFunction*>(data);
+  auto* const nc = self->numeric_call_.get();
+  if (self->library_ != nullptr && !self->library_->IsLoaded()) [[unlikely]] {
+    return GuardNapiCall(env, [&]() -> napi_value { throw Napi::Error::New(env, "Library is closed"); });
+  }
+  const ActiveLibraryCallScope library_scope(self->library_);
+  const CountScope depth_scope(&self->call_depth_);
+  const CTypesAddon::ScopelessCallbacks scopeless(self->addon_);
+  ForeignFault fault;
+  const SavedErrorState saved_errors = self->SwapInErrorState();
+  InvokeForeign(fault, [&] { self->native_plan_.plan.Invoke(self->fn_ptr_, nc->return_ptr, nc->arg_ptrs.data()); });
+  self->CaptureErrorState(saved_errors);
+  if constexpr (kGuardsForeignCalls) {
+    if (fault.code != 0) [[unlikely]] {
+      return RaiseForeignFault(env, fault);
+    }
+  }
+  if (self->return_type_ == CType::CTYPES_STRUCT) {
+    return napi_fast::RawUndefined(env);
+  }
+  return RawReturnScalar(env, self->return_type_, nc->return_ptr);
+}
+
+Napi::Value FFIFunction::NumericCodecSlowArg(const Napi::CallbackInfo& info) {
+  const Napi::Env env = info.Env();
+  auto* const self = static_cast<FFIFunction*>(info.Data());
+  auto* const nc = self != nullptr ? self->numeric_call_.get() : nullptr;
+  if (nc == nullptr || (info.Length() != 2 && info.Length() != 3) || !info[0].IsNumber()) {
+    throw Napi::TypeError::New(env, "Invalid numeric slow argument call");
+  }
+  const size_t index = info[0].As<Napi::Number>().Uint32Value();
+  if (index >= self->arg_types_.size() || napi_fast::IsArrayBufferDetached(env, nc->storage.Value())) {
+    throw Napi::TypeError::New(env, "Numeric call storage is unavailable");
+  }
+  const Napi::Value val = info[1];
+  const CType type = self->arg_types_[index];
+  auto* const slot = static_cast<uint8_t*>(nc->arg_ptrs[index]);
+  if (type == CType::CTYPES_STRUCT) {
+    auto& struct_info = *self->arg_struct_infos_[index];
+    const size_t struct_size = struct_info.GetSize();
+    const std::span<uint8_t> dest(slot, nc->arg_capacities[index]);
+    const auto view_bytes = [](const Napi::Value& v) -> std::optional<std::span<uint8_t>> {
+      return v.IsTypedArray() || v.IsDataView() ? MemoryBytes(v) : std::nullopt;
+    };
+    if (const auto bytes = view_bytes(val)) {
+      if (bytes->size() < struct_size) {
+        throw Napi::TypeError::New(env, "Buffer too small for struct");
+      }
+      if (struct_size > 0) {
+        std::memcpy(dest.data(), bytes->data(), struct_size);
+      }
+    } else if (val.IsObject()) {
+      const Napi::Object obj = val.As<Napi::Object>();
+      const Napi::Value buf_prop =
+        info.Length() == 3
+          ? info[2]
+          : napi_fast::GetProperty(env, obj, self->addon_ != nullptr ? &self->addon_->key_buffer : nullptr, "_buffer");
+      if (const auto own_bytes = buf_prop.IsUndefined() ? std::nullopt : view_bytes(buf_prop)) {
+        if (own_bytes->size() < struct_size) {
+          throw Napi::TypeError::New(env, "Internal buffer too small for struct");
+        }
+        if (struct_size > 0) {
+          std::memcpy(dest.data(), own_bytes->data(), struct_size);
+        }
+      } else if (!struct_info.JSToStruct(env, obj, dest)) {
+        if (env.IsExceptionPending()) {
+          throw env.GetAndClearPendingException();
+        }
+        throw Napi::TypeError::New(env, "Failed to convert JS object to struct");
+      }
+    } else {
+      throw Napi::TypeError::New(env, std::format("expected {} instance instead of {}",
+                                                  struct_info.IsUnion() ? "union" : "structure", PythonTypeName(val)));
+    }
+  } else if (!MarshalPrimitive(val, type, slot)) {
+    MarshalOther(val, type, slot);
+  }
+  return env.Undefined();
+}
+
+Napi::Value FFIFunction::NumericCodecWrapError(const Napi::CallbackInfo& info) {
+  const Napi::Env env = info.Env();
+  const size_t index = info.Length() >= 1 && info[0].IsNumber() ? info[0].As<Napi::Number>().Uint32Value() : 0;
+  const Napi::Value cause = info.Length() >= 2 ? info[1] : env.Undefined();
+  if (cause.IsObject()) {
+    return ArgumentErrorFor(env, index, Napi::Error(env, cause)).Value();
+  }
+  std::string text;
+  if (cause.IsNull()) {
+    text = "null";
+  } else if (cause.IsUndefined()) {
+    text = "undefined";
+  } else if (cause.IsSymbol()) {
+    text = "Symbol";
+    try {
+      const Napi::Value sym_ctor = env.Global().Get("Symbol");
+      if (sym_ctor.IsFunction()) {
+        const Napi::Value proto = sym_ctor.As<Napi::Object>().Get("prototype");
+        if (proto.IsObject()) {
+          const Napi::Value to_str = proto.As<Napi::Object>().Get("toString");
+          if (to_str.IsFunction()) {
+            text = to_str.As<Napi::Function>().Call(cause, {}).ToString().Utf8Value();
+          }
+        }
+      }
+    } catch (...) {
+    }
+  } else {
+    try {
+      text = cause.ToString().Utf8Value();
+    } catch (...) {
+      text = "unknown error";
+    }
+  }
+  const std::string message = std::format("argument {}: TypeError: {}", index + 1, text);
+  CTypesAddon* const addon = env.GetInstanceData<CTypesAddon>();
+  if (addon != nullptr && !addon->argument_error_ctor.IsEmpty()) {
+    Napi::Object options = Napi::Object::New(env);
+    options.Set("cause", cause);
+    return addon->argument_error_ctor.New({Napi::String::New(env, message), options});
+  }
+  return Napi::TypeError::New(env, message).Value();
+}
+
+Napi::Value FFIFunction::NumericCodecReadReturn(const Napi::CallbackInfo& info) {
+  const Napi::Env env = info.Env();
+  auto* const self = static_cast<FFIFunction*>(info.Data());
+  auto* const nc = self != nullptr ? self->numeric_call_.get() : nullptr;
+  if (nc == nullptr || !self->return_struct_info_ || napi_fast::IsArrayBufferDetached(env, nc->storage.Value())) {
+    throw Napi::TypeError::New(env, "Numeric call return storage is unavailable");
+  }
+  return self->return_struct_info_->StructToJS(env, nc->return_ptr);
 }
 
 bool FFIFunction::MarshalNumericGroup(CallContext& ctx, size_t& index) {

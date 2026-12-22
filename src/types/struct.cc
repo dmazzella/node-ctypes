@@ -1,6 +1,6 @@
 #include "types/struct.h"
 
-#include "addon.h"
+#include "runtime/addon.h"
 #include "runtime/napi_fast.h"
 #include "types/array.h"
 
@@ -133,38 +133,22 @@ Napi::Value StructType::GetAlignment(const Napi::CallbackInfo& info) {
   return Napi::Number::New(info.Env(), static_cast<double>(struct_info_->GetAlignment()));
 }
 
-Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
-  Napi::Env env = info.Env();
-  struct_info_->Finalize();
-
-  // Crea buffer interno
-  size_t size = struct_info_->GetSize();
-  Napi::Buffer<uint8_t> buffer = Napi::Buffer<uint8_t>::New(env, size);
-
-  if (info.Length() > 0 && info[0].IsObject()) {
-    if (!struct_info_->JSToStruct(env, info[0].As<Napi::Object>(), std::span(buffer.Data(), size), nullptr,
-                                  struct_info_->HasAddressFields() ? buffer : Napi::Buffer<uint8_t>{})) {
-      return env.Undefined();
-    }
-  } else {
-    std::memset(buffer.Data(), 0, size);
+void StructType::EnsureDescriptorTemplate(Napi::Env env) {
+  if (descriptors_built_) [[likely]] {
+    return;
   }
-
-  // Crea oggetto JS con accessor per ogni campo
-  Napi::Object obj = Napi::Object::New(env);
   const Napi::Reference<Napi::Value>* const buffer_key = buffer_key_;
+  const auto& fields = struct_info_->GetFields();
+  if (fields.empty()) {
+    descriptors_built_ = true;
+    return;
+  }
+  auto* const addon = env.GetInstanceData<CTypesAddon>();
+  Napi::Object tmpl = addon->object_create.Call({env.Null()}).As<Napi::Object>();
 
-  // Aggiungi campo dati interno (proprietà propria: non invoca setter su Object.prototype)
-  napi_fast::DefineOwnDataProperty(env, obj, buffer_key, "_buffer", buffer);
-
-  // Per ogni campo, aggiungi getter/setter. Il Buffer è letto da `_buffer` a
-  // ogni accesso: un Napi::Buffer catturato sarebbe un handle valido solo
-  // dentro questa chiamata.
-  for (const auto& field : struct_info_->GetFields()) {
-    std::string fieldName = field.name;
-
-    // Memoria del campo nel Buffer `_buffer` dell'istanza: TypeError se non è
-    // un Buffer abbastanza grande (anche perché staccato).
+  // Per ogni campo, prepara una sola volta il descrittore { get, set, enumerable: false, configurable: false }.
+  // Il Buffer è letto da `_buffer` su `info.This()` a ogni accesso.
+  for (const auto& field : fields) {
     auto field_bytes = [](Napi::Env env, const Napi::Value& value, size_t offset, size_t size) -> uint8_t* {
       uint8_t* data = nullptr;
       size_t length = 0;
@@ -184,7 +168,6 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
       return field_bytes(env, napi_fast::GetProperty(env, self, buffer_key, "_buffer"), offset, size);
     };
 
-    // Getter
     auto getter = [field_data, offset = field.offset, size = field.size, type = field.type,
                    struct_type = field.struct_type,
                    array_type = field.array_type](const Napi::CallbackInfo& info) -> Napi::Value {
@@ -198,9 +181,6 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
       return CToJS(info.Env(), ptr, type);
     };
 
-    // Setter: il valore è convertito in una copia del campo e scritto dopo. La
-    // conversione può eseguire JS (getter, valueOf) che stacca il Buffer: il
-    // puntatore al campo si rilegge dal Buffer solo a conversione finita.
     auto setter = [field_bytes, buffer_key, offset = field.offset, size = field.size, type = field.type,
                    struct_type = field.struct_type, array_type = field.array_type, name = field.name,
                    overlaps =
@@ -214,7 +194,6 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
         return env.Undefined();
       }
       const Napi::Value value = info[0];
-      // Un primitivo per un campo scalare si converte senza eseguire JS.
       if (!struct_type && !array_type && !value.IsObject()) {
         const auto buffer = napi_fast::GetProperty(env, self, buffer_key, "_buffer");
         const std::span dest(field_bytes(env, buffer, offset, size), size);
@@ -226,8 +205,6 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
         }
         return env.Undefined();
       }
-      // I byte attuali del campo: una conversione che non lo scrive tutto
-      // produce lo stesso risultato di prima. Fino a 64 byte la copia è inline.
       constexpr size_t kInlineStage = 64;
       std::array<uint8_t, kInlineStage> inline_stage;
       std::vector<uint8_t> heap_stage;
@@ -276,7 +253,6 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
       } else if (JSToC(value, type, target) < 0) {
         throw Napi::TypeError::New(env, std::format("Cannot assign field '{}'", name));
       }
-      // Lo stesso oggetto resta un Buffer: basta rileggerne memoria e lunghezza.
       uint8_t* after_data = nullptr;
       size_t after_length = 0;
       if (!napi_fast::TryBufferBytes(buffer, after_data, after_length) ||
@@ -298,11 +274,43 @@ Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
       return env.Undefined();
     };
 
-    Napi::PropertyDescriptor desc =
-      Napi::PropertyDescriptor::Accessor(env, obj, fieldName, getter, setter, napi_default, nullptr);
-    obj.DefineProperty(desc);
+    Napi::Object entry = addon->object_create.Call({env.Null()}).As<Napi::Object>();
+    entry.Set("get", Napi::Function::New(env, getter, field.name));
+    entry.Set("set", Napi::Function::New(env, setter, field.name));
+    entry.Set("enumerable", Napi::Boolean::New(env, false));
+    entry.Set("configurable", Napi::Boolean::New(env, false));
+    napi_fast::DefineOwnDataProperty(env, tmpl, nullptr, field.name.c_str(), entry);
+  }
+  descriptor_template_ = Napi::Persistent(tmpl);
+  descriptors_built_ = true;
+}
+
+Napi::Value StructType::Create(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  struct_info_->Finalize();
+
+  // Crea buffer interno
+  size_t size = struct_info_->GetSize();
+  Napi::Buffer<uint8_t> buffer = Napi::Buffer<uint8_t>::New(env, size);
+
+  if (info.Length() > 0 && info[0].IsObject()) {
+    if (!struct_info_->JSToStruct(env, info[0].As<Napi::Object>(), std::span(buffer.Data(), size), nullptr,
+                                  struct_info_->HasAddressFields() ? buffer : Napi::Buffer<uint8_t>{})) {
+      return env.Undefined();
+    }
+  } else {
+    std::memset(buffer.Data(), 0, size);
   }
 
+  EnsureDescriptorTemplate(env);
+  Napi::Object obj = Napi::Object::New(env);
+  napi_fast::DefineOwnDataProperty(env, obj, buffer_key_, "_buffer", buffer);
+  if (!descriptor_template_.IsEmpty()) [[likely]] {
+    auto* const addon = env.GetInstanceData<CTypesAddon>();
+    const std::array<napi_value, 2> args = {obj, napi_fast::RawRefValue(env, descriptor_template_)};
+    static_cast<void>(
+      napi_fast::CallRefInScope(env, addon->object_define_properties, env.Undefined(), args.size(), args.data()));
+  }
   return obj;
 }
 

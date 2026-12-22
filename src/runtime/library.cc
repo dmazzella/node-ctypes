@@ -1,11 +1,11 @@
-#include "library.h"
+#include "runtime/library.h"
 
 #include <cmath>
 #include <cstdio>
 #include <limits>
 
-#include "addon.h"
 #include "call/function.h"
+#include "runtime/addon.h"
 
 namespace ctypes {
 
@@ -448,6 +448,7 @@ Napi::Object Library::ResultScope(Napi::Env env) {
   }
   auto scope = Napi::Object::New(env);
   scope.DefineProperty(Napi::PropertyDescriptor::Value("active", Napi::Boolean::New(env, false), napi_writable));
+  scope.DefineProperty(Napi::PropertyDescriptor::Value("closed", Napi::Boolean::New(env, !is_loaded_), napi_writable));
   result_scope_ = Napi::Weak(scope);
   return scope;
 }
@@ -477,6 +478,9 @@ Napi::Value Library::Close(const Napi::CallbackInfo& info) {
     handle_owner_.reset();
     handle_ = nullptr;
     is_loaded_ = false;
+    if (!scope.IsEmpty()) {
+      scope.Set("closed", Napi::Boolean::New(env, true));
+    }
   }
 
   return env.Undefined();

@@ -3,8 +3,31 @@
 Diagrammi Mermaid dei percorsi nel livello JavaScript e nell'addon C++.
 L'addon usa esclusivamente `aotffi`. I diagrammi descrivono i registri,
 `DirectCallFrame` e gli stub statici. Vedi la [guida di build](./guides/getting-started.md#building-from-source).
-Riferimento: versione 2.18.0 (`2026-12-06`, sezione
-[2.18.0](./CHANGELOG.md#2180---2026-12-06) del CHANGELOG: `aotffi 0.2.0` con
+Riferimento: versione 2.19.0 (`2026-12-22`, sezione
+[2.19.0](./CHANGELOG.md#2190---2026-12-22) del CHANGELOG: riorganizzazione
+architetturale interna C++20 ed ESM senza modifiche all'API pubblica con DAG
+statici verificati in CI da [check_native_includes.mjs](./tests/check_native_includes.mjs)
+e [check_modules.mjs](./tests/check_modules.mjs), wrapper sincroni compilati per
+`Structure` / `Union` / `byref()` / `POINTER(T)` in
+[struct-call.js](./lib/call/plan/struct-call.js), fast-path `POINTER(T)` con
+allocazione pigra di `_slot` e dereferenziazione rapida, trampolini nativi
+`CFUNCTYPE(addr)` in [fast_funcptr.cc](./src/call/fast/fast_funcptr.cc) con
+clonazione leggera `_cloneAtAddress` e fallback JS pigro, `SelectUnarySameCall`
+per firme `(T) -> T` avvolte, Startup Mirror Strategy con live-binding no-op in
+[mirror.js](./lib/memory/mirror.js), descrittori null-proto precalcolati in
+`StructType.create()` e wrapper class-based per i callback; oltre a
+[2.18.4](./CHANGELOG.md#2184---2026-12-21): `NAPI_VERSION=10`, invocazioni
+`CallRefInScope` senza `EscapableHandleScope`, percorsi Smi per interi stretti
+nei callback, estrazione single-call `TryBufferBytes`/`TypedArrayBytes`, chiave
+`"_buffer"` internalizzata `key_buffer`, pool nativo `Uint8Array` +
+`StructCallbackView`/`FastArrayView` estesi anche alla modalità mirror e
+protezione `napi_cannot_run_js` allo shutdown dei Worker; oltre a
+[2.18.3](./CHANGELOG.md#2183---2026-12-14), [2.18.2](./CHANGELOG.md#2182---2026-12-13)
+e [2.18.1](./CHANGELOG.md#2181---2026-12-07): `c_wchar_p` su `DirectCallFrame`
+e `_makeEntry`, scratch esterno riutilizzabile oltre 1 KiB, `ResetKeepingCapacity`,
+`SummarizeAggregate`, `Library::ResultScope` durante `errcheck`/`_check_retval_`,
+lettura singola di `_as_parameter_` in `from_param` e sincronizzazione mirror su
+slot puntatore; oltre a [2.18.0](./CHANGELOG.md#2180---2026-12-06): `aotffi 0.2.0` con
 ritorno di aggregati by-value nei callback su tutte e 5 le ABI — `CallbackFrame`
 da `288 B`, `alignas(64)` HFA scratch, `ClassifyStatus`, `CreateCallbackSlot`,
 `getCallbackPoolStats()` — integrati nei callback Node-specific con retention
@@ -13,7 +36,7 @@ simbolo privato `structLayout` e parità CPython invariata su `CFUNCTYPE`; oltre
 a [2.17.3](./CHANGELOG.md#2173---2026-12-06): riorganizzazione
 modulare di `src/` e `lib/` con verifica statica del grafo moduli
 ([check_modules.mjs](./tests/check_modules.mjs)), codec `DataView` compilati per
-record numerici ([record-codec.js](./lib/call/record-codec.js) /
+record numerici ([record-codec.js](./lib/call/plan/record-codec.js) /
 `setNumericRecordFactory`), scratch allineato per ritorni aggregati scartati,
 validazione del suffisso variadico standalone e visibilità ELF privata dei
 simboli `aotffi` verificata da [check-linux-elf.sh](./.github/scripts/check-linux-elf.sh);
@@ -126,49 +149,51 @@ Fonti: [index.js](./lib/index.js), [library.js](./lib/call/library.js),
 
 ### 1.1. Confini dei sorgenti nativi
 
-Il modulo pubblico [index.js](./lib/index.js) riesporta l'API costruita da [bootstrap.js](./lib/bootstrap.js).
-Il codice nativo è diviso in `src/abi`, `src/types`, `src/call`, `src/callback` e `src/runtime`;
-le unità di traduzione dei percorsi caldi e le TSFN di callback ed Executor restano separate come prima.
+Il modulo pubblico [index.js](./lib/index.js) riesporta l'API costruita da [bootstrap.js](./lib/bootstrap.js)
+(`lib/protocol`, `lib/utils`, `lib/native`, `lib/memory`, `lib/platform`, `lib/cdata/{scalars,pointers,aggregates}` e `lib/call/{arguments,plan,callback}`, verificati da [check_modules.mjs](./tests/check_modules.mjs)).
+Il codice nativo è organizzato in un DAG aciclico a livelli (`src/version.h`, `src/runtime`, `src/abi`, `src/types`, `src/marshal`, `src/call` con `src/call/fast`, e `src/callback`, verificato da [check_native_includes.mjs](./tests/check_native_includes.mjs) senza forward declaration né dipendenze incrociate `call/` ↔ `callback/`);
+le unità di traduzione dei percorsi caldi e le TSFN di callback ed Executor restano separate.
 Il [piano di chiamata](./src/abi/call_plan.cc) riceve i descrittori `aotffi::TypeDesc` e il numero
 di argomenti dichiarati. Lo [stato del callback](./src/callback/callback.h) possiede direttamente
 lo slot AOT. Conversione JS, owner, consegna dei callback ed Executor restano nell'addon.
 
 - [call_platform.h](./src/abi/call_platform.h) e [c_types.h](./src/types/c_types.h) definiscono
-  convenzioni, tipi scalari e slot di ritorno. [types.h](./src/types/types.h) e
-  [layout.cc](./src/types/layout.cc) mantengono le conversioni JS e i layout dell'addon, delegando offset, dimensioni e allineamenti incrementali in $O(1)$ ad `aotffi::StructLayout` (con garanzia *strong exception safety* su `std::bad_alloc`).
+  convenzioni, tipi scalari e slot di ritorno. [types.h](./src/types/types.h),
+  [struct.cc](./src/types/struct.cc) e [layout.cc](./src/types/layout.cc) mantengono le conversioni JS, i descrittori null-proto precalcolati di `StructType.create()` e i layout dell'addon, delegando offset, dimensioni e allineamenti incrementali in $O(1)$ ad `aotffi::StructLayout` (con garanzia *strong exception safety* su `std::bad_alloc`).
   I descrittori contengono i metadati di layout (incluso `StructInfo::HasAddressFields()`, calcolato in `Finalize` per distinguere le struct prive di campi puntatore, stringa o 64-bit); `Finalize` congela ricorsivamente il layout senza allocare descrittori FFI intermedi.
   Lo storage dei ritorni conserva il contratto condiviso di estensione degli interi.
 - In `deps/aotffi`, [frame.h](./deps/aotffi/include/aotffi/frame.h) definisce il contratto binario (`CallFrame`, `DirectCallFrame`, `CallbackFrame`) condiviso tra C++20 e i file assembly in [deps/aotffi/src/asm/](./deps/aotffi/src/asm/aot_aarch64_posix.S).
   [types.h](./deps/aotffi/include/aotffi/types.h), [classify.h](./deps/aotffi/include/aotffi/classify.h) e [classify.cc](./deps/aotffi/src/classify.cc) modellano i tipi target LP64/LLP64, classificano firme forward e callback sulle ABI Win64, System V x86-64 e ARM64 (Linux, Apple, Windows) e precalcolano gli offset di scrittura diretta (`DirectFramePlan`) per firme semplici fino a 32 argomenti; [call.h](./deps/aotffi/include/aotffi/call.h) implementa `ExecuteCall`, `InitDirectFrame` e `InvokeDirectFrame`.
-- [function.cc](./src/call/function.cc), [function_marshal.h](./src/call/function_marshal.h),
-  [function_marshal.cc](./src/call/function_marshal.cc), [function_fast.cc](./src/call/function_fast.cc),
-  [function_fast_scalars.cc](./src/call/function_fast_scalars.cc), [function_fast_pointers.cc](./src/call/function_fast_pointers.cc),
-  [function_fast_helpers.h](./src/call/function_fast_helpers.h),
-  [function_async.cc](./src/call/function_async.cc) separano ciclo di vita/chiamata generale,
-  marshalling e conversioni, ingressi caldi Node-API e chiamate asincrone (`PreparedCall`
+- [scalar_raw.h](./src/marshal/scalar_raw.h) fattorizza nel layer `src/marshal/` le conversioni scalari raw, le guardie `GuardNapiCall` / `RaiseForeignFault` e gli helper `ReturnScalar` / `RawReturnScalar` condivisi tra marshalling generale e fast path.
+  [call_types.h](./src/call/call_types.h), [function.h](./src/call/function.h), [function.cc](./src/call/function.cc),
+  [function_marshal.h](./src/call/function_marshal.h), [function_marshal.cc](./src/call/function_marshal.cc),
+  [entry_prologue.h](./src/call/fast/entry_prologue.h), [fast_dispatch.cc](./src/call/fast/fast_dispatch.cc),
+  [fast_scalars.cc](./src/call/fast/fast_scalars.cc), [fast_pointers.cc](./src/call/fast/fast_pointers.cc),
+  [fast_funcptr.h](./src/call/fast/fast_funcptr.h), [fast_funcptr.cc](./src/call/fast/fast_funcptr.cc) e
+  [function_async.cc](./src/call/function_async.cc) separano strutture valore, ciclo di vita/chiamata generale,
+  marshalling e conversioni, ingressi caldi Node-API (inclusi i trampolini standalone per puntatori a funzione e la guardia `RawFastCallGuard` banalmente distruttibile per compatibilità SEH su MSVC) e chiamate asincrone (`PreparedCall`
   con SBO inline fino a 8 argomenti e ritorni fino a 64 byte, incorporata per valore in
   `CallWorker` per una singola allocazione heap su `callAsync()`).
   [foreign_fault.h](./src/runtime/foreign_fault.h) fornisce `InvokeForeign` e `FilterForeignFault` per eseguire la
   funzione esterna (anche tramite SEH `__try` / `__except` inline negli ingressi `noexcept` AOT) e, nelle build Windows MSVC, ne converte le
   eccezioni strutturate in errori JavaScript (§9).
-- [callback.cc](./src/callback/callback.cc) e [callback_threadsafe.cc](./src/callback/callback_threadsafe.cc)
-  condividono il nucleo di esecuzione sul thread JS (`InvokeCallbackOnJsThread` su
-  `CallbackBaseData`) e separano `Callback` da `ThreadSafeCallback` (`TSFN`, `nativeContext`,
+- [callback_common.h](./src/callback/callback_common.h), [callback.cc](./src/callback/callback.cc) e [callback_threadsafe.cc](./src/callback/callback_threadsafe.cc)
+  condividono il teardown delle reference persistenti, gli accessor comuni e il nucleo di esecuzione sul thread JS (`InvokeCallbackOnJsThread` su
+  `CallbackBaseData`), separando `Callback` da `ThreadSafeCallback` (`TSFN`, `nativeContext`,
   `drain`, `EnvClosingListener`).
   [call_fixed.h](./src/abi/call_fixed.h) implementa il percorso C++ diretto (Tier 1) su
   AArch64, x86-64 System V e Win64 per firme scalari esatte e aggregati ABI comuni
   fino a 64 byte. Usa `VisitScalarCType` da [c_types.h](./src/types/c_types.h) e legge
   i layout finalizzati forniti dall'addon, senza dipendere da `StructInfo`.
-- [addon.h](./src/addon.h) contiene lo stato per environment condiviso da
-  chiamate sincrone, asincrone e callback: `callback_epoch`, il budget di
+- [addon.h](./src/runtime/addon.h), [addon.cc](./src/runtime/addon.cc), [memory_ops.cc](./src/runtime/memory_ops.cc), [library.cc](./src/runtime/library.cc) e [module.cc](./src/runtime/module.cc) separano nel layer `src/runtime/` il ciclo di vita dell'addon e gli hook per environment dalle operazioni pure di memoria/stringhe e dal caricamento dei moduli dinamici. `CTypesAddon` mantiene per environment: `callback_epoch`, il budget di
   `CTypesAddon::ScopelessCallbacks` (2048 callback, gestito da `ScopelessCallbacks` e da `EnterScopelessCallbacks`/`LeaveScopelessCallbacks`), il pool nativo di snapshot da 8192 byte (`callback_snapshot_pool`,
-  `callback_snapshot_data`, `callback_snapshot_offset`), il convertitore e il
+  `callback_snapshot_data`, `callback_snapshot_offset`), la chiave internalizzata `"_buffer"` (`key_buffer`), i costruttori/metodi globali catturati all'avvio (`object_create`, `object_define_properties`, `shared_array_buffer_ctor`, `buffer_from`), il convertitore e il
   buffer scratch condiviso da 80 byte per gli extra `SimpleCData` in `FastEntry`
-  (`entry_extras_converter`, `entry_extras_scratch`), i listener di chiusura
+  (`entry_extras_converter`, `entry_extras_scratch`), i puntatori temporanei di clonazione sincrona `_cloneAtAddress` (`cloning_ffi_source`, `cloning_ffi_name`), il resolver pigro dei fallback `FastFuncPtr` (`funcptr_fallback_resolver`), i listener di chiusura
   dell'environment (`closing_listeners_` con potatura O(N) ammortizzata) e i
   risultati Buffer trattenuti dai callback (`callback_results_`).
-- [napi_fast.h](./src/runtime/napi_fast.h) isola tutti gli helper Node-API C del percorso
-  caldo (con verifica sistematica dello stato di ritorno), inclusi gli helper `noexcept` (`TryGetArityAndData`, `TryGetArguments`, `TryRawDouble`, `TryRawBigIntWord`, `RawInt32`, ecc.) usati dagli ingressi senza frame C++ EH, oltre a `IsArrayBufferDetached` e `CreateUint8Array` usati dal pool
+- [napi_fast.h](./src/runtime/napi_fast.h) isola tutti gli helper Node-API C (`NAPI_VERSION=10`) del percorso
+  caldo (con verifica sistematica dello stato di ritorno), inclusi gli helper `noexcept` (`TryGetArityAndData`, `TryGetArguments`, `TryRawDouble`, `TryRawBigIntWord`, `RawInt32`, ecc.) usati dagli ingressi senza frame C++ EH, `CallRefInScope` (invocazioni `FunctionReference` nello `HandleScope` attivo senza `EscapableHandleScope`), `TryBufferBytes`/`TypedArrayBytes` (estrazione single-call dei byte) e `IsArrayBufferDetached`/`CreateUint8Array` usati dal pool
   nativo degli snapshot nei callback.
 - [executor.cc](./src/call/executor.cc) possiede il thread, la coda FIFO e la TSFN
   di completamento di un `Executor`; esegue la `PreparedCall` costruita da
@@ -224,12 +249,17 @@ propagato, senza riprovare automaticamente gli altri candidati.
 
 Il wrapper verifica che il flag dell'addon non sia `false` (anche l'assenza del flag supera il test);
 non prova un'allocazione. `NODE_CTYPES_NO_EXTERNAL_BUFFERS=1` forza il ramo mirrored anche su Node.js.
+In modalità default (`externalBuffers !== false`), `isMirror`, `mirrorAddress`, `refresh`, `flush` e
+`syncDefinition` in [mirror.js](./lib/memory/mirror.js) restano live-binding ESM `export let` legati a
+funzioni no-op monomorfiche pure; solo quando il ramo mirror è attivo `enableMirrors()` li commuta una
+volta all'avvio alle implementazioni sincronizzate (e [check_modules.mjs](./tests/check_modules.mjs)
+vieta catture top-level per valore che congelerebbero il binding iniziale).
 Su Windows l'inizializzazione risolve subito le importazioni delay-load di `node.exe`
 (`__HrLoadAllImportsForDll` in `CTypesAddon`) e carica `kernel32.dll` (`initSystemLastError`)
 per legare `GetLastError`/`SetLastError`, evitando che la prima chiamata utente a
 `GetLastError()`/`WinError()` venga sovrascritta dal caricamento lazy.
 
-Fonti: [loader.js](./lib/native/loader.js) (`findNativeModule`), [bootstrap.js](./lib/bootstrap.js), [addon.cc](./src/addon.cc), [win-errors.js](./lib/platform/win-errors.js).
+Fonti: [loader.js](./lib/native/loader.js) (`findNativeModule`), [bootstrap.js](./lib/bootstrap.js), [mirror.js](./lib/memory/mirror.js), [addon.cc](./src/runtime/addon.cc), [win-errors.js](./lib/platform/win-errors.js).
 
 ## 3. Caricamento delle librerie e binding dei simboli
 
@@ -347,7 +377,7 @@ flowchart TD
   `cdll.LoadLibrary(...)` crea invece una nuova istanza.
 
 Fonti: [library.js](./lib/call/library.js), [lazy-loader.js](./lib/call/lazy-loader.js),
-[library.cc](./src/library.cc), [function.cc](./src/call/function.cc).
+[library.cc](./src/runtime/library.cc), [function.cc](./src/call/function.cc).
 
 ## 4. Prototipi CFUNCTYPE e paramflags
 
@@ -418,13 +448,24 @@ non richiedono input. Il flag 4 fornisce zero; `undefined` per nome usa il defau
 mentre `undefined` esplicito in posizione genera un errore.
 
 I puntatori a funzione creati da un indirizzo condividono gli accessor dei metadati
-su un prototipo; `restype` e `argtypes` sono getter in sola lettura. Un numero o
+su `FuncPtrPrototype` con uno stato simbolico unico (`FuncPtrState`); `restype` e `argtypes`
+sono getter in sola lettura. La factory prepara una volta sola una `FFIFunction` template e,
+ad ogni `prototype(address)`, ne clona il piano nativo tramite `_cloneAtAddress` (passando il
+puntatore sorgente su `CTypesAddon::cloning_ffi_source` senza allocare un `Napi::External` né
+riclassificare la firma). Per firme nullarie `() -> T` (incluso `void`) e unarie `(T) -> T`
+con invoker diretto disponibile, senza `scalar_as_buffer_` né cattura di `errno`/`GetLastError`,
+`_makeFastFuncPtr` ([fast_funcptr.cc](./src/call/fast/fast_funcptr.cc)) espone direttamente una
+callback Node-API `noexcept` (`FastFuncPtrNullary<T>` / `FastFuncPtrUnarySame<T>`) con stato
+nativo leggero `FastFuncPtrData` e materializzazione pigra del binding JS: il wrapper completo
+viene costruito solo al primo accesso a `errcheck`, `_ffi`, `callAsync`, `callOn` o a un
+argomento non primitivo (tramite `funcptr_fallback_resolver` e memorizzato in `d->js_fallback`
+tramite `_updateFastFuncPtr` per evitare ririsoluzioni successive). Un numero o
 BigInt che rappresenta un indirizzo non prova che il codice sia ancora caricato:
 l'indirizzo deve essere non nullo. Solo una `Library` nativa riconosciuta e collegata
 fornisce i controlli di caricamento e chiamata attiva; un prototipo da funzione JS
 trattiene invece il proprio callback.
 
-Fonti: [funcptr.js](./lib/call/funcptr.js) per i prototipi e i metodi COM,
+Fonti: [funcptr.js](./lib/call/funcptr.js) e [fast_funcptr.cc](./src/call/fast/fast_funcptr.cc) per i prototipi, i trampolini rapidi e i metodi COM,
 [paramflags.js](./lib/call/paramflags.js) per default, argomenti e output.
 
 ## 5. Conversione degli argomenti e owner temporanei
@@ -584,6 +625,13 @@ Alcuni percorsi specializzati trattano diversamente i temporanei:
   del ciclo: se modificato usa `createBuffer` e coercizione. L'ordine dei campi
   resta lo stesso, ma il writer standard legge il valore una volta; `createBuffer`
   lo legge per il test su `undefined` e di nuovo se lo passa a `set`;
+- per le chiamate sincrone con parametri `Structure`/`Union` (o `struct()`/`union()`) per valore,
+  parametri `byref()` / `POINTER(T)` / scalari `SimpleCData`, ritorni aggregati o `errcheck`,
+  `buildCtypesStructEntry` in [struct-call.js](./lib/call/plan/struct-call.js) compila e memorizza
+  in cache (LRU da 128 programmi) un wrapper JS monomorfico per la firma del binding: valida e
+  copia gli argomenti direttamente in buffer/slot preallocati del binding ed esegue la decodifica
+  del risultato senza allocazioni intermedie, ricadendo automaticamente sul percorso generale in
+  caso di rientranza (`busy`), `from_param` custom o argomenti che richiedono gestione owner estesa;
 - i wrapper di `callback()` e `threadSafeCallback()` hanno un marchio interno con
   il loro pointer costante: vengono trattenuti come owner e risolti senza leggere
   `_as_parameter_`, che resta comunque disponibile con lo stesso valore.
@@ -594,9 +642,9 @@ C dichiarata con ABI o tipi sbagliati.
 
 Fonti: [convert.js](./lib/call/arguments/convert.js) converte gli argomenti;
 [parameters.js](./lib/protocol/parameters.js) risolve `_as_parameter_`;
-[invocation.js](./lib/call/invocation.js) mantiene vivi gli owner durante la chiamata.
+[invocation.js](./lib/call/invocation.js), [fast-binders.js](./lib/call/plan/fast-binders.js) e [struct-call.js](./lib/call/plan/struct-call.js) specializzano i binding e mantengono vivi gli owner durante la chiamata.
 Per snapshot e scalari: [ownership.js](./lib/memory/ownership.js) e
-[scalar-protocol.js](./lib/cdata/scalar-protocol.js).
+[scalar-protocol.js](./lib/cdata/scalars/scalar-protocol.js).
 
 ## 6. Chiamata sincrona
 
@@ -662,12 +710,12 @@ usa normalmente `FastEntry`; altrimenti espone `callMethod`. Quando il risultato
 non è richiesto come buffer (`!scalar_as_buffer_`), `_makeEntry` può scegliere un
 ingresso specializzato al posto del generico `FastEntry`:
 
-- **Prototipi esatti `() → T` (`NullaryEntry<T>`) e `(T) → T` (`UnarySameEntry<T>`)**: con invoker
+- **Prototipi esatti `() → T` (`NullaryEntry<T>`) e `(T) → T` (`UnarySameEntry<T>` / `SelectUnarySameCall`)**: con invoker
   diretto disponibile, per `T` tra `void` (solo nullario), `bool`, `int8`, `uint8`, `int16`, `uint16`,
-  `int32`, `uint32`, `int64`, `uint64`, `float` e `double`. Ingressi `noexcept` senza frame C++ EH (con helper Node-API grezzi controllati in `napi_fast.h` e guardia SEH `__try/__except` inline su MSVC): con arità esatta,
-  senza defer, rientranza, cattura errori o `errcheck`, convertono l'eventuale valore (`bool` con
+  `int32`, `uint32`, `int64`, `uint64`, `float` e `double`. Ingressi `noexcept` senza frame C++ EH (con helper Node-API grezzi controllati in `napi_fast.h` e `RawFastCallGuard` + guardia SEH `__try/__except` inline su MSVC): con arità esatta,
+  senza defer, rientranza, cattura errori o `errcheck` nativo, convertono l'eventuale valore (`bool` con
   `TryRawBool` o conversione truthy per i non-oggetti; `number`, `bigint` o `boolean` per
-  gli altri) e chiamano il prototipo C esatto. Per `float` e `double` il risultato
+  gli altri) e chiamano il prototipo C esatto (`SelectUnarySameCall` espone lo stesso trampolino anche sul metodo `.call` quando la funzione è avvolta da un wrapper JS per `errcheck` o conversione del risultato). Per `float` e `double` il risultato
   è un `number` e un argomento `bigint` è arrotondato a `double` (su x86-64 System V
   la chiamata usa `R (*)(A..., ...)` per impostare `AL` e su Win64
   `R (*)(...)` con `ToWin64DualReg` per duplicare i registri nei casi
@@ -933,10 +981,10 @@ struct o ottenuti con `addressof()`.
 thread JavaScript durante la chiamata usano lo scope degli handle della
 chiamata esterna invece di aprirne uno ciascuno (sezione 13).
 
-Fonti: [function.cc](./src/call/function.cc), [call_fixed.h](./src/abi/call_fixed.h),
+Fonti: [function.cc](./src/call/function.cc), [fast_dispatch.cc](./src/call/fast/fast_dispatch.cc), [fast_scalars.cc](./src/call/fast/fast_scalars.cc), [fast_pointers.cc](./src/call/fast/fast_pointers.cc), [entry_prologue.h](./src/call/fast/entry_prologue.h), [scalar_raw.h](./src/marshal/scalar_raw.h), [call_fixed.h](./src/abi/call_fixed.h),
 [frame.h](./deps/aotffi/include/aotffi/frame.h), [call.h](./deps/aotffi/include/aotffi/call.h), [classify.cc](./deps/aotffi/src/classify.cc),
 [signature.h](./src/call/signature.h), [signature.cc](./src/call/signature.cc),
-[callback.cc](./src/callback/callback.cc), [addon.h](./src/addon.h).
+[callback.cc](./src/callback/callback.cc), [addon.h](./src/runtime/addon.h).
 
 ## 7. Argomenti senza firma completa e variadici
 
@@ -1064,13 +1112,13 @@ Questo meccanismo non sostituisce una firma esplicita corretta, soprattutto per
 chiamate variadiche e aggregati.
 
 Fonti: [convert.js](./lib/call/arguments/convert.js), `coerceVariadic`;
-[scalar-protocol.js](./lib/cdata/scalar-protocol.js), `scalarArgumentSnapshot`;
-[function_marshal.cc](./src/call/function_marshal.cc) e [function_fast.cc](./src/call/function_fast.cc) (`InferVariadic`, `TryExtraFrameCall`, `ConvertEntryExtras`);
+[scalar-protocol.js](./lib/cdata/scalars/scalar-protocol.js), `scalarArgumentSnapshot`;
+[function_marshal.cc](./src/call/function_marshal.cc), [fast_dispatch.cc](./src/call/fast/fast_dispatch.cc) e [fast_pointers.cc](./src/call/fast/fast_pointers.cc) (`InferVariadic`, `TryExtraFrameCall`, `ConvertEntryExtras`);
 [function.cc](./src/call/function.cc) (`AcquireExtraCall`) e [function_async.cc](./src/call/function_async.cc) (`CallAsyncArguments`);
 [signature.cc](./src/call/signature.cc), `PrepareExtraFFI` e `PrepareAsyncFFI`;
 [classify.cc](./deps/aotffi/src/classify.cc), `ClassifyCall` e `DirectFramePlan`;
 [call_platform.h](./src/abi/call_platform.h), `kVariadicExtras`;
-[function.h](./src/call/function.h) per i limiti e lo storage.
+[call_types.h](./src/call/call_types.h) e [function.h](./src/call/function.h) per i limiti e lo storage.
 
 ## 8. Chiamata asincrona
 
@@ -1407,7 +1455,7 @@ JS di creazione. La libreria C può anche invocare il callback da un altro threa
 
 Fonti: [executor.cc](./src/call/executor.cc) e [executor.h](./src/call/executor.h);
 [function.cc](./src/call/function.cc), `CallAsyncArguments`;
-[addon.cc](./src/addon.cc) registra ed esporta `Executor`;
+[addon.cc](./src/runtime/addon.cc) registra ed esporta `Executor`;
 [executor.js](./lib/call/executor.js) per il routing verso `CallAsyncArguments` e `Executor::Submit`.
 
 ## 9. Risultati, errcheck ed errori di sistema
@@ -1503,7 +1551,7 @@ Su Windows, nelle build MSVC (`_WIN32` e `_MSC_VER`: le prebuild pubblicate
 Studio), [foreign_fault.h](./src/runtime/foreign_fault.h) racchiude la sola chiamata
 alla funzione esterna in `__try`/`__except` (`InvokeForeign`, usato dai
 percorsi sincroni di [function.cc](./src/call/function.cc) e
-[function_fast.cc](./src/call/function_fast.cc) e da `PreparedCall::Run` in
+[fast_dispatch.cc](./src/call/fast/fast_dispatch.cc) — oltre ai blocchi SEH inline con `RawFastCallGuard` in [fast_scalars.cc](./src/call/fast/fast_scalars.cc), [fast_pointers.cc](./src/call/fast/fast_pointers.cc) e [fast_funcptr.cc](./src/call/fast/fast_funcptr.cc) — e da `PreparedCall::Run` in
 [function_async.cc](./src/call/function_async.cc), quindi anche da `callAsync()` e
 `callOn()`), come `_ctypes/callproc.c` di CPython: un access violation o
 un'altra eccezione strutturata diventa un `Error` JavaScript
@@ -1517,7 +1565,7 @@ senza eccezioni non esegue istruzioni in più oltre alla chiamata non inline a
 `kGuardsForeignCalls` è falso e la chiamata non è protetta, come in CPython su
 POSIX. Anche le copie e le letture di `string_at`, `wstring_at`, `memmove` e
 `memset` (chiamate FFI in CPython) passano per `InvokeForeign` in
-[addon.cc](./src/addon.cc) (`ReadCString`, `ReadWString`, `Memmove`,
+[memory_ops.cc](./src/runtime/memory_ops.cc) (`ReadCString`, `ReadWString`, `Memmove`,
 `Memset`: ricerca del NUL e copia in una destinazione allocata prima della
 barriera); il layer JS le usa anche per i Buffer, che possono essere viste
 esterne di memoria non valida. Gli altri accessi alla memoria fatti
@@ -1636,9 +1684,10 @@ La definizione JS conserva offset effettivi, posizione dei bit, allineamenti ed
 endianness.
 
 Fonti: [Structure.js](./lib/cdata/aggregates/Structure.js), [Union.js](./lib/cdata/aggregates/Union.js),
-[layout.js](./lib/cdata/aggregates/layout.js), [struct-factory.js](./lib/cdata/aggregates/struct-factory.js),
-[array.js](./lib/cdata/aggregates/array.js), [struct.cc](./src/types/struct.cc),
-[layout.cc](./src/types/layout.cc), [classify.cc](./deps/aotffi/src/classify.cc),
+[define-class.js](./lib/cdata/aggregates/define-class.js), [layout.js](./lib/cdata/aggregates/layout.js),
+[aggregate-factory.js](./lib/cdata/aggregates/aggregate-factory.js), [struct-factory.js](./lib/cdata/aggregates/struct-factory.js),
+[union-factory.js](./lib/cdata/aggregates/union-factory.js), [array.js](./lib/cdata/aggregates/array.js),
+[struct.cc](./src/types/struct.cc), [layout.cc](./src/types/layout.cc), [classify.cc](./deps/aotffi/src/classify.cc),
 [native-aggregate.js](./lib/call/native-aggregate.js) (descrittori nativi per
 valore dal layout JS), [brands.js](./lib/protocol/brands.js) (identità
 interna degli aggregati: factory degli argomenti, lettori dei risultati, getter
@@ -1674,8 +1723,12 @@ flowchart TD
 `POINTER(T)` restituisce una **classe chiamabile** (`typeof` `"function"`,
 `.name = LP_<T>`, `instanceof`, `from_param`, `POINTER()` senza argomenti lancia
 `TypeError`, `POINTER(null)` / `undefined` restituisce `c_void_p`), implementata
-tramite una classe `PointerInstance` e un unico handler `Proxy` condiviso per
-tipo (che inoltra `target` come receiver evitando doppi passaggi dalla trap).
+tramite una classe `PointerInstance` (con allocazione pigra dello slot `_pointerSlot`
+e calcolo differito dell'indirizzo `getBufferAddress` fino al primo uso effettivo,
+oltre a `_fromSlot` con offset senza `subarray()` anticipata) e un unico handler
+`Proxy` condiviso per tipo (con dispatch rapido su proprietà nominali `address`,
+`contents`, `_buffer`, `_pointerType`, `isNull`, `_objects`, indici scalari a
+singola cifra `0..9` e unwrap diretto `kExactPointerTarget` per il marshalling).
 `byref` e `pointer` non accettano un semplice indirizzo numerico. `byref`
 registra tipo, owner e offset: restituisce una sottovista se in intervallo,
 altrimenti un parametro con indirizzo calcolato. `pointer` trattiene lo storage:
@@ -1724,9 +1777,10 @@ dipende dal rientro di callback e dagli argomenti di memoria; al completamento
 del worker riguarda le viste trattenute. Non segue indirizzi numerici né
 puntatori incorporati in struct (sezioni 6 e 8).
 
-Fonti: [pointer-type.js](./lib/cdata/pointer-type.js), [ownership.js](./lib/memory/ownership.js),
-[field-access.js](./lib/cdata/aggregates/field-access.js), [operations.js](./lib/cdata/operations.js),
-[function.cc](./src/call/function.cc).
+Fonti: [pointer-type.js](./lib/cdata/pointers/pointer-type.js), [pointer-ops.js](./lib/cdata/pointers/pointer-ops.js),
+[pointer-field.js](./lib/cdata/pointers/pointer-field.js), [pointer-cache.js](./lib/cdata/pointers/pointer-cache.js),
+[ownership.js](./lib/memory/ownership.js), [field-access.js](./lib/cdata/aggregates/field-access.js),
+[operations.js](./lib/cdata/operations.js), [function.cc](./src/call/function.cc).
 
 ## 12. Memoria nativa diretta e mirrored
 
@@ -1795,7 +1849,7 @@ sincronizzando anche eventuali prefissi già decodificati prima di un
 `SyntaxError`.
 
 Fonti: [mirror.js](./lib/memory/mirror.js), [memoryview.js](./lib/cdata/memoryview.js),
-[operations.js](./lib/cdata/operations.js), [pointer-type.js](./lib/cdata/pointer-type.js),
+[operations.js](./lib/cdata/operations.js), [pointer-type.js](./lib/cdata/pointers/pointer-type.js),
 [index.js](./lib/index.js).
 
 ## 13. Callback sul thread di creazione
@@ -1905,18 +1959,19 @@ Fuori da quel percorso, dopo l'eventuale adattamento JS, si usa `JSToC`;
 Lo stesso contratto vale per i ritorni delle chiamate: il backend AOT (`AbiWord`) e
 gli invoker diretti (`StoreReturnValue` in [c_types.h](./src/types/c_types.h)) scrivono
 un intero più stretto della parola ABI esteso alla parola intera, e ogni
-lettore dello slot (`ReturnScalar`, i ritorni come Buffer di `ConvertReturn`,
-le entry rapide di [function_fast.cc](./src/call/function_fast.cc)) lo legge con
+lettore dello slot (`ReturnScalar` / `RawReturnScalar` in [scalar_raw.h](./src/marshal/scalar_raw.h), i ritorni come Buffer di `ConvertReturn`,
+le entry rapide di [fast_dispatch.cc](./src/call/fast/fast_dispatch.cc) e `src/call/fast/`) lo legge con
 `LoadReturnValue`, che carica la parola e la tronca: corretto anche in
 big-endian, dove il valore sta negli ultimi byte della parola.
 
 Conservare il callback finche C puo invocarlo, quindi annullare la registrazione
 nel codice C prima di `release()` o `Symbol.dispose`. La sola copia numerica di
-`pointer` non mantiene vivo il wrapper.
+`pointer` non mantiene vivo il wrapper (costruito tramite le classi `CallbackWrapper` /
+`ThreadSafeCallbackWrapper` in [callback.js](./lib/call/callback/callback.js)).
 
 Ogni callback prepara la propria `CallbackSignature` e acquisisce uno slot nella tabella statica `.text` di `aotffi` (`AllocateCallbackSlot` + `ActivateCallbackSlot` one-shot su `SlotHandle`).
-Gli argomenti struct/union per valore usano i descrittori di layout (con copia in scratch allineata quando lo slot del frame non soddisfa l'allineamento richiesto dal tipo);
-i ritorni aggregati non sono ammessi. Lo stub entra in `aotffi_cb_entry` e nel
+Gli argomenti struct/union per valore usano i descrittori di layout (con copia in scratch allineata quando lo slot del frame non soddisfa l'allineamento richiesto dal tipo).
+Per i valori di ritorno, `CFUNCTYPE` e `WINFUNCTYPE` rifiutano `restype` aggregati per parità CPython, mentre le API Node-specific (`callback()`, `threadSafeCallback()`, `lib.callback()`) ammettono ritorni `Structure`, `Union`, `struct()`/`union()` e `StructType` per valore su tutte e 5 le ABI a 64 bit (con retention degli owner puntatore tramite `retainCallbackResultBytes`), continuando a rifiutare `POINTER(T)`, `CFUNCTYPE` e array. Lo stub entra in `aotffi_cb_entry` e nel
 dispatch C++ comune (`aotffi_cb_dispatch`), che pinna `in_flight` e passa il controllo all'handler Node-API con le regole del thread.
 
 Per gli argomenti che richiedono byte, `snapshotAllocator(argTypes)` in
@@ -1925,12 +1980,11 @@ allo slot 7 del costruttore nativo (`Callback` / `ThreadSafeCallback`):
 
 - `undefined` se la firma contiene almeno un parametro classe `Structure`/`Union`
   (disabilita il pool per **tutta la firma**, usando `Napi::Buffer::Copy` in C++);
-- `allocSnapshot` (pool JS in [buffer.js](./lib/memory/buffer.js)) in modalità
-  mirror, oppure se la firma contiene sottoclassi scalari (`scalarResult`) o
-  oggetti descrittori nativi che non sono `struct()`/`union()` né `POINTER()`
-  (ad esempio un `StructType` nativo grezzo);
-- `true` negli altri casi (callback `struct()`/`union()` funzionali con external
-  buffer attivi), abilitando `use_native_snapshot_pool` in C++.
+- `allocSnapshot` (pool JS in [buffer.js](./lib/memory/buffer.js)) se la firma
+  contiene sottoclassi scalari (`scalarResult`) o oggetti descrittori nativi che
+  non sono `struct()`/`union()` né `POINTER()` (ad esempio un `StructType` nativo grezzo);
+- `true` negli altri casi (callback `struct()`/`union()` funzionali sia con external
+  buffer sia in modalità mirror, poiché gli snapshot per valore sono copie owned in `Uint8Array`), abilitando `use_native_snapshot_pool` in C++.
 
 Quando `use_native_snapshot_pool` è attivo, [CallbackArgToJS](./src/callback/callback.cc)
 taglia le porzioni direttamente in C++ dal pool `CTypesAddon::callback_snapshot_pool`
@@ -1942,7 +1996,7 @@ distaccato, alloca un nuovo `ArrayBuffer` da 8192 byte), copia i byte con
 `napi_fast::CreateUint8Array`, eliminando il round-trip C++ → JS verso
 `allocSnapshot`. Le copie trattenute sopravvivono a rotazione, rientro e rilascio
 del callback. Oltre 2048 byte, con allineamento superiore a 8, nei callback nativi
-grezzi o con allocatore custom si mantengono `allocator.Call` o `Napi::Buffer::Copy`.
+grezzi o con allocatore custom si mantengono `allocator.Call` (`CallRefInScope`) o `Napi::Buffer::Copy`.
 
 Il `.buffer` di una porzione espone tutto il pool da 8192 byte, inclusi gli
 altri snapshot: la separazione dai temporanei non protegge uno snapshot
@@ -1950,14 +2004,14 @@ passato esplicitamente a una chiamata C in corso. Il pool ruota a esaurimento;
 se il backing `ArrayBuffer` viene staccato dal codice utente (`transfer()`),
 la chiamata successiva alloca un nuovo pool.
 
-**Viste prototipali e adapter per i callback `struct()`/`union()`.**
+**Viste prototipali e adapter per i callback `struct()`/`union()` e `POINTER()`.**
 In [conversions.js](./lib/call/callback/conversions.js),
-`adaptCallbackFunction` specializza i casi a 1, 2 e 3 argomenti per firme con
-soli aggregati (senza scalari derivati, `VARIANT_BOOL` o `POINTER()`), evitando
-l'array rest `...args` e `Reflect.apply`. Per i tipi `struct()`/`union()`
-funzionali (`_isStructType === true`), fuori dalla modalità mirror `structView`
+`adaptCallbackFunction` specializza i casi a 0–3 argomenti per soli scalari e i
+casi a 1, 2 e 3 argomenti sia per firme con soli aggregati sia per firme con
+soli puntatori (`T.fromAddress(a)`), evitando l'array rest `...args` e `Reflect.apply`. Per i tipi `struct()`/`union()`
+funzionali (`_isStructType === true`), sia in modalità default sia in modalità mirror, `structView`
 usa [buildCallbackStructView](./lib/cdata/aggregates/wrap.js) invece di un
-`Proxy` per invocazione (in modalità mirror mantiene `new Proxy(buf, buildWrapper(...))`).
+`Proxy` per invocazione.
 `buildCallbackStructView(def)` genera e memorizza in cache una classe
 `StructCallbackView` con getter e setter sul prototipo:
 
@@ -1965,7 +2019,7 @@ usa [buildCallbackStructView](./lib/cdata/aggregates/wrap.js) invece di un
   puntatori, non swapped, non sottoclassi scalari) leggono direttamente i byte
   da `this[kStructBytes]` (shift per interi a 1/2/4 byte; `DataView` memorizzato
   in cache 1-entry per `ArrayBuffer` per `float`/`double`/`int64`/`uint64`),
-  senza materializzare un `Buffer`; le scritture usano `fieldWriters` o `def.set`
+  controllando il distacco e senza materializzare un `Buffer`; le scritture usano `fieldWriters` o `def.set`
   su `this._buffer`;
 - `get _buffer()` materializza e memorizza in cache un `Buffer` reale
   (`Buffer.from(b.buffer, b.byteOffset, b.byteLength)`) sugli stessi byte solo
@@ -1973,11 +2027,11 @@ usa [buildCallbackStructView](./lib/cdata/aggregates/wrap.js) invece di un
 - per i campi array, quando il campo copre l'intera struttura
   (`offset === 0 && size === def.size`) evita `subarray()`; per gli array
   numerici nativi fino a 64 elementi (non char, non puntatori, non swapped, non
-  sottoclassi scalari, fuori dal mirror) usa `arrType._wrapFast` in
+  sottoclassi scalari) usa `arrType._wrapFast` in
   [array.js](./lib/cdata/aggregates/array.js) (`FastArrayView`, classe senza
   `Proxy` con accessor prototipali `0..count-1` che leggono direttamente i byte
-  e scrivono tramite `elemWriter` mantenendo l'intera validazione CPython,
-  `_buffer` lazy, `_arrayType`, `length`/`byteLength` read-only,
+  e scrivono tramite `elemWriter` mantenendo l'intera validazione CPython e degli indici canonici,
+  `_buffer` lazy, `_arrayType`, `length` e `byteLength` dinamico read-only,
   `Symbol.iterator` e `elementMethods`). Due letture dello stesso campo array
   restituiscono comunque viste distinte sugli stessi byte; gli array di caratteri
   possono restituire valori stringa. Il percorso rapido per array verifica che
@@ -1989,11 +2043,11 @@ senza argomenti e poi copia i byte nello storage dell'istanza. Anche una vista
 creata dal costruttore osserva così il valore passato da C.
 
 Fonti: [callback.js](./lib/call/callback/callback.js), [conversions.js](./lib/call/callback/conversions.js),
-[callback.cc](./src/callback/callback.cc), [closure_binding.cc](./src/callback/closure_binding.cc),
+[callback_common.h](./src/callback/callback_common.h), [callback.cc](./src/callback/callback.cc), [closure_binding.cc](./src/callback/closure_binding.cc),
 [funcptr.js](./lib/call/funcptr.js), [buffer.js](./lib/memory/buffer.js),
 [wrap.js](./lib/cdata/aggregates/wrap.js), [array.js](./lib/cdata/aggregates/array.js),
-[addon.h](./src/addon.h) per `ScopelessCallbacks` e `callback_snapshot_pool`,
-[napi_fast.h](./src/runtime/napi_fast.h) per `IsArrayBufferDetached` e `CreateUint8Array`,
+[addon.h](./src/runtime/addon.h) per `ScopelessCallbacks` e `callback_snapshot_pool`,
+[napi_fast.h](./src/runtime/napi_fast.h) per `IsArrayBufferDetached`, `CreateUint8Array` e `CallRefInScope`,
 [shared.h](./src/runtime/shared.h) per `CurrentThreadId`, [types.cc](./src/types/types.cc) per `IntegerBitsFromNumber`.
 
 ## 14. Callback da thread esterni
@@ -2439,8 +2493,8 @@ o `_callback.release()` diretti; rimuove la registrazione **prima** del
 rilascio, perciò anche un tentativo rifiutato può sopprimere l'avviso.
 Il tracker non trattiene né rilascia la closure.
 
-Fonti: [library.js](./lib/call/library.js), [library.cc](./src/library.cc),
-[library.h](./src/library.h), [function.cc](./src/call/function.cc),
+Fonti: [library.js](./lib/call/library.js), [library.cc](./src/runtime/library.cc),
+[library.h](./src/runtime/library.h), [function.cc](./src/call/function.cc),
 [field-access.js](./lib/cdata/aggregates/field-access.js), [callback.cc](./src/callback/callback.cc),
 [tracker.js](./lib/call/callback/tracker.js), [ownership.js](./lib/memory/ownership.js),
 [funcptr.js](./lib/call/funcptr.js), [callback.js](./lib/call/callback/callback.js).
@@ -2454,9 +2508,9 @@ questo sottoinsieme.
 
 | Flussi                                           | Riscontro                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1-3: architettura, import e caricamento          | Verifica statica di `index.js`, [loader.js](./lib/native/loader.js), `Library.js`, `lazy-loader.js` e `library.cc`; [test_native_module_resolution.js](./tests/node_specific/test_native_module_resolution.js) verifica radice del pacchetto, `app.asar.unpacked` di Electron, assenza di fallback su `process.cwd()` e validazione di `NODE_CTYPES_NATIVE_PATH`                                                                                                                                                                                                                                                                                                                                       |
+| 1-3: architettura, import e caricamento          | Verifica statica dei grafi DAG ESM e C++20 tramite [check_modules.mjs](./tests/check_modules.mjs) (66 moduli, sottolivelli `cdata/*` e `call/*`, live-binding di `mirror.js`, 112 value export TypeScript) e [check_native_includes.mjs](./tests/check_native_includes.mjs) (45 file C++20, `#pragma once`, zero forward declarations, confinamento Node-API in `napi_fast.h`, isolamento `call/` ↔ `callback/` e sincronia versione `2.19.0` in `npm run test:types`); [test_native_module_resolution.js](./tests/node_specific/test_native_module_resolution.js) verifica radice del pacchetto, `app.asar.unpacked` di Electron, assenza di fallback su `process.cwd()` e validazione di `NODE_CTYPES_NATIVE_PATH` |
 | 3: lookup per attributo                          | [test_library_lookup.js](./tests/node_specific/test_library_lookup.js) e coppia [test_library_attributes.js](./tests/cpython_parity/calls/test_library_attributes.js)/[.py](./tests/cpython_parity/calls/test_library_attributes.py): identità dei wrapper, `AttributeError` all'accesso di simboli mancanti, `in`, `__getitem__`, probe di protocollo JS (`then`, `toJSON`), `_name`/`_handle`, `{ handle }`, `CDLL(null)`                                                                                                                                                                                                                                                                                     |
-| 4: prototipi, COM e paramflags                   | [test_api_pointer_functions.js](./tests/cpython_parity/calls/test_api_pointer_functions.js), [test_prototype_cache.js](./tests/cpython_parity/calls/test_prototype_cache.js), coppie [test_com_methods.js](./tests/cpython_parity/calls/test_com_methods.js)/[.py](./tests/cpython_parity/calls/test_com_methods.py) e [test_paramflags.js](./tests/cpython_parity/calls/test_paramflags.js)/[.py](./tests/cpython_parity/calls/test_paramflags.py), [test_native_call_extensions.js](./tests/node_specific/test_native_call_extensions.js)                                                                                                                                                                     |
+| 4: prototipi, COM e paramflags                   | [test_api_pointer_functions.js](./tests/cpython_parity/calls/test_api_pointer_functions.js), [test_prototype_cache.js](./tests/cpython_parity/calls/test_prototype_cache.js), coppie [test_com_methods.js](./tests/cpython_parity/calls/test_com_methods.js)/[.py](./tests/cpython_parity/calls/test_com_methods.py) e [test_paramflags.js](./tests/cpython_parity/calls/test_paramflags.js)/[.py](./tests/cpython_parity/calls/test_paramflags.py), [test_native_call_extensions.js](./tests/node_specific/test_native_call_extensions.js) (inclusi `_cloneAtAddress`, `FastFuncPtr` e caching del fallback dopo accesso a `_ffi` o `errcheck`)                                                                   |
 | 5: adattamenti, from_param e owner               | Coppie [test_as_parameter.py](./tests/cpython_parity/calls/test_as_parameter.py)/[.js](./tests/cpython_parity/calls/test_as_parameter.js), [test_from_param.py](./tests/cpython_parity/pointers/test_from_param.py)/[.js](./tests/cpython_parity/pointers/test_from_param.js), [test_parameter_conversions.py](./tests/cpython_parity/calls/test_parameter_conversions.py)/[.js](./tests/cpython_parity/calls/test_parameter_conversions.js), [adattatori Node](./tests/node_specific/test_as_parameter.js), [test_call_lifetime_runtime.js](./tests/node_specific/test_call_lifetime_runtime.js)                                                                                                               |
 | 5, 7: scalari, alias, endian e snapshot          | Coppie [test_scalar_marshalling.py](./tests/cpython_parity/calls/test_scalar_marshalling.py)/[.js](./tests/cpython_parity/calls/test_scalar_marshalling.js), [test_platform_aliases.py](./tests/cpython_parity/scalars/test_platform_aliases.py)/[.js](./tests/cpython_parity/scalars/test_platform_aliases.js), [test_byte_swapped_types.py](./tests/cpython_parity/scalars/test_byte_swapped_types.py)/[.js](./tests/cpython_parity/scalars/test_byte_swapped_types.js), [test_pointer_scalars.py](./tests/cpython_parity/scalars/test_pointer_scalars.py)/[.js](./tests/cpython_parity/scalars/test_pointer_scalars.js), [regressioni Node](./tests/node_specific/test_scalar_marshalling.js)                |
 | 6-7: sync, fallback e variadici                  | [test_call_fast_path_runtime.js](./tests/node_specific/test_call_fast_path_runtime.js) (puntatori `c_void_p` e `c_char_p`, `UnaryPointerCall` / `DirectPointerCall` con `BigInt`/`null`/`undefined`/viste e ritorni `CTYPES_STRING`, `readValue` nativo per `c_void_p`/`c_bool`, `Case 4` `c_char_p`, stringhe lunghe/corte e `long_string_hints_`, ingressi specializzati `FastEntry<bool>`, `CoreDirectEntry<AnyScalarReturn|StructReturn>`, `AllInt32Entry`, `ScalarFrameEntry`, `UnaryStringEntry`, `UnaryStructCall`, `_callExtra` (`ExtraPointerCall`), `TryExtraFrameCall` (`needs_typed_extras`) e `ConvertEntryExtras`), [test_native_call_extensions.js](./tests/node_specific/test_native_call_extensions.js); benchmark percorsi JS in [benchmark_js_paths.js](./tests/benchmarks/benchmark_js_paths.js), [ab_js_paths.js](./tests/benchmarks/ab_js_paths.js) ([test_benchmark_comparison.js](./tests/node_specific/test_benchmark_comparison.js)) e [benchmark_koffi.js](./tests/benchmarks/benchmark_koffi.js) |

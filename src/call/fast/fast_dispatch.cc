@@ -1,7 +1,7 @@
 #include <algorithm>
 
-#include "addon.h"
-#include "call/function_fast_helpers.h"
+#include "call/fast/entry_prologue.h"
+#include "runtime/addon.h"
 #include "types/array.h"
 
 namespace ctypes {
@@ -79,7 +79,10 @@ Napi::Value FFIFunction::MakeCheckedCall(const Napi::CallbackInfo& info) {
   // Senza stringhe temporanee il wrapper può applicare l'hook pubblico in JS,
   // evitando un secondo passaggio N-API e senza eseguire l'errcheck raw.
   if (simple_call_ && arg_types_.size() <= 3 && !has_string_args_) {
-    const auto entry = arg_types_.size() <= 2 ? &FastCall<2, true> : &FastCall<4, true>;
+    napi_callback entry = SelectUnarySameCall(true);
+    if (entry == nullptr) {
+      entry = arg_types_.size() <= 2 ? &FastCall<2, true> : &FastCall<4, true>;
+    }
     const auto direct = napi_fast::NewFunction(env, "call", entry, this);
     direct.DefineProperty(owner);
     call.DefineProperty(Napi::PropertyDescriptor::Value("direct", direct));
@@ -141,11 +144,12 @@ napi_value FFIFunction::FastCall(napi_env env, napi_callback_info info) {
     }
     if constexpr (PublicCheck) {
       return self->InvokeCall<Napi::CallbackInfo, false>(Napi::CallbackInfo(env, info), nullptr, typed);
+    } else {
+      if (typed.structs != nullptr) [[unlikely]] {
+        return self->StructExtrasCall(env, info, argv, argc, typed);
+      }
+      return self->CallFromInfo(Napi::CallbackInfo(env, info), typed);
     }
-    if (typed.structs != nullptr) [[unlikely]] {
-      return self->StructExtrasCall(env, info, argv, argc, typed);
-    }
-    return self->CallFromInfo(Napi::CallbackInfo(env, info), typed);
   });
 }
 
@@ -418,25 +422,36 @@ void FFIFunction::InstallFastCall(Napi::Env env) {
                                                                      : &FFIFunction::FastCall<kMaxSimpleArgs>;
   napi_callback aux_callback = nullptr;
   const char* aux_name = nullptr;
-  const napi_callback callback = SelectDirectCallEntry(default_callback, aux_callback, aux_name);
+  napi_callback callback = SelectDirectCallEntry(default_callback, aux_callback, aux_name);
+  if (callback == default_callback) {
+    if (const napi_callback unary = SelectUnarySameCall(false); unary != nullptr) {
+      callback = unary;
+    }
+  }
   Napi::Function fast_call = napi_fast::NewFunction(env, "call", callback, this);
   const napi_property_descriptor owner_prop = {"_ffiFunction", nullptr, nullptr,      nullptr,
                                                nullptr,        self,    napi_default, nullptr};
   napi_fast::DefineProperties(env, fast_call, std::span(&owner_prop, 1));
+  Napi::Function exposed_call = MakeNumericCall(env, fast_call);
+  if (exposed_call.IsEmpty()) {
+    exposed_call = fast_call;
+  } else {
+    napi_fast::DefineProperties(env, exposed_call, std::span(&owner_prop, 1));
+  }
   const Napi::Function set_typed = napi_fast::NewFunction(env, "_setTypedExtras", &FFIFunction::SetTypedExtras, this);
   const auto writable_cfg = static_cast<napi_property_attributes>(napi_writable | napi_configurable);
   if (aux_callback != nullptr) {
     Napi::Function aux_fn = napi_fast::NewFunction(env, aux_name, aux_callback, this);
     napi_fast::DefineProperties(env, aux_fn, std::span(&owner_prop, 1));
     const std::array<napi_property_descriptor, 3> self_props = {{
-      {"call", nullptr, nullptr, nullptr, nullptr, fast_call, writable_cfg, nullptr},
+      {"call", nullptr, nullptr, nullptr, nullptr, exposed_call, writable_cfg, nullptr},
       {"_setTypedExtras", nullptr, nullptr, nullptr, nullptr, set_typed, napi_default, nullptr},
       {aux_name, nullptr, nullptr, nullptr, nullptr, aux_fn, napi_default, nullptr},
     }};
     napi_fast::DefineProperties(env, self, self_props);
   } else {
     const std::array<napi_property_descriptor, 2> self_props = {{
-      {"call", nullptr, nullptr, nullptr, nullptr, fast_call, writable_cfg, nullptr},
+      {"call", nullptr, nullptr, nullptr, nullptr, exposed_call, writable_cfg, nullptr},
       {"_setTypedExtras", nullptr, nullptr, nullptr, nullptr, set_typed, napi_default, nullptr},
     }};
     napi_fast::DefineProperties(env, self, self_props);
@@ -636,7 +651,10 @@ CTYPES_NOINLINE bool FFIFunction::TryExtraFrameCall(Napi::Env env,
                                                     size_t expected_argc,
                                                     Napi::Value& result,
                                                     const Napi::Function* errcheck,
-                                                    TypedExtras typed) {
+                                                    TypedExtras typed,
+                                                    std::span<uint64_t, TypedExtras::kMaxPositions>* entry_snapshot,
+                                                    TypedExtras* out_typed,
+                                                    bool* out_convert_failed) {
   if (scalar_as_buffer_ || !IsDirectScalarReturn(return_type_)) {
     return false;
   }
@@ -691,6 +709,25 @@ CTYPES_NOINLINE bool FFIFunction::TryExtraFrameCall(Napi::Env env,
       }
     }
     return false;
+  }
+  if constexpr (Entry) {
+    if (typed.code == 0 && mru->needs_typed_extras && entry_snapshot != nullptr) {
+      if (entry_convert_skip_ != 0) {
+        return false;
+      }
+      const std::optional<TypedExtras> converted = ConvertEntryExtras(info, argc, expected_argc, *entry_snapshot);
+      if (!converted) {
+        if (out_convert_failed != nullptr) {
+          *out_convert_failed = true;
+        }
+        return false;
+      }
+      entry_convert_window_ = 0;
+      typed = *converted;
+      if (out_typed != nullptr) {
+        *out_typed = typed;
+      }
+    }
   }
   if (typed.code == 0 && !mru->needs_typed_extras) {
     for (size_t i = expected_argc; i < argc; i++) {
@@ -778,10 +815,15 @@ bool FFIFunction::SimpleCall(const Args& info,
   Napi::Env env = info.Env();
   const LibraryCallScope library_scope(library_, env);
   const size_t num_extra = argc - expected_argc;
+  std::array<uint64_t, TypedExtras::kMaxPositions> entry_snapshot;
+  bool entry_convert_failed = false;
   // La firma in cache di TryExtraFrameCall non ha strutture extra.
   if constexpr (!WithStructExtras && CheckExtraFrame) {
     if (num_extra != 0) {
-      if (TryExtraFrameCall<Args, HasErrcheck, Entry>(env, info, argc, expected_argc, result, errcheck, typed)) {
+      std::span<uint64_t, TypedExtras::kMaxPositions> snap_span(entry_snapshot);
+      if (TryExtraFrameCall<Args, HasErrcheck, Entry>(env, info, argc, expected_argc, result, errcheck, typed,
+                                                      Entry ? &snap_span : nullptr, Entry ? &typed : nullptr,
+                                                      Entry ? &entry_convert_failed : nullptr)) {
         return true;
       }
     }
@@ -790,7 +832,6 @@ bool FFIFunction::SimpleCall(const Args& info,
   // eseguire getter JS che richiamano questa stessa funzione in modo rientrante,
   // e senza il flag sovrascriverebbero inline_strings_ / scratch_.strings.
   const CountScope depth_scope(&call_depth_);
-  std::array<uint64_t, TypedExtras::kMaxPositions> entry_snapshot;
   alignas(16) std::array<uint64_t, kMaxSimpleArgs*(ARG_SLOT_SIZE / sizeof(uint64_t))> slots;
   std::array<void*, kMaxSimpleArgs> values;
   // Argomenti variadici (oltre argtypes): tipo dedotto dal valore, come Call().
@@ -908,6 +949,11 @@ bool FFIFunction::SimpleCall(const Args& info,
           if (typed.bits != nullptr) {
             return defer();
           }
+          if (entry_convert_failed) {
+            entry_convert_window_ = static_cast<uint16_t>(std::clamp(entry_convert_window_ * 2, 1, 1024));
+            entry_convert_skip_ = entry_convert_window_;
+            return defer();
+          }
           if (entry_convert_skip_ != 0) {
             entry_convert_skip_--;
             return defer();
@@ -921,8 +967,7 @@ bool FFIFunction::SimpleCall(const Args& info,
           entry_convert_window_ = 0;
           typed = *converted;
           // La firma in cache (MRU), ora che i tipi degli extra sono noti.
-          if (expected_argc == 0 &&
-              TryExtraFrameCall<Args, HasErrcheck>(env, info, argc, expected_argc, result, errcheck, typed)) {
+          if (TryExtraFrameCall<Args, HasErrcheck, Entry>(env, info, argc, expected_argc, result, errcheck, typed)) {
             return true;
           }
           const CType converted_type = typed.At(i - expected_argc, expected_argc);

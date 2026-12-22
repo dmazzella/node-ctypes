@@ -389,6 +389,259 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       }
     });
 
+    it("compiled numeric call handles integer/bool/packed layouts, __proto__, errcheck, cloning, and library close", function () {
+      const { Library, StructType, CType } = ctypes;
+      const raw = new Library(FIXTURE);
+      try {
+        const ints16 = new StructType()
+          .addField("flag", CType.BOOL)
+          .addField("i8", CType.INT8)
+          .addField("i16", CType.INT16)
+          .addField("u16", CType.UINT16)
+          .addField("u8", CType.UINT8)
+          .addField("i32", CType.INT32)
+          .addField("u32", CType.UINT32);
+        assert.strictEqual(ints16.getSize(), 16);
+        const echoInts = raw.func("fixture_bytes_16_echo", ints16, [ints16]);
+
+        const fastOut = echoInts.call({
+          flag: true,
+          i8: -128,
+          i16: -32768,
+          u16: 65535,
+          u8: 255,
+          i32: -2147483648,
+          u32: 4294967295,
+        });
+        assert.deepStrictEqual(fastOut, {
+          flag: true,
+          i8: -128,
+          i16: -32768,
+          u16: 65535,
+          u8: 255,
+          i32: -2147483648,
+          u32: 4294967295,
+        });
+
+        const wrappedOut = echoInts.call({
+          flag: NaN,
+          i8: 128,
+          i16: 32768,
+          u16: -1,
+          u8: -2,
+          i32: 2147483648,
+          u32: -1,
+        });
+        assert.deepStrictEqual(wrappedOut, {
+          flag: true,
+          i8: -128,
+          i16: -32768,
+          u16: 65535,
+          u8: 254,
+          i32: -2147483648,
+          u32: 4294967295,
+        });
+
+        const protoStruct = new StructType().addField("__proto__", CType.UINT32).addField("pad0", CType.UINT32).addField("pad1", CType.UINT32).addField("pad2", CType.UINT32);
+        const echoProto = raw.func("fixture_bytes_16_echo", protoStruct, [protoStruct]);
+        const protoOut = echoProto.call({ ["__proto__"]: 0xdeadbeef, pad0: 7, pad1: 8, pad2: 9 });
+        assert.strictEqual(Object.getPrototypeOf(protoOut), Object.prototype);
+        assert.deepStrictEqual(protoOut, protoStruct.read(protoStruct.create({ ["__proto__"]: 0xdeadbeef, pad0: 7, pad1: 8, pad2: 9 })._buffer));
+
+        assert.throws(() => echoInts.call({ i32: 1.5 }), /argument 1: TypeError/);
+        assert.throws(
+          () =>
+            echoInts.call({
+              get i32() {
+                throw "primitive_boom";
+              },
+            }),
+          (err) => err instanceof ArgumentError && err.cause === "primitive_boom" && /primitive_boom/.test(err.message),
+        );
+        assert.throws(
+          () =>
+            echoInts.call({
+              get i32() {
+                throw null;
+              },
+            }),
+          (err) => err instanceof ArgumentError && err.cause === null && /argument 1:/.test(err.message),
+        );
+        const symCause = Symbol("boom");
+        assert.throws(
+          () =>
+            echoInts.call({
+              get i32() {
+                throw symCause;
+              },
+            }),
+          (err) => err instanceof ArgumentError && err.cause === symCause && /Symbol\(boom\)/.test(err.message),
+        );
+        const poisonCause = {
+          get name() {
+            throw new Error("nested name error");
+          },
+          get message() {
+            throw new Error("nested message error");
+          },
+        };
+        assert.throws(
+          () =>
+            echoInts.call({
+              get i32() {
+                throw poisonCause;
+              },
+            }),
+          (err) => err instanceof ArgumentError && err.cause === poisonCause && /argument 1: TypeError:/.test(err.message),
+        );
+
+        // #pragma pack(1) unaligned fields + top-level narrow integer scalar args
+        const packed = new StructType()
+          .addField("a", CType.UINT8, { alignment: 1 })
+          .addField("b", CType.UINT32, { alignment: 1 })
+          .addField("c", CType.DOUBLE, { alignment: 1 })
+          .addField("d", CType.UINT16, { alignment: 1 });
+        assert.strictEqual(packed.getSize(), 15);
+        const packedMake = raw.func("fixture_packed_make", packed, [CType.UINT8, CType.UINT32, CType.DOUBLE, CType.UINT16]);
+        const packedSum = raw.func("fixture_packed_sum", CType.DOUBLE, [packed]);
+        assert.deepStrictEqual(packedMake.call(7, 100000, 3.25, 50000), { a: 7, b: 100000, c: 3.25, d: 50000 });
+        assert.deepStrictEqual(packedMake.call(-1, -2, 2n, -3), { a: 255, b: 4294967294, c: 2, d: 65533 });
+        assert.strictEqual(packedSum.call({ a: 3, b: 1000, c: 2.5, d: 400 }), 1405.5);
+
+        // Mid-call setErrcheck inside argument getter must persist after finally clears kInUse
+        const { echo } = rawNumericRecord(raw);
+        let errcheckCalls = 0;
+        const firstRes = echo.call({
+          get weight() {
+            echo.setErrcheck((res) => {
+              errcheckCalls++;
+              return { wrapped: res.weight };
+            });
+            return 5;
+          },
+          position: { first: 1, second: 2 },
+        });
+        assert.deepStrictEqual(firstRes, { weight: 5, position: { first: 1, second: 2 } });
+        assert.strictEqual(errcheckCalls, 0);
+        assert.deepStrictEqual(echo.call({ weight: 9, position: { first: 3, second: 4 } }), { wrapped: 9 });
+        assert.strictEqual(errcheckCalls, 1);
+        echo.setErrcheck(null);
+        assert.deepStrictEqual(echo.call({ weight: 11, position: { first: 3, second: 4 } }), { weight: 11, position: { first: 3, second: 4 } });
+        assert.strictEqual(errcheckCalls, 1);
+
+        // Mid-call _setTypedExtras inside argument getter preserves kHasPendingExtras and clears on next call
+        const midExtrasRes = echo.call({
+          get weight() {
+            echo._setTypedExtras(5, 1);
+            return 13;
+          },
+          position: { first: 2, second: 3 },
+        });
+        assert.deepStrictEqual(midExtrasRes, { weight: 13, position: { first: 2, second: 3 } });
+        assert.deepStrictEqual(echo.call({ weight: 15, position: { first: 4, second: 5 } }), { weight: 15, position: { first: 4, second: 5 } });
+        assert.deepStrictEqual(echo.call({ weight: 17, position: { first: 6, second: 7 } }), { weight: 17, position: { first: 6, second: 7 } });
+
+        // True C -> JS callback reentrancy while NumericCodecInvoke is active on the C stack
+        const { record } = rawNumericRecord(raw);
+        const setHook = raw.func("fixture_set_numeric_record_hook", CType.VOID, [CType.POINTER]);
+        const reenterRecord = raw.func("fixture_numeric_record_reenter", record, [record]);
+        let cbInvoked = false;
+        const hookCb = new ctypes.Callback(
+          () => {
+            cbInvoked = true;
+            assert.throws(() => raw.close(), /Cannot close the library while calls to its functions are in progress/);
+            const inner = reenterRecord.call({ weight: 42, position: { first: 100, second: 200 } });
+            assert.deepStrictEqual(inner, { weight: 42, position: { first: 100, second: 200 } });
+          },
+          CType.VOID,
+          [],
+        );
+        try {
+          setHook.call(hookCb.pointer);
+          const outerReenter = reenterRecord.call({ weight: 7, position: { first: 8, second: 9 } });
+          assert.strictEqual(cbInvoked, true);
+          assert.deepStrictEqual(outerReenter, { weight: 7, position: { first: 8, second: 9 } });
+        } finally {
+          setHook.call(null);
+          hookCb.release();
+        }
+
+        // use_errno swap-in and capture through NumericCodecInvoke
+        const errBox = new StructType().addField("code", CType.INT32);
+        const errnoSetStruct = raw.func("fixture_errno_struct_set", CType.VOID, [errBox], { use_errno: true });
+        const errnoGetStruct = raw.func("fixture_errno_struct_get", errBox, [], { use_errno: true });
+        ctypes.set_errno(19);
+        assert.deepStrictEqual(errnoGetStruct.call(), { code: 19 });
+        errnoSetStruct.call({ code: 37 });
+        assert.strictEqual(errnoSetStruct.getCapturedErrno(), 37);
+        assert.strictEqual(ctypes.get_errno(), 37);
+        assert.deepStrictEqual(errnoGetStruct.call(), { code: 37 });
+        ctypes.set_errno(0);
+
+        // _cloneAtAddress gets its own NumericCall buffer without aliasing
+        const cloned = echo._cloneAtAddress(echo.address);
+        const outer = echo.call({
+          weight: 3,
+          get position() {
+            assert.deepStrictEqual(cloned.call({ weight: 77, position: { first: 8, second: 9 } }), { weight: 77, position: { first: 8, second: 9 } });
+            return { first: 1, second: 2 };
+          },
+        });
+        assert.deepStrictEqual(outer, { weight: 3, position: { first: 1, second: 2 } });
+      } finally {
+        if (raw.loaded) raw.close();
+      }
+
+      // Library close: forbidden inside nested getters across sibling NumericCall bindings, and prevents getter evaluation once closed
+      const tempLib = new Library(FIXTURE);
+      const { record: tempRec, echo: tempEcho } = rawNumericRecord(tempLib);
+      const tempPair = new StructType().addField("first", CType.DOUBLE).addField("second", CType.DOUBLE);
+      const tempBlend = tempLib.func("fixture_record_blend", CType.DOUBLE, [CType.DOUBLE, tempRec, CType.DOUBLE, tempPair]);
+      const nestedCloseChecks = [];
+      const outerResult = tempEcho.call({
+        get weight() {
+          const blended = tempBlend.call(1, { weight: 2, position: { first: 3, second: 4 } }, 2, {
+            get first() {
+              assert.throws(() => tempLib.close(), /Cannot close the library while calls to its functions are in progress/);
+              nestedCloseChecks.push("inner");
+              return 5;
+            },
+            second: 6,
+          });
+          assert.strictEqual(blended, 55);
+          assert.throws(() => tempLib.close(), /Cannot close the library while calls to its functions are in progress/);
+          nestedCloseChecks.push("outer_after_inner");
+          return 9;
+        },
+        position: { first: 1, second: 2 },
+      });
+      assert.deepStrictEqual(nestedCloseChecks, ["inner", "outer_after_inner"]);
+      assert.deepStrictEqual(outerResult, { weight: 9, position: { first: 1, second: 2 } });
+      assert.throws(
+        () =>
+          tempEcho.call({
+            get weight() {
+              tempLib.close();
+              return 1;
+            },
+          }),
+        /Cannot close the library while calls to its functions are in progress/,
+      );
+      tempLib.close();
+      let getterRanAfterClose = false;
+      assert.throws(
+        () =>
+          tempEcho.call({
+            get weight() {
+              getterRanAfterClose = true;
+              return 1;
+            },
+          }),
+        /Library is closed/,
+      );
+      assert.strictEqual(getterRanAfterClose, false);
+    });
+
     for (const [name, bind] of [
       ["CDLL.func", (Point) => lib.func("fixture_point_sum", c_int32, [Point])],
       [
@@ -1216,6 +1469,140 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       const read = lib.func("fixture_fault_read", c_int32, [c_size_t]);
       await assert.rejects(read.callAsync(8), { message: "exception: access violation reading 0x0000000000000008" });
       assert.strictEqual(await lib.func("fixture_bool_byte", ctypes.c_bool, []).callAsync(), true);
+    });
+
+    it("guards ctypes-struct-call against mid-getter close(), SliceTarget custom keys, prototype pollution, read-only callback.pointer, and StructType own fields", function () {
+      // 1. Mid-getter lib.close() on CDLL.func(..., [struct()]) must fail while call is active
+      const tempLib = new CDLL(FIXTURE);
+      try {
+        const Point = ctypes.struct({ x: c_int32, y: c_int32 });
+        const sumPoint = tempLib.func("fixture_point_sum", c_int32, [Point]);
+        assert.throws(
+          () =>
+            sumPoint({
+              get x() {
+                tempLib.close();
+                return 1;
+              },
+              y: 2,
+            }),
+          /Cannot close|while calls|Library is closed/,
+        );
+        if (tempLib._lib.loaded) {
+          assert.strictEqual(sumPoint({ x: 10, y: 20 }), 30);
+        }
+      } finally {
+        tempLib.close();
+      }
+
+      // 2. SliceTarget custom properties/symbols on array.from_buffer and array(struct)[0]
+      const arr = ctypes.ARRAY(c_int32, 3).from_buffer(Buffer.alloc(12));
+      arr.tag = "hello";
+      assert.strictEqual(arr.tag, "hello");
+      assert.strictEqual("tag" in arr, true);
+      assert.strictEqual(delete arr.tag, true);
+      assert.strictEqual("tag" in arr, false);
+
+      const PairDef = ctypes.struct({ x: c_int32, y: c_int32 });
+      const elem = ctypes.ARRAY(PairDef, 2)()[0];
+      elem.extra = 42;
+      assert.strictEqual(elem.extra, 42);
+      assert.strictEqual("extra" in elem, true);
+      assert.strictEqual(delete elem.extra, true);
+      assert.strictEqual("extra" in elem, false);
+
+      // 3. Mid-getter Object.prototype pollution on struct().create()
+      const S = ctypes.struct({ x: c_int32, y: c_int32 });
+      try {
+        const s = S.create({
+          get x() {
+            Object.prototype.y = 42;
+            return 1;
+          },
+        });
+        assert.strictEqual(s.x, 1);
+        assert.strictEqual(s.y, 0);
+      } finally {
+        delete Object.prototype.y;
+      }
+
+      // 4. callback().pointer and threadSafeCallback().pointer are read-only while live
+      const cb = ctypes.callback((v) => v, c_int32, [c_int32]);
+      const ts = ctypes.threadSafeCallback((v) => v, c_int32, [c_int32]);
+      try {
+        assert.throws(() => {
+          cb.pointer = 0n;
+        }, TypeError);
+        assert.throws(() => {
+          ts.pointer = 0n;
+        }, TypeError);
+      } finally {
+        cb.release();
+        ts.release();
+      }
+
+      // 5. StructType.create() keeps own field accessors, Object constructor, and resists Object.prototype.value pollution
+      const rawType = new ctypes.StructType().addField("x", ctypes.CType.INT32).addField("y", ctypes.CType.INT32);
+      Object.prototype.value = 123;
+      try {
+        const rawInst = rawType.create({ x: 7, y: 9 });
+        assert.strictEqual(Object.hasOwn(rawInst, "x"), true);
+        assert.strictEqual(Object.hasOwn(rawInst, "y"), true);
+        assert.strictEqual(rawInst.constructor, Object);
+        assert.strictEqual(rawInst.x, 7);
+        assert.strictEqual(rawInst.y, 9);
+      } finally {
+        delete Object.prototype.value;
+      }
+
+      // 6. POINTER(T).fromBuffer captures address even on non-zero byteOffset detachable ArrayBuffer views
+      const ab = new ArrayBuffer(8);
+      const offsetBuf = Buffer.from(ab, 4, 4);
+      const pFromBuf = ctypes.POINTER(c_int32).fromBuffer(offsetBuf);
+      const addrBefore = pFromBuf.address;
+      ab.transfer();
+      assert.strictEqual(pFromBuf.address, addrBefore);
+
+      // 7. Array Proxy and FastArrayView treat only canonical integer keys as indices (no "" / "01" / "1.0" coercion)
+      const IntArr2 = ctypes.array(c_int32, 2);
+      const arrInst = IntArr2.create([10, 20]);
+      assert.strictEqual("01" in arrInst, false);
+      assert.strictEqual("1.0" in arrInst, false);
+      assert.strictEqual(Object.getOwnPropertyDescriptor(arrInst, "01"), undefined);
+      assert.strictEqual(arrInst[""], undefined);
+      assert.strictEqual(arrInst["01"], undefined);
+      arrInst[""] = 77;
+      arrInst["01"] = 88;
+      assert.strictEqual(arrInst[0], 10);
+      assert.strictEqual(arrInst[1], 20);
+      assert.strictEqual(arrInst[""], 77);
+      assert.strictEqual(arrInst["01"], 88);
+
+      // 8. union().toObject() stays synchronized with native memory in both external-buffer and mirror modes
+      const UMirror = ctypes.union({ i: c_int32, u: c_uint32 });
+      const backing = Buffer.alloc(8);
+      backing.writeInt32LE(1234, 0);
+      const backingAddr = ctypes.addressof(backing);
+      const uFromMirror = ctypes.defineUnion({ i: c_int32, u: c_uint32 }, { anonymousOrder: [] });
+      assert.deepStrictEqual(uFromMirror._anonymous_, []);
+      const uInst = uFromMirror.from_address(backingAddr);
+      const liveUnionObj = UMirror.toObject(uInst._buffer);
+      assert.strictEqual(liveUnionObj.i, 1234);
+      backing.writeInt32LE(5678, 0);
+      assert.strictEqual(liveUnionObj.i, 5678);
+      liveUnionObj.i = -42;
+      assert.strictEqual(backing.readInt32LE(0), -42);
+
+      // 9. FastFuncPtr reading ._ffi caches the resolved fallback without breaking subsequent primitive or CData calls
+      const doubleCb = ctypes.callback((v) => v * 2, c_int32, [c_int32]);
+      try {
+        const fnWithFfi = ctypes.CFUNCTYPE(c_int32, c_int32)(doubleCb.pointer);
+        void fnWithFfi._ffi;
+        assert.strictEqual(fnWithFfi(19), 38);
+        assert.strictEqual(fnWithFfi(new c_int32(23)), 46);
+      } finally {
+        doubleCb.release();
+      }
     });
 
     it("GetLastError() keeps the value of the previous call across garbage collections", { skip: process.platform !== "win32" && "Windows only" }, function () {

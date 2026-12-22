@@ -46,6 +46,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #endif
 
 #ifdef __APPLE__
@@ -100,12 +101,24 @@ template <TypeTaggedWrap T>
   return object.CheckTypeTag(&T::kTypeTag) ? Napi::ObjectWrap<T>::Unwrap(object) : nullptr;
 }
 
-// Id del thread corrente: std::this_thread::get_id() passa da una funzione del
-// runtime (MSVC: _Thrd_id), letta qui una volta per thread.
-[[nodiscard]] inline std::thread::id CurrentThreadId() noexcept {
-  static thread_local const std::thread::id id = std::this_thread::get_id();
-  return id;
+// Identificativo rapido del thread OS corrente (senza guardia TLS dinamica -fPIC).
+#ifdef _WIN32
+using FastThreadId = DWORD;
+[[nodiscard]] CTYPES_ALWAYS_INLINE FastThreadId CurrentThreadId() noexcept {
+  return ::GetCurrentThreadId();
 }
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool SameThreadId(FastThreadId a, FastThreadId b) noexcept {
+  return a == b;
+}
+#else
+using FastThreadId = pthread_t;
+[[nodiscard]] CTYPES_ALWAYS_INLINE FastThreadId CurrentThreadId() noexcept {
+  return ::pthread_self();
+}
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool SameThreadId(FastThreadId a, FastThreadId b) noexcept {
+  return ::pthread_equal(a, b) != 0;
+}
+#endif
 
 // Thread nativi in attesa del thread JavaScript (callback thread-safe invocati
 // da un altro thread, es. durante una chiamata su un Executor): un'attesa in

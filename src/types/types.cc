@@ -3,7 +3,7 @@
 #include <cerrno>
 #include <cstdlib>
 
-#include "addon.h"
+#include "runtime/addon.h"
 #include "runtime/napi_fast.h"
 
 namespace ctypes {

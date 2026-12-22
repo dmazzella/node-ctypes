@@ -52,6 +52,8 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   Napi::FunctionReference shared_array_buffer_ctor;
   Napi::FunctionReference buffer_ctor;
   Napi::FunctionReference buffer_from;
+  Napi::FunctionReference object_create;
+  Napi::FunctionReference object_define_properties;
   // Chiave internalizzata "_buffer" per accessi frequenti in MarshalStructArg e StructType.
   Napi::Reference<Napi::Value> key_buffer;
 
@@ -143,6 +145,7 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   Napi::FunctionReference numeric_record_factory;
   Napi::FunctionReference aggregate_callback_factory;
   Napi::FunctionReference record_aggregate_write;
+  Napi::FunctionReference funcptr_fallback_resolver;
 
   // Thread JS: registra un oggetto da avvisare alla chiusura dell'environment
   // (subito, se è già iniziata).
@@ -215,6 +218,7 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   Napi::Value SetNumericRecordFactory(const Napi::CallbackInfo& info);
   Napi::Value SetAggregateOwnershipHooks(const Napi::CallbackInfo& info);
   Napi::Value SetEntryExtrasConverter(const Napi::CallbackInfo& info);
+  Napi::Value SetFuncPtrFallbackResolver(const Napi::CallbackInfo& info);
   // checkArgument(index, type, value): FFIFunction::CheckArgument.
   Napi::Value CheckArgument(const Napi::CallbackInfo& info);
   Napi::Value GetCallbackPoolStats(const Napi::CallbackInfo& info);

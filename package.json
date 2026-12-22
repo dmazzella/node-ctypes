@@ -1,6 +1,6 @@
 {
   "name": "node-ctypes",
-  "version": "2.18.4",
+  "version": "2.19.0",
   "description": "Python ctypes-like FFI for Node.js",
   "author": "Damiano Mazzella",
   "license": "MIT",
@@ -35,7 +35,7 @@
     "format:js": "npx prettier --write \"lib/**/*.js\"",
     "format:check": "node scripts/format-native.mjs --check && npx prettier --check \"lib/**/*.js\"",
     "test:aotffi": "cmake -S deps/aotffi -B build-aotffi && cmake --build build-aotffi --config Release && ctest --test-dir build-aotffi -C Release --output-on-failure",
-    "test:types": "tsc -p tests/types/tsconfig.json && node tests/check_modules.mjs",
+    "test:types": "tsc -p tests/types/tsconfig.json && node tests/check_modules.mjs && node tests/check_native_includes.mjs",
     "bench:koffi": "node tests/benchmarks/benchmark_koffi.js",
     "bench:ffi": "node --experimental-ffi tests/benchmarks/benchmark_node_ffi.js",
     "bench:charts": "node tests/benchmarks/charts.js",

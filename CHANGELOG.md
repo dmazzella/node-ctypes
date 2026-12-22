@@ -5,6 +5,87 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.19.0] - 2026-12-22
+
+Full-codebase FFI hot-path acceleration across JavaScript and C++20/Node-API v10,
+standalone `CFUNCTYPE(addr)` native fast trampolines, modular internal
+architecture reorganization with static C++20/ESM DAG guardrails, and
+multi-resolution terminal raytracer demo enhancements.
+
+### Added
+
+- **Multi-width terminal raytracer presets and native pixel pipeline**
+  ([`examples/cross-platform/raytracer/demo_raytracer.js`](./examples/cross-platform/raytracer/demo_raytracer.js),
+  [`examples/cross-platform/raytracer/README.md`](./examples/cross-platform/raytracer/README.md)):
+  support selectable rendering presets (`1`–`6`, up to `960x540`, plus custom
+  `--width`/`--height`) with dynamic terminal scaling.
+- **Static C++20 include-DAG, Node-API confinement, and ESM sub-layer CI checks**
+  ([`tests/check_native_includes.mjs`](./tests/check_native_includes.mjs),
+  [`tests/check_modules.mjs`](./tests/check_modules.mjs)): verify `#pragma once`,
+  zero forward declarations, `src/runtime/napi_fast.h` Node-API confinement,
+  acyclic C++20 header/source layering, `src/version.h` ↔ `package.json` version
+  lockstep, and fine-grained `lib/cdata/*` & `lib/call/*` sub-layer boundaries
+  in `npm run test:types`.
+
+### Performance
+
+- **Compiled `Structure` / `Union` / `byref` / `POINTER` synchronous call entry**
+  ([`lib/call/plan/struct-call.js`](./lib/call/plan/struct-call.js),
+  [`lib/call/invocation.js`](./lib/call/invocation.js),
+  [`lib/cdata/aggregates/Structure.js`](./lib/cdata/aggregates/Structure.js),
+  [`lib/cdata/aggregates/struct-factory.js`](./lib/cdata/aggregates/struct-factory.js)):
+  compile monomorphic JS call wrappers for `ctypes.Structure` / `Union`
+  by-value arguments, `byref()` out-parameters, and aggregate return codecs
+  (**2.40×** on `call_byref_outparam`, **1.57×** on `call_aggregate_hfa_arg`,
+  **1.44×** on `call_aggregate_point_result`, **1.27×** on
+  `call_scalar_i32_cdata`, and **1.23×** on `call_errcheck_sync`).
+- **Zero-Proxy fast paths for `POINTER(T)` instantiation, `.contents`, field
+  reads, and pointer return values**
+  ([`lib/cdata/pointers/pointer-type.js`](./lib/cdata/pointers/pointer-type.js),
+  [`lib/cdata/pointers/pointer-ops.js`](./lib/cdata/pointers/pointer-ops.js),
+  [`lib/cdata/pointers/pointer-field.js`](./lib/cdata/pointers/pointer-field.js),
+  [`lib/call/results.js`](./lib/call/results.js),
+  [`lib/call/callback/conversions.js`](./lib/call/callback/conversions.js)):
+  streamline `pointer()`, `fromAddress()`, `.contents`, `.address`, and struct
+  pointer/array field accessors (**3.20×** on `pointer_contents_read`, **2.85×**
+  on `pointer_fromAddress`, **2.58×** on `pointer_of_instance`, **2.28×** on
+  `call_ptr_restype`, **2.16×** on `pointer_field_read`, **1.76×** on
+  `structure_array_field_read`, **1.58×** on `callback_pointer_arg`, and
+  **1.52×** on `pointer_address_read`).
+- **Native `CFUNCTYPE(addr)` fast trampolines and direct `T(T)` scalar calls**
+  ([`src/call/fast/fast_funcptr.cc`](./src/call/fast/fast_funcptr.cc),
+  [`src/call/fast/fast_scalars.cc`](./src/call/fast/fast_scalars.cc),
+  [`lib/call/funcptr.js`](./lib/call/funcptr.js)): bind eligible nullary and
+  `T(T)` function-pointer instances directly to lightweight native N-API
+  callbacks with lazy JS fallback materialization (**2.79×** on
+  `funcptr_instantiate`) and expose direct `SelectUnarySameCall` trampolines for
+  wrapped `T(T)` functions.
+- **Startup-bound no-op mirror strategy and cached `StructType` / callback
+  descriptors** ([`lib/memory/mirror.js`](./lib/memory/mirror.js),
+  [`lib/call/callback/callback.js`](./lib/call/callback/callback.js),
+  [`src/types/struct.cc`](./src/types/struct.cc),
+  [`src/runtime/napi_fast.h`](./src/runtime/napi_fast.h)): bind mirror sync
+  exports to pure no-ops when external buffers are permitted, cache null-proto
+  `StructType.create()` property descriptors with startup-captured
+  `Object.create`/`Object.defineProperties`, and replace per-callback
+  `Object.defineProperties` allocations with class-based `CallbackWrapper` /
+  `ThreadSafeCallbackWrapper` instances.
+
+### Changed
+
+- **Modular internal C++20 and ESM directory layout (no public API changes)**
+  ([`src/runtime/`](./src/runtime), [`src/marshal/`](./src/marshal),
+  [`src/call/fast/`](./src/call/fast), [`lib/cdata/scalars/`](./lib/cdata/scalars),
+  [`lib/cdata/pointers/`](./lib/cdata/pointers),
+  [`lib/cdata/aggregates/`](./lib/cdata/aggregates),
+  [`lib/call/plan/`](./lib/call/plan)): split `addon.cc` into
+  `runtime/addon.cc` and `runtime/memory_ops.cc`, extract shared raw scalar
+  marshalling into `src/marshal/scalar_raw.h` and `src/callback/callback_common.h`,
+  decouple fast N-API trampolines under `src/call/fast/`, factor shared
+  `struct()`/`union()` layout promotion into `aggregate-factory.js`, and split
+  `pointer-cache.js` and `fast-binders.js` into focused modules while keeping
+  all 112 public exports and TypeScript declarations 100% unchanged.
+
 ## [2.18.4] - 2026-12-21
 
 Node-API v10 hot-path optimizations, mirror-mode callback snapshot acceleration,

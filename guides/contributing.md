@@ -48,12 +48,17 @@ lifetimes, and `lib/cdata` implements the typed values and aggregate layouts.
 `lib/call` handles arguments, results, callbacks and executors. In particular,
 [aggregate-bytes.js](../lib/cdata/aggregates/aggregate-bytes.js) depends on neither
 the field-access module nor its proxy wrapper. `npm run test:types` also verifies
-the direction of static imports, absence of cycles and the value exports of the
-TypeScript declarations (interfaces are not runtime exports).
+the direction of static and dynamic imports (including `lib/cdata/*` and
+`lib/call/*` sub-layers and live-binding invariants in `lib/memory/mirror.js`),
+absence of cycles, the value exports of the TypeScript declarations (interfaces
+are not runtime exports), and the C++20 header/source include DAG and Node-API
+confinement (`tests/check_native_includes.mjs`).
 
-The native folders separate ABI call plans, types, synchronous/asynchronous calls,
-callbacks and runtime support. The hot entries remain in the same translation
-unit; callback delivery and Executor keep their existing separate TSFNs.
+The native folders (`src/runtime`, `src/abi`, `src/types`, `src/marshal`,
+`src/call` with `src/call/fast`, and `src/callback`, plus root `src/version.h`)
+separate ABI call plans, types, shared scalar marshalling, synchronous/asynchronous
+calls, fast Node-API trampolines, callbacks and runtime support. Callback
+delivery and Executor keep their existing separate TSFNs.
 
 ## Native FFI backend and direct C++ invokers
 
@@ -100,7 +105,7 @@ when another call reenters an adapter. For the reverse direction, change
 C arguments to the JS callback and converts its return value back to C.
 
 For a new scalar representation, start in
-[scalar-protocol.js](../lib/cdata/scalar-protocol.js): reading an argument and
+[scalar-protocol.js](../lib/cdata/scalars/scalar-protocol.js): reading an argument and
 constructing a view of C-owned bytes must not invoke application constructors.
 For `_as_parameter_` chains, change [parameters.js](../lib/protocol/parameters.js);
 it retains intermediate objects while a getter can reenter a call.
@@ -172,14 +177,16 @@ conversion, buffer ownership, error state and callback delivery stay in the addo
 | [call_fixed.h](../src/abi/call_fixed.h) | Fixed C++ invokers for exact signatures and common aggregates |
 | [signature.cc](../src/call/signature.cc)                                                                | Build plan inputs from finalized binding types, cache variadic signatures and retain async metadata        |
 | [closure_binding.cc](../src/callback/closure_binding.cc) | Connect an AOT callback slot to `Callback` or `ThreadSafeCallback` |
-| [function.cc](../src/call/function.cc), [function.h](../src/call/function.h)                                 | `FFIFunction` lifecycle, call preparation, error state and general synchronous calls        |
+| [addon.h](../src/runtime/addon.h), [addon.cc](../src/runtime/addon.cc), [memory_ops.cc](../src/runtime/memory_ops.cc), [library.cc](../src/runtime/library.cc) | Per-environment addon lifecycle/hooks, pure memory/string helpers and dynamic library loading |
+| [scalar_raw.h](../src/marshal/scalar_raw.h) | Shared raw scalar marshalling, `GuardNapiCall` / `RaiseForeignFault` and `ReturnScalar` / `RawReturnScalar` |
+| [call_types.h](../src/call/call_types.h), [function.cc](../src/call/function.cc), [function.h](../src/call/function.h) | `FFIFunction` value types, lifecycle, call preparation, error state and general synchronous calls |
 | [function_marshal.cc](../src/call/function_marshal.cc), [function_marshal.h](../src/call/function_marshal.h) | Scalar, pointer, string, aggregate and variadic marshalling helpers and return conversion   |
-| [function_fast.cc](../src/call/function_fast.cc) | Node-API call dispatch, `FastCall`/`FastEntry`, `SimpleCall`, and fallback paths |
-| [function_fast_scalars.cc](../src/call/function_fast_scalars.cc) | Specialized fast entries for scalar prototypes and direct register frames |
-| [function_fast_pointers.cc](../src/call/function_fast_pointers.cc) | Specialized fast entries for pointers, strings, unary structs, and inferred extras |
-| [function_fast_helpers.h](../src/call/function_fast_helpers.h) | Shared inline helpers for the fast-path translation units |
+| [fast_dispatch.cc](../src/call/fast/fast_dispatch.cc) | Node-API call dispatch, `FastCall`/`FastEntry`, `SimpleCall`, and fallback paths |
+| [fast_scalars.cc](../src/call/fast/fast_scalars.cc) | Specialized fast entries for scalar prototypes (`NullaryEntry`, `UnarySameEntry`/`SelectUnarySameCall`, `CoreDirectEntry`, `ScalarFrameEntry`) |
+| [fast_pointers.cc](../src/call/fast/fast_pointers.cc), [fast_funcptr.cc](../src/call/fast/fast_funcptr.cc) | Specialized fast entries for pointers, strings, unary structs, inferred extras and `CFUNCTYPE(addr)` trampolines |
+| [entry_prologue.h](../src/call/fast/entry_prologue.h) | Shared inline helpers, `DispatchArithmeticCType` and SEH-safe `RawFastCallGuard` for fast-path translation units |
 | [function_async.cc](../src/call/function_async.cc)                                                      | `PreparedCall` (inline SBO up to 8 args / 64 B return), `CallWorker` and `callOn` dispatch  |
-| [callback.cc](../src/callback/callback.cc), [callback.h](../src/callback/callback.h)                                 | Shared callback JS-thread execution, snapshot pool and main-thread `Callback`               |
+| [callback_common.h](../src/callback/callback_common.h), [callback.cc](../src/callback/callback.cc), [callback.h](../src/callback/callback.h) | Shared callback teardown/accessors, JS-thread execution, snapshot pool and main-thread `Callback` |
 | [callback_threadsafe.cc](../src/callback/callback_threadsafe.cc)                                            | `ThreadSafeCallback`, TSFN delivery, `nativeContext` hooks and `drain()`                    |
 
 The callback state owns its `aotffi::SlotHandle` directly. Both synchronous
@@ -188,8 +195,8 @@ the calling thread immediately after the native call.
 The public layouts retain their physical size/alignment without any external FFI
 descriptor cache in `layout.h`.
 Callback snapshot pooling (a native C++ 8 KB `ArrayBuffer` pool for functional
-`struct()`/`union()` callbacks, with `allocSnapshot` and `Buffer::Copy`
-retained for derived scalars, mirror mode, class aggregates, over-aligned
+`struct()`/`union()` callbacks in both default and mirror modes, with `allocSnapshot` and `Buffer::Copy`
+retained for derived scalars, class aggregates, over-aligned
 layouts and raw callbacks) and prototype-backed struct/array views remain
 non-recycling: retained views have independent bytes and identity, and custom
 getters, CPython write validation, mirrored synchronization and Node-API

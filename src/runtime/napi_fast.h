@@ -491,6 +491,16 @@ inline void DefineOwnDataProperty(Napi::Env env,
   return napi_get_cb_info(env, info, &argc, nullptr, nullptr, &data) == napi_ok;
 }
 
+[[nodiscard]] inline napi_value RawReceiverOrUndefined(napi_env env, napi_callback_info info) noexcept {
+  size_t argc = 0;
+  napi_value receiver = nullptr;
+  if (napi_get_cb_info(env, info, &argc, nullptr, &receiver, nullptr) == napi_ok && receiver != nullptr) [[likely]] {
+    return receiver;
+  }
+  napi_value undef = nullptr;
+  return napi_get_undefined(env, &undef) == napi_ok ? undef : nullptr;
+}
+
 [[nodiscard]] inline bool TryGetArguments(napi_env env,
                                           napi_callback_info info,
                                           std::span<napi_value> argv,

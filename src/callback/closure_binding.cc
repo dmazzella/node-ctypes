@@ -67,6 +67,21 @@ bool CallbackBaseData::ActivateClosure(aotffi::CallbackHandler handler,
                                        .on_error = is_thread_safe ? OnCallbackErrorThreadSafe : OnCallbackErrorSync});
 }
 
+bool CallbackBaseData::ActivateClosureSlot(aotffi::SlotHandle& external_slot,
+                                           aotffi::CallbackHandler handler,
+                                           void* context,
+                                           std::shared_ptr<void> strong_owner) {
+  const bool is_thread_safe = (handler == &ThreadSafeClosureHandler);
+  return aotffi::ActivateCallbackSlot(external_slot,
+                                      {.sig = std::move(signature_),
+                                       .handler = handler,
+                                       .context = context,
+                                       .strong_owner = std::move(strong_owner),
+                                       .weak_owner = {},
+                                       .require_weak_lock = false,
+                                       .on_error = is_thread_safe ? OnCallbackErrorThreadSafe : OnCallbackErrorSync});
+}
+
 void OrdinaryClosureHandler(void* ret, void** args, void* user_data) {
   DispatchCallback(static_cast<CallbackData*>(user_data), ret, args);
 }

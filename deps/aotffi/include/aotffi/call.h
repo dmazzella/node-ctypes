@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <span>
@@ -132,6 +133,8 @@ inline void ExtractReturnValue(const ReturnPlacement& ret_op,
       std::memcpy(ret, frame.ret_fp[0], ret_op.size);
       return;
     case ReturnKind::kSmallStructGp:
+      std::memcpy(ret, frame.ret_gp, ret_op.size);
+      return;
     case ReturnKind::kSysvMixed:
     case ReturnKind::kAArch64Hfa:
       detail::ExtractCompositeReturnValue(ret_op, frame, ret);
@@ -247,6 +250,9 @@ inline void PopulateCallFrame(const CallSignature& sig,
   }
 }
 
+inline constexpr size_t kSmallInlineCallScratchBytes = 128;
+inline constexpr size_t kInlineCallScratchBytes = 1024;
+
 namespace detail {
 
 [[nodiscard]] inline size_t CallScratchSize(const CallSignature& sig, const void* ret) noexcept {
@@ -282,6 +288,28 @@ inline void CallWithScratch(const CallSignature& sig,
   ExtractReturnValue(sig.ret, frame, ret, sig.abi);
 }
 
+inline void CallWithoutScratch(const CallSignature& sig, CallFrame& frame, void* fn, void* ret, void** args) noexcept {
+  if (sig.ret.IsIndirect()) {
+    if (sig.ret.kind == ReturnKind::kSretGp0) {
+      frame.gp[0] = reinterpret_cast<uint64_t>(ret);
+    } else {
+      frame.indirect_ret = reinterpret_cast<uint64_t>(ret);
+    }
+  }
+  PopulateCallFrame(sig, frame, args, nullptr, nullptr, 0);
+  aotffi_call(&frame, fn);
+  ExtractReturnValue(sig.ret, frame, ret, sig.abi);
+}
+
+AOTFFI_NOINLINE inline void ExecuteCallInlineScratch(const CallSignature& sig,
+                                                     CallFrame& frame,
+                                                     void* fn,
+                                                     void* ret,
+                                                     void** args) {
+  alignas(16) std::array<uint8_t, kInlineCallScratchBytes> inline_scratch;
+  CallWithScratch(sig, frame, fn, ret, args, inline_scratch);
+}
+
 }  // namespace detail
 
 AOTFFI_NOINLINE inline void ExecuteCallLargeScratch(const CallSignature& sig,
@@ -301,8 +329,6 @@ AOTFFI_NOINLINE inline void ExecuteCallLargeScratch(const CallSignature& sig,
   detail::CallWithScratch(sig, frame, fn, ret, args, {scratch_base, total_scratch});
   errors.Capture();
 }
-
-inline constexpr size_t kInlineCallScratchBytes = 1024;
 
 struct CallScratchRequirement {
   size_t bytes = 0;
@@ -341,13 +367,20 @@ inline void ExecuteCall(const CallSignature& sig, void* fn, void* ret, void** ar
   }
 
   const size_t total_scratch = detail::CallScratchSize(sig, ret);
+  if (total_scratch == 0) [[likely]] {
+    detail::CallWithoutScratch(sig, frame, fn, ret, args);
+    return;
+  }
+  if (total_scratch <= kSmallInlineCallScratchBytes) [[likely]] {
+    alignas(16) std::array<uint8_t, kSmallInlineCallScratchBytes> small_scratch;
+    detail::CallWithScratch(sig, frame, fn, ret, args, small_scratch);
+    return;
+  }
   if (total_scratch > kInlineCallScratchBytes) [[unlikely]] {
     ExecuteCallLargeScratch(sig, frame, fn, ret, args);
     return;
   }
-
-  alignas(16) uint8_t inline_scratch[kInlineCallScratchBytes];
-  detail::CallWithScratch(sig, frame, fn, ret, args, inline_scratch);
+  detail::ExecuteCallInlineScratch(sig, frame, fn, ret, args);
 }
 
 // Caller-supplied scratch overload for large/over-aligned calls (> kInlineCallScratchBytes).

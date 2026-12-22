@@ -1172,6 +1172,21 @@ FIXTURE_API struct FixtureNumericRecord fixture_numeric_record_echo(struct Fixtu
   return value;
 }
 
+static FIXTURE_THREAD_LOCAL void (*fixture_numeric_record_hook)(void);
+
+FIXTURE_API void fixture_set_numeric_record_hook(void (*hook)(void)) {
+  fixture_numeric_record_hook = hook;
+}
+
+FIXTURE_API struct FixtureNumericRecord fixture_numeric_record_reenter(struct FixtureNumericRecord value) {
+  void (*hook)(void) = fixture_numeric_record_hook;
+  fixture_numeric_record_hook = NULL;
+  if (hook != NULL) {
+    hook();
+  }
+  return value;
+}
+
 FIXTURE_API double fixture_record_blend(double bias,
                                         struct FixtureNumericRecord left,
                                         double scale,
@@ -1661,6 +1676,19 @@ FIXTURE_API int32_t fixture_errno_get(void) {
 
 FIXTURE_API void fixture_errno_set(int32_t value) {
   errno = value;
+}
+
+struct FixtureErrnoBox {
+  int32_t code;
+};
+
+FIXTURE_API struct FixtureErrnoBox fixture_errno_struct_get(void) {
+  struct FixtureErrnoBox out = {errno};
+  return out;
+}
+
+FIXTURE_API void fixture_errno_struct_set(struct FixtureErrnoBox value) {
+  errno = value.code;
 }
 
 FIXTURE_API int32_t fixture_errno_exchange(int32_t value, int32_t* previous) {

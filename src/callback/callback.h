@@ -2,7 +2,7 @@
 
 #include <aotffi/callback.h>
 
-#include "addon.h"
+#include "runtime/addon.h"
 #include "runtime/shared.h"
 #include "types/array.h"
 #include "types/types.h"
@@ -19,11 +19,18 @@ struct CallbackBaseData {
  public:
   [[nodiscard]] bool PrepareSignature(Napi::Env env);
   [[nodiscard]] bool AllocateClosure() { return aotffi::AllocateCallbackSlot(slot_, code_ptr); }
+  [[nodiscard]] bool AllocateClosureInto(aotffi::SlotHandle& external_slot) {
+    return aotffi::AllocateCallbackSlot(external_slot, code_ptr);
+  }
   void ReleaseClosure() noexcept { slot_.reset(); }
   [[nodiscard]] bool ActivateClosure(aotffi::CallbackHandler handler,
                                      void* context,
                                      std::shared_ptr<void> strong_owner = {},
                                      std::weak_ptr<void> weak_owner = {});
+  [[nodiscard]] bool ActivateClosureSlot(aotffi::SlotHandle& external_slot,
+                                         aotffi::CallbackHandler handler,
+                                         void* context,
+                                         std::shared_ptr<void> strong_owner);
 
   Napi::FunctionReference js_function_ref;
   Napi::FunctionReference buffer_allocator_ref;
@@ -38,7 +45,7 @@ struct CallbackBaseData {
   std::string last_error;  // Ultimo errore catturato
   std::mutex error_mutex;  // Protezione per last_error
   // Thread host che ha creato il callback, l'unico su cui può eseguire JS.
-  std::thread::id thread_id;
+  FastThreadId thread_id{};
   // Environment del callback: conta le esecuzioni JS (CTypesAddon::callback_epoch).
   CTypesAddon* addon = nullptr;
 };
@@ -214,8 +221,10 @@ class ThreadSafeCallback : public Napi::ObjectWrap<ThreadSafeCallback> {
   void ReleaseResources();
 
   // Condiviso con il finalizzatore della TSFN: le chiamate già in coda usano i
-  // dati anche dopo il GC del wrapper.
+  // dati anche dopo il GC del wrapper, mentre lo slot closure si ritira solo
+  // quando sia il wrapper JS sia la TSFN hanno terminato (senza ciclo shared_ptr).
   std::shared_ptr<ThreadSafeCallbackState> data_;
+  std::shared_ptr<aotffi::SlotHandle> closure_slot_;
 };
 
 }  // namespace ctypes

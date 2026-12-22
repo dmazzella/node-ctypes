@@ -615,6 +615,9 @@ Invoker SelectForResult(std::span<const CType> args) {
 
 template <typename Factory>
 constexpr Invoker VisitCommonScalar(CType type, Factory make) {
+  if (type == CType::CTYPES_POINTER) {
+    return make.template operator()<uintptr_t>();
+  }
   if (Matches<int32_t>(type)) {
     return make.template operator()<int32_t>();
   }
@@ -659,6 +662,13 @@ template <typename Layout, typename LayoutPtr>
         return VisitCommonScalar(args[0], []<Scalar A>() -> Invoker { return &Invoke<R, A>; });
       }
       if (args.size() == 2 && args[0] == args[1]) {
+        if (args[0] == CType::CTYPES_STRUCT) {
+          const AggregateShape s0 =
+            arg_structs.size() < 2 ? AggregateShape::kNone : ClassifyAggregate(std::to_address(arg_structs[0]), true);
+          const AggregateShape s1 =
+            arg_structs.size() < 2 ? AggregateShape::kNone : ClassifyAggregate(std::to_address(arg_structs[1]), true);
+          return s0 == ret_shape && s1 == ret_shape ? &Invoke<R, R, R> : nullptr;
+        }
         if (Matches<int32_t>(args[0])) {
           return &Invoke<R, int32_t, int32_t>;
         }
@@ -671,6 +681,27 @@ template <typename Layout, typename LayoutPtr>
       }
       return nullptr;
     });
+  }
+
+  if (args.size() == 2 && args[0] == CType::CTYPES_STRUCT && args[1] == CType::CTYPES_STRUCT &&
+      arg_structs.size() >= 2) {
+    const AggregateShape s0 = ClassifyAggregate(std::to_address(arg_structs[0]), true);
+    const AggregateShape s1 = ClassifyAggregate(std::to_address(arg_structs[1]), true);
+    if (s0 != AggregateShape::kNone && s0 == s1) {
+      return VisitAggregate(s0, [result]<Aggregate A>() -> Invoker {
+        if (result == CType::CTYPES_VOID) {
+          return &Invoke<void, A, A>;
+        }
+        return VisitCommonScalar(result, []<Scalar R>() -> Invoker { return &Invoke<R, A, A>; });
+      });
+    }
+  }
+
+  if (args.size() == 2 && args[0] == CType::CTYPES_STRUCT && args[1] != CType::CTYPES_STRUCT && !arg_structs.empty()) {
+    const AggregateShape s0 = ClassifyAggregate(std::to_address(arg_structs[0]), true);
+    if (s0 != AggregateShape::kNone && Matches<int32_t>(args[1]) && Matches<int32_t>(result)) {
+      return VisitAggregate(s0, []<Aggregate A>() -> Invoker { return &Invoke<int32_t, A, int32_t>; });
+    }
   }
 
   if (args.size() == 1 && args[0] == CType::CTYPES_STRUCT) {

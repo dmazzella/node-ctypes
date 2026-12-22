@@ -1,4 +1,4 @@
-#include "addon.h"
+#include "runtime/addon.h"
 
 Napi::Object InitAll(Napi::Env env, Napi::Object exports) {
   ctypes::CTypesAddon::Init(env, exports);

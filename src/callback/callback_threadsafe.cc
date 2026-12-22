@@ -1,7 +1,8 @@
 #include "callback/callback.h"
 
 #include "abi/call_platform.h"
-#include "addon.h"
+#include "callback/callback_common.h"
+#include "runtime/addon.h"
 #include "runtime/napi_fast.h"
 #include "types/types.h"
 
@@ -215,7 +216,7 @@ void DispatchThreadSafeNative(ThreadSafeCallbackState* data, void* ret, void** a
     return;
   }
 
-  const bool host_thread = CurrentThreadId() == data->thread_id;
+  const bool host_thread = SameThreadId(CurrentThreadId(), data->thread_id);
   if (host_thread && !data->native_context) [[likely]] {
     // Percorso veloce: chiamata diretta sul thread host senza nativeContext.
     InvokeCallbackOnJsThread(data->js_function_ref.Env(), data->js_function_ref.Value(), data, args, ret,
@@ -255,7 +256,7 @@ ThreadSafeCallback::ThreadSafeCallback(const Napi::CallbackInfo& info) : Napi::O
   }
 
   data_ = std::make_shared<ThreadSafeCallbackState>();
-  data_->thread_id = std::this_thread::get_id();
+  data_->thread_id = CurrentThreadId();
   data_->addon = env.GetInstanceData<CTypesAddon>();
   const Napi::Function js_func = PrepareCallbackFunction(info, *data_);
   data_->js_function_ref = Napi::Persistent(js_func);
@@ -283,19 +284,29 @@ ThreadSafeCallback::ThreadSafeCallback(const Napi::CallbackInfo& info) : Napi::O
     return;
   }
 
-  // Crea ThreadSafeFunction: il finalizzatore tiene vivi i dati finché la coda
-  // non è svuotata, anche se il wrapper è già stato raccolto dal GC.
-  using Owner = std::shared_ptr<ThreadSafeCallbackState>;
-  auto owner = std::make_unique<Owner>(data_);
+  closure_slot_ = std::make_shared<aotffi::SlotHandle>();
+  if (!data_->AllocateClosureInto(*closure_slot_)) {
+    closure_slot_.reset();
+    Napi::Error::New(env, "Failed to allocate FFI closure").ThrowAsJavaScriptException();
+    return;
+  }
+
+  // Crea ThreadSafeFunction: il finalizzatore tiene vivi sia lo stato sia lo slot
+  // closure finché la coda non è svuotata, anche se il wrapper è già stato raccolto dal GC.
+  struct TsfnOwner {
+    std::shared_ptr<ThreadSafeCallbackState> state;
+    std::shared_ptr<aotffi::SlotHandle> closure_slot;
+  };
+  auto owner = std::make_unique<TsfnOwner>(TsfnOwner{data_, closure_slot_});
   data_->tsfn = ThreadSafeCallbackFunction::New(
     env, js_func, "ThreadSafeCallback",
     0,  // Unlimited queue
     1,  // Initial thread count
     static_cast<ThreadSafeCallbackData*>(data_.get()),
-    [](Napi::Env, Owner* owner, ThreadSafeCallbackData*) {
+    [](Napi::Env, TsfnOwner* owner, ThreadSafeCallbackData*) {
       {
-        std::scoped_lock lock((*owner)->tsfn_mutex);
-        (*owner)->tsfn_open = false;
+        std::scoped_lock lock(owner->state->tsfn_mutex);
+        owner->state->tsfn_open = false;
       }
       delete owner;
     },
@@ -303,14 +314,8 @@ ThreadSafeCallback::ThreadSafeCallback(const Napi::CallbackInfo& info) : Napi::O
   owner.release();
   data_->tsfn_open = true;
 
-  if (!data_->AllocateClosure()) {
-    ReleaseResources();
-    Napi::Error::New(env, "Failed to allocate FFI closure").ThrowAsJavaScriptException();
-    return;
-  }
-
-  if (!data_->ActivateClosure(ThreadSafeClosureHandler, data_.get(), {}, data_)) {
-    data_->ReleaseClosure();
+  if (!data_->ActivateClosureSlot(*closure_slot_, ThreadSafeClosureHandler, data_.get(), data_)) {
+    closure_slot_->reset();
     ReleaseResources();
     Napi::Error::New(env, "Failed to prepare FFI closure").ThrowAsJavaScriptException();
     return;
@@ -319,8 +324,7 @@ ThreadSafeCallback::ThreadSafeCallback(const Napi::CallbackInfo& info) : Napi::O
   if (data_->addon != nullptr) {
     data_->addon->AddClosingListener(data_);
   }
-  Napi::Object obj = info.This().As<Napi::Object>();
-  obj.Set("pointer", Napi::BigInt::New(env, reinterpret_cast<uint64_t>(data_->code_ptr)));
+  InstallCallbackPointerProperty(info, data_->code_ptr);
 }
 
 ThreadSafeCallback::~ThreadSafeCallback() {
@@ -337,62 +341,20 @@ void ThreadSafeCallback::ReleaseResources() {
         data_->tsfn.Release();
       }
     }
-    if (!data_->js_function_ref.IsEmpty()) {
-      data_->js_function_ref.Reset();
-    }
-    if (!data_->error_handler_ref.IsEmpty()) {
-      data_->error_handler_ref.Reset();
-    }
-    data_->buffer_allocator_ref.Reset();
+    ResetCallbackRefs(*data_);
   }
 }
 
 Napi::Value ThreadSafeCallback::SetErrorHandler(const Napi::CallbackInfo& info) {
-  Napi::Env env = info.Env();
-
-  if (!data_ || data_->released.load()) {
-    Napi::Error::New(env, "ThreadSafeCallback has been released").ThrowAsJavaScriptException();
-    return env.Undefined();
-  }
-
-  // null / undefined ripristina il warning di processo predefinito.
-  if (info.Length() < 1 || info[0].IsNull() || info[0].IsUndefined()) {
-    data_->error_handler_ref.Reset();
-    return env.Undefined();
-  }
-  if (!info[0].IsFunction()) {
-    Napi::TypeError::New(env, "Error handler must be a function").ThrowAsJavaScriptException();
-    return env.Undefined();
-  }
-
-  data_->error_handler_ref = Napi::Persistent(info[0].As<Napi::Function>());
-  return env.Undefined();
+  return CallbackSetErrorHandler(info, data_.get(), "ThreadSafeCallback has been released");
 }
 
 Napi::Value ThreadSafeCallback::GetLastError(const Napi::CallbackInfo& info) {
-  Napi::Env env = info.Env();
-
-  if (!data_) {
-    return env.Null();
-  }
-
-  std::scoped_lock lock(data_->error_mutex);
-  if (data_->last_error.empty()) {
-    return env.Null();
-  }
-
-  return Napi::String::New(env, data_->last_error);
+  return CallbackGetLastError(info, data_.get());
 }
 
 Napi::Value ThreadSafeCallback::GetPointer(const Napi::CallbackInfo& info) {
-  Napi::Env env = info.Env();
-
-  if (!data_ || data_->released.load()) {
-    Napi::Error::New(env, "ThreadSafeCallback has been released").ThrowAsJavaScriptException();
-    return env.Undefined();
-  }
-
-  return Napi::BigInt::New(env, reinterpret_cast<uint64_t>(data_->code_ptr));
+  return CallbackGetPointer(info, data_.get(), "ThreadSafeCallback has been released");
 }
 
 // ref() / unref(): come i timer di Node, una callback referenziata (default)

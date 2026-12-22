@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it, before, after } from "node:test";
 import * as ctypes from "node-ctypes";
-import { scalarTypeInfo } from "../../lib/cdata/scalar-protocol.js";
+import { scalarTypeInfo } from "../../lib/cdata/scalars/scalar-protocol.js";
 import { SKIP_WINDOWS_ARM64_VARIADIC_FP } from "../cpython_parity/_support.js";
 
 const platform = os.platform();

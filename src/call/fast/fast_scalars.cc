@@ -1,7 +1,7 @@
 #include <algorithm>
 
-#include "addon.h"
-#include "call/function_fast_helpers.h"
+#include "call/fast/entry_prologue.h"
+#include "runtime/addon.h"
 
 namespace ctypes {
 
@@ -18,30 +18,8 @@ napi_value FFIFunction::NullaryEntry(napi_env env, napi_callback_info info) noex
       self->capture_last_error_ || self->capture_errno_ || (lib != nullptr && !lib->IsLoaded())) [[unlikely]] {
     return argc != 0 ? InferredEntryWithSelf(env, info, self) : FastEntry<16>(env, info);
   }
-  CTypesAddon* const addon = self->addon_;
-  uint32_t saved_budget = 0;
-  if (lib != nullptr) {
-    lib->BeginCall();
-  }
-  self->call_depth_ = 1;
-  if (addon != nullptr) [[likely]] {
-    saved_budget = addon->EnterScopelessCallbacks();
-#ifdef _WIN32
-    StoreSystemLastError(addon->system_last_error);
-#endif
-  }
-  const auto leave = [&]() CTYPES_INLINE_LAMBDA {
-    if (addon != nullptr) [[likely]] {
-#ifdef _WIN32
-      addon->system_last_error = LoadSystemLastError();
-#endif
-      addon->LeaveScopelessCallbacks(saved_budget);
-    }
-    self->call_depth_ = 0;
-    if (lib != nullptr) {
-      lib->EndCall();
-    }
-  };
+  RawFastCallGuard guard;
+  guard.Enter(lib, self->addon_, self->call_depth_);
   if constexpr (std::is_void_v<T>) {
 #if defined(_WIN32) && defined(_MSC_VER)
     ForeignFault fault;
@@ -51,13 +29,13 @@ napi_value FFIFunction::NullaryEntry(napi_env env, napi_callback_info info) noex
       if (fault.code == EXCEPTION_STACK_OVERFLOW) {
         _resetstkoflw();
       }
-      leave();
+      guard.Leave();
       return RaiseForeignFault(env, fault);
     }
 #else
     reinterpret_cast<void (*)() noexcept>(self->fn_ptr_)();
 #endif
-    leave();
+    guard.Leave();
     return napi_fast::RawUndefined(env);
   } else {
     using CallT = std::conditional_t<std::same_as<T, bool>, uint8_t, T>;
@@ -70,26 +48,14 @@ napi_value FFIFunction::NullaryEntry(napi_env env, napi_callback_info info) noex
       if (fault.code == EXCEPTION_STACK_OVERFLOW) {
         _resetstkoflw();
       }
-      leave();
+      guard.Leave();
       return RaiseForeignFault(env, fault);
     }
 #else
     out = reinterpret_cast<CallT (*)() noexcept>(self->fn_ptr_)();
 #endif
-    leave();
-    if constexpr (std::same_as<T, bool>) {
-      return napi_fast::RawBool(env, out != 0);
-    } else if constexpr (std::floating_point<T>) {
-      return napi_fast::RawDouble(env, static_cast<double>(out));
-    } else if constexpr (sizeof(T) == sizeof(uint64_t) && std::is_unsigned_v<T>) {
-      return napi_fast::RawUint64BigInt(env, out);
-    } else if constexpr (sizeof(T) == sizeof(uint64_t)) {
-      return napi_fast::RawInt64BigInt(env, out);
-    } else if constexpr (std::is_unsigned_v<T>) {
-      return napi_fast::RawUint32(env, out);
-    } else {
-      return napi_fast::RawInt32(env, out);
-    }
+    guard.Leave();
+    return RawArithmeticToJS<T>(env, out);
   }
 }
 
@@ -133,95 +99,75 @@ CTYPES_NOINLINE napi_value FFIFunction::UnarySameCapturedEntry(napi_env env, FFI
   out = reinterpret_cast<CallT (*)(CallT) noexcept>(self->fn_ptr_)(static_cast<CallT>(arg));
 #endif
   leave();
-  if constexpr (std::same_as<T, bool>) {
-    return napi_fast::RawBool(env, out != 0);
-  } else if constexpr (std::floating_point<T>) {
-    return napi_fast::RawDouble(env, static_cast<double>(out));
-  } else if constexpr (sizeof(T) == sizeof(uint64_t) && std::is_unsigned_v<T>) {
-    return napi_fast::RawUint64BigInt(env, out);
-  } else if constexpr (sizeof(T) == sizeof(uint64_t)) {
-    return napi_fast::RawInt64BigInt(env, out);
-  } else if constexpr (std::is_unsigned_v<T>) {
-    return napi_fast::RawUint32(env, out);
-  } else {
-    return napi_fast::RawInt32(env, out);
-  }
+  return RawArithmeticToJS<T>(env, out);
 }
 
 template <typename T>
+CTYPES_NOINLINE napi_value FFIFunction::UnarySameObjectOrSlow(napi_env env,
+                                                              napi_callback_info info,
+                                                              FFIFunction* self,
+                                                              napi_value arg0,
+                                                              size_t argc) noexcept {
+  if (argc == 1 && !self->entry_fallback_.IsEmpty()) [[likely]] {
+    napi_valuetype kind = napi_undefined;
+    if (self->entry_defer_ ||
+        (napi_fast::TryRawType(env, arg0, kind) && (kind == napi_object || kind == napi_function))) [[likely]] {
+      const napi_value fn = napi_fast::RawRefValue(env, self->entry_fallback_);
+      if (fn != nullptr) [[likely]] {
+        napi_value res = nullptr;
+        const napi_value recv = napi_fast::RawReceiverOrUndefined(env, info);
+        const napi_status status = napi_fast::CallFunctionStatus(env, recv, fn, 1, &arg0, res);
+        if (status == napi_ok) [[likely]] {
+          return res;
+        }
+        return napi_fast::RaiseNapiStatusError(env, status);
+      }
+    }
+  }
+  return FastEntry<2, 1, T>(env, info);
+}
+
+template <typename T, bool PublicCall, bool RawCall>
 napi_value FFIFunction::UnarySameEntry(napi_env env, napi_callback_info info) noexcept {
   static_assert(std::is_arithmetic_v<T>);
+  static_assert(!(PublicCall && RawCall));
+  const auto slow = [&]([[maybe_unused]] napi_value arg0, [[maybe_unused]] size_t argc,
+                        [[maybe_unused]] FFIFunction* self) -> napi_value {
+    if constexpr (PublicCall) {
+      return FastCall<2, true>(env, info);
+    } else if constexpr (RawCall) {
+      return FastCall<2, false>(env, info);
+    } else {
+      return UnarySameObjectOrSlow<T>(env, info, self, arg0, argc);
+    }
+  };
   std::array<napi_value, 1> argv;
   size_t argc = 0;
   void* data = nullptr;
   if (!napi_fast::TryGetArguments(env, info, argv, argc, data)) [[unlikely]] {
-    return FastEntry<2, 1, T>(env, info);
+    return slow(nullptr, 0, nullptr);
   }
   auto* const self = static_cast<FFIFunction*>(data);
   Library* const lib = self->library_;
-  if (argc != 1 || self->entry_defer_ || self->call_depth_ != 0 || !self->errcheck_callback_.IsEmpty() ||
-      (lib != nullptr && !lib->IsLoaded())) [[unlikely]] {
-    return FastEntry<2, 1, T>(env, info);
+  if constexpr (PublicCall || RawCall) {
+    if (self->pending_typed_extras_ != 0 || self->pending_struct_extras_ != nullptr ||
+        self->pending_struct_set_ != nullptr) [[unlikely]] {
+      return slow(argv[0], argc, self);
+    }
+  }
+  if (argc != 1 || (!PublicCall && !RawCall && self->entry_defer_) || self->call_depth_ != 0 ||
+      (!PublicCall && !self->errcheck_callback_.IsEmpty()) || (lib != nullptr && !lib->IsLoaded())) [[unlikely]] {
+    return slow(argv[0], argc, self);
   }
   T arg{};
-  if constexpr (std::same_as<T, bool>) {
-    if (!napi_fast::TryRawBool(env, argv[0], arg)) [[unlikely]] {
-      return FastEntry<2, 1, T>(env, info);
-    }
-  } else if constexpr (std::floating_point<T>) {
-    double d = 0;
-    if (!napi_fast::TryRawDouble(env, argv[0], d)) [[unlikely]] {
-      return FastEntry<2, 1, T>(env, info);
-    }
-    arg = static_cast<T>(d);
-  } else if constexpr (sizeof(T) == sizeof(uint64_t)) {
-    uint64_t bits = 0;
-    if (napi_fast::TryRawBigIntWord(env, argv[0], bits)) [[likely]] {
-      arg = static_cast<T>(bits);
-    } else {
-      double d = 0;
-      int64_t v = 0;
-      if (!napi_fast::TryRawDouble(env, argv[0], d) || !TryExactInt(d, v)) [[unlikely]] {
-        return FastEntry<2, 1, T>(env, info);
-      }
-      arg = static_cast<T>(v);
-    }
-  } else {
-    using IntT = std::conditional_t<std::is_unsigned_v<T>, uint32_t, int32_t>;
-    double d = 0;
-    IntT v = 0;
-    if (!napi_fast::TryRawDouble(env, argv[0], d) || !TryExactInt(d, v)) [[unlikely]] {
-      return FastEntry<2, 1, T>(env, info);
-    }
-    arg = static_cast<T>(v);
+  if (!TryExtractRawArithmeticArg<T>(env, argv[0], arg)) [[unlikely]] {
+    return slow(argv[0], argc, self);
   }
   if (self->capture_last_error_ || self->capture_errno_) [[unlikely]] {
     return UnarySameCapturedEntry<T>(env, self, arg);
   }
-  CTypesAddon* const addon = self->addon_;
-  uint32_t saved_budget = 0;
-  if (lib != nullptr) {
-    lib->BeginCall();
-  }
-  self->call_depth_ = 1;
-  if (addon != nullptr) [[likely]] {
-    saved_budget = addon->EnterScopelessCallbacks();
-#ifdef _WIN32
-    StoreSystemLastError(addon->system_last_error);
-#endif
-  }
-  const auto leave = [&]() CTYPES_INLINE_LAMBDA {
-    if (addon != nullptr) [[likely]] {
-#ifdef _WIN32
-      addon->system_last_error = LoadSystemLastError();
-#endif
-      addon->LeaveScopelessCallbacks(saved_budget);
-    }
-    self->call_depth_ = 0;
-    if (lib != nullptr) {
-      lib->EndCall();
-    }
-  };
+  RawFastCallGuard guard;
+  guard.Enter(lib, self->addon_, self->call_depth_);
   using CallT = std::conditional_t<std::same_as<T, bool>, uint8_t, T>;
   CallT out{};
 #if defined(_WIN32) && defined(_MSC_VER)
@@ -232,26 +178,14 @@ napi_value FFIFunction::UnarySameEntry(napi_env env, napi_callback_info info) no
     if (fault.code == EXCEPTION_STACK_OVERFLOW) {
       _resetstkoflw();
     }
-    leave();
+    guard.Leave();
     return RaiseForeignFault(env, fault);
   }
 #else
   out = reinterpret_cast<CallT (*)(CallT) noexcept>(self->fn_ptr_)(static_cast<CallT>(arg));
 #endif
-  leave();
-  if constexpr (std::same_as<T, bool>) {
-    return napi_fast::RawBool(env, out != 0);
-  } else if constexpr (std::floating_point<T>) {
-    return napi_fast::RawDouble(env, static_cast<double>(out));
-  } else if constexpr (sizeof(T) == sizeof(uint64_t) && std::is_unsigned_v<T>) {
-    return napi_fast::RawUint64BigInt(env, out);
-  } else if constexpr (sizeof(T) == sizeof(uint64_t)) {
-    return napi_fast::RawInt64BigInt(env, out);
-  } else if constexpr (std::is_unsigned_v<T>) {
-    return napi_fast::RawUint32(env, out);
-  } else {
-    return napi_fast::RawInt32(env, out);
-  }
+  guard.Leave();
+  return RawArithmeticToJS<T>(env, out);
 }
 
 template <size_t Count>
@@ -280,15 +214,15 @@ CTYPES_NOINLINE napi_value FFIFunction::MixedEntrySlow(napi_env env, napi_callba
           const auto kind = val.Type();
           if (kind == napi_bigint) {
             bool lossless;
-            MarshalIntegerBits(val.As<Napi::BigInt>().Uint64Value(&lossless), T,
-                               self->native_plan_.plan.signature.DirectAt(df, i));
+            MarshalDirectFrameIntegerBits(val.As<Napi::BigInt>().Uint64Value(&lossless), T, df,
+                                          self->native_plan_.plan.signature.DirectAt(df, i));
             return true;
           }
           needs_js = kind == napi_object || kind == napi_function;
           return false;
         }
         try {
-          MarshalNumber(val, number, T, self->native_plan_.plan.signature.DirectAt(df, i));
+          MarshalDirectFrameNumber(val, number, T, df, self->native_plan_.plan.signature.DirectAt(df, i));
         } catch (const Napi::Error& e) {
           throw ArgumentErrorFor(env, i, e);
         }
@@ -354,23 +288,62 @@ napi_value FFIFunction::MixedEntry(napi_env env, napi_callback_info info) noexce
   aotffi::DirectCallFrame df;
   aotffi::InitDirectFrame(self->native_plan_.plan.signature, df);
   const size_t full = expected - expected % 4;
-  for (size_t i = 0; i < full; i += 4) {
-    if (!TryStoreNarrowNumber<int8_t>(env, args[i], MixedDirectSlot<Count>(self->native_plan_.plan.signature, df, i)) ||
-        !TryStoreNarrowNumber<uint8_t>(env, args[i + 1],
-                                       MixedDirectSlot<Count>(self->native_plan_.plan.signature, df, i + 1)) ||
-        !TryStoreNarrowNumber<int16_t>(env, args[i + 2],
-                                       MixedDirectSlot<Count>(self->native_plan_.plan.signature, df, i + 2)) ||
-        !TryStoreNarrowNumber<uint16_t>(
-          env, args[i + 3], MixedDirectSlot<Count>(self->native_plan_.plan.signature, df, i + 3))) [[unlikely]] {
+  if constexpr (Count != 0 && aotffi::kHostAbi == aotffi::AbiKind::kAppleArm64) {
+    (void)full;
+    const auto store_reg_group = [&](size_t base) CTYPES_INLINE_LAMBDA {
+      return TryStoreNarrowNumber<int8_t, false>(env, args[base], reinterpret_cast<uint8_t*>(&df.frame.gp[base])) &&
+             TryStoreNarrowNumber<uint8_t, false>(env, args[base + 1],
+                                                  reinterpret_cast<uint8_t*>(&df.frame.gp[base + 1])) &&
+             TryStoreNarrowNumber<int16_t, false>(env, args[base + 2],
+                                                  reinterpret_cast<uint8_t*>(&df.frame.gp[base + 2])) &&
+             TryStoreNarrowNumber<uint16_t, false>(env, args[base + 3],
+                                                   reinterpret_cast<uint8_t*>(&df.frame.gp[base + 3]));
+    };
+    const auto store_stack_group = [&](size_t base, size_t stack_off) CTYPES_INLINE_LAMBDA {
+      return TryStoreNarrowNumber<int8_t, true>(env, args[base], df.stack + stack_off) &&
+             TryStoreNarrowNumber<uint8_t, true>(env, args[base + 1], df.stack + stack_off + 1) &&
+             TryStoreNarrowNumber<int16_t, true>(env, args[base + 2], df.stack + stack_off + 2) &&
+             TryStoreNarrowNumber<uint16_t, true>(env, args[base + 3], df.stack + stack_off + 4);
+    };
+    if (!store_reg_group(0)) [[unlikely]] {
       return MixedEntrySlow<Count>(env, info);
+    }
+    if constexpr (Count >= 8) {
+      if (!store_reg_group(4)) [[unlikely]] {
+        return MixedEntrySlow<Count>(env, info);
+      }
+    }
+    if constexpr (Count >= 12) {
+      if (!store_stack_group(8, 0)) [[unlikely]] {
+        return MixedEntrySlow<Count>(env, info);
+      }
+    }
+    if constexpr (Count >= 16) {
+      if (!store_stack_group(12, 6)) [[unlikely]] {
+        return MixedEntrySlow<Count>(env, info);
+      }
+    }
+  } else {
+    for (size_t i = 0; i < full; i += 4) {
+      if (!TryStoreNarrowNumber<int8_t>(env, args[i], df,
+                                        MixedDirectSlot<Count>(self->native_plan_.plan.signature, df, i)) ||
+          !TryStoreNarrowNumber<uint8_t>(env, args[i + 1], df,
+                                         MixedDirectSlot<Count>(self->native_plan_.plan.signature, df, i + 1)) ||
+          !TryStoreNarrowNumber<int16_t>(env, args[i + 2], df,
+                                         MixedDirectSlot<Count>(self->native_plan_.plan.signature, df, i + 2)) ||
+          !TryStoreNarrowNumber<uint16_t>(
+            env, args[i + 3], df, MixedDirectSlot<Count>(self->native_plan_.plan.signature, df, i + 3))) [[unlikely]] {
+        return MixedEntrySlow<Count>(env, info);
+      }
     }
   }
   if constexpr (Count == 0) {
-    if (!TryStoreNarrowNumber<int8_t>(env, args[full], self->native_plan_.plan.signature.DirectAt(df, full)) ||
-        (expected - full >= 2 && !TryStoreNarrowNumber<uint8_t>(
-                                   env, args[full + 1], self->native_plan_.plan.signature.DirectAt(df, full + 1))) ||
-        (expected - full >= 3 &&
-         !TryStoreNarrowNumber<int16_t>(env, args[full + 2], self->native_plan_.plan.signature.DirectAt(df, full + 2))))
+    if (!TryStoreNarrowNumber<int8_t>(env, args[full], df, self->native_plan_.plan.signature.DirectAt(df, full)) ||
+        (expected - full >= 2 &&
+         !TryStoreNarrowNumber<uint8_t>(env, args[full + 1], df,
+                                        self->native_plan_.plan.signature.DirectAt(df, full + 1))) ||
+        (expected - full >= 3 && !TryStoreNarrowNumber<int16_t>(
+                                   env, args[full + 2], df, self->native_plan_.plan.signature.DirectAt(df, full + 2))))
       [[unlikely]] {
       return MixedEntrySlow<Count>(env, info);
     }
@@ -788,21 +761,21 @@ CTYPES_NOINLINE napi_value FFIFunction::ScalarFrameEntrySlow(napi_env env, napi_
         double number;
         if (napi_fast::TryDouble(val, number)) [[likely]] {
           if (type == CType::CTYPES_DOUBLE) {
-            StoreArgument(slot, number);
+            StoreDirectFrameSlot(df, slot, number);
             continue;
           }
           if (type == CType::CTYPES_FLOAT) {
-            StoreArgument(slot, static_cast<float>(number));
+            StoreDirectFrameSlot(df, slot, static_cast<float>(number));
             continue;
           }
           if (type == CType::CTYPES_INT32) {
             if (int32_t v; TryExactInt(number, v)) [[likely]] {
-              StoreArgument(slot, v);
+              StoreDirectFrameSlot(df, slot, v);
               continue;
             }
           }
           try {
-            MarshalNumber(val, number, type, slot);
+            MarshalDirectFrameNumber(val, number, type, df, slot);
           } catch (const Napi::Error& e) {
             throw ArgumentErrorFor(env, i, e);
           }
@@ -817,18 +790,18 @@ CTYPES_NOINLINE napi_value FFIFunction::ScalarFrameEntrySlow(napi_env env, napi_
             try {
               const double d = DoubleArgSlow(val);
               if (type == CType::CTYPES_FLOAT) {
-                StoreArgument(slot, static_cast<float>(d));
+                StoreDirectFrameSlot(df, slot, static_cast<float>(d));
               } else {
-                StoreArgument(slot, d);
+                StoreDirectFrameSlot(df, slot, d);
               }
             } catch (const Napi::Error& e) {
               throw ArgumentErrorFor(env, i, e);
             }
           } else if (kind == napi_bigint) {
             bool lossless;
-            MarshalIntegerBits(val.As<Napi::BigInt>().Uint64Value(&lossless), type, slot);
+            MarshalDirectFrameIntegerBits(val.As<Napi::BigInt>().Uint64Value(&lossless), type, df, slot);
           } else if (kind == napi_boolean) {
-            MarshalIntegerBits(val.As<Napi::Boolean>().Value() ? 1u : 0u, type, slot);
+            MarshalDirectFrameIntegerBits(val.As<Napi::Boolean>().Value() ? 1u : 0u, type, df, slot);
           } else {
             complete = false;
             break;
@@ -876,133 +849,131 @@ napi_value FFIFunction::ScalarFrameEntry(napi_env env, napi_callback_info info) 
   for (size_t i = 0; i < expected; i++) {
     uint8_t* const slot = self->native_plan_.plan.signature.DirectAt(df, i);
     const napi_value val = args[i];
-    switch (types[i]) {
-      case CType::CTYPES_DOUBLE: {
-        double d = 0;
-        if (!napi_fast::TryRawDouble(env, val, d)) [[unlikely]] {
-          return ScalarFrameEntrySlow<Capacity>(env, info);
-        }
-        StoreArgument(slot, d);
-        break;
-      }
-      case CType::CTYPES_FLOAT: {
-        double d = 0;
-        if (!napi_fast::TryRawDouble(env, val, d)) [[unlikely]] {
-          return ScalarFrameEntrySlow<Capacity>(env, info);
-        }
-        StoreArgument(slot, static_cast<float>(d));
-        break;
-      }
-      case CType::CTYPES_INT32: {
-        double d = 0;
-        int32_t v = 0;
-        if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
-          return ScalarFrameEntrySlow<Capacity>(env, info);
-        }
-        StoreArgument(slot, v);
-        break;
-      }
-      case CType::CTYPES_UINT32: {
-        double d = 0;
-        uint32_t v = 0;
-        if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
-          return ScalarFrameEntrySlow<Capacity>(env, info);
-        }
-        StoreArgument(slot, v);
-        break;
-      }
-      case CType::CTYPES_INT8:
-        if (!TryStoreNarrowNumber<int8_t>(env, val, slot)) [[unlikely]] {
-          return ScalarFrameEntrySlow<Capacity>(env, info);
-        }
-        break;
-      case CType::CTYPES_UINT8:
-        if (!TryStoreNarrowNumber<uint8_t>(env, val, slot)) [[unlikely]] {
-          return ScalarFrameEntrySlow<Capacity>(env, info);
-        }
-        break;
-      case CType::CTYPES_INT16:
-        if (!TryStoreNarrowNumber<int16_t>(env, val, slot)) [[unlikely]] {
-          return ScalarFrameEntrySlow<Capacity>(env, info);
-        }
-        break;
-      case CType::CTYPES_UINT16:
-        if (!TryStoreNarrowNumber<uint16_t>(env, val, slot)) [[unlikely]] {
-          return ScalarFrameEntrySlow<Capacity>(env, info);
-        }
-        break;
-      case CType::CTYPES_INT64:
-      case CType::CTYPES_SSIZE_T: {
-        if (uint64_t bits; napi_fast::TryRawBigIntWord(env, val, bits)) [[likely]] {
-          StoreArgument(slot, static_cast<int64_t>(bits));
-        } else {
-          double d = 0;
-          int64_t v = 0;
-          if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
-            return ScalarFrameEntrySlow<Capacity>(env, info);
-          }
-          StoreArgument(slot, v);
-        }
-        break;
-      }
-      case CType::CTYPES_UINT64:
-      case CType::CTYPES_SIZE_T: {
-        if (uint64_t bits; napi_fast::TryRawBigIntWord(env, val, bits)) [[likely]] {
-          StoreArgument(slot, bits);
-        } else {
-          double d = 0;
-          uint64_t v = 0;
-          if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
-            return ScalarFrameEntrySlow<Capacity>(env, info);
-          }
-          StoreArgument(slot, v);
-        }
-        break;
-      }
-      case CType::CTYPES_LONG: {
-        if constexpr (sizeof(long) == sizeof(int64_t)) {
-          if (uint64_t bits; napi_fast::TryRawBigIntWord(env, val, bits)) [[likely]] {
-            StoreArgument(slot, static_cast<long>(bits));
-          } else {
-            double d = 0;
-            int64_t v = 0;
-            if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
-              return ScalarFrameEntrySlow<Capacity>(env, info);
-            }
-            StoreArgument(slot, static_cast<long>(v));
-          }
-        } else {
-          double d = 0;
+    const CType type = types[i];
+    double d = 0;
+    if (napi_fast::TryRawDouble(env, val, d)) [[likely]] {
+      switch (type) {
+        case CType::CTYPES_DOUBLE:
+          StoreDirectFrameSlot(df, slot, d);
+          continue;
+        case CType::CTYPES_FLOAT:
+          StoreDirectFrameSlot(df, slot, static_cast<float>(d));
+          continue;
+        case CType::CTYPES_INT32: {
           int32_t v = 0;
-          if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
+          if (!TryExactInt(d, v)) [[unlikely]] {
             return ScalarFrameEntrySlow<Capacity>(env, info);
           }
-          StoreArgument(slot, static_cast<long>(v));
+          StoreDirectFrameSlot(df, slot, v);
+          continue;
         }
-        break;
-      }
-      case CType::CTYPES_ULONG: {
-        if constexpr (sizeof(unsigned long) == sizeof(uint64_t)) {
-          if (uint64_t bits; napi_fast::TryRawBigIntWord(env, val, bits)) [[likely]] {
-            StoreArgument(slot, static_cast<unsigned long>(bits));
-          } else {
-            double d = 0;
-            uint64_t v = 0;
-            if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
+        case CType::CTYPES_UINT32: {
+          uint32_t v = 0;
+          if (!TryExactInt(d, v)) [[unlikely]] {
+            return ScalarFrameEntrySlow<Capacity>(env, info);
+          }
+          StoreDirectFrameSlot(df, slot, v);
+          continue;
+        }
+        case CType::CTYPES_INT8:
+          if (!TryStoreNarrowDouble<int8_t>(d, df, slot)) [[unlikely]] {
+            return ScalarFrameEntrySlow<Capacity>(env, info);
+          }
+          continue;
+        case CType::CTYPES_UINT8:
+          if (!TryStoreNarrowDouble<uint8_t>(d, df, slot)) [[unlikely]] {
+            return ScalarFrameEntrySlow<Capacity>(env, info);
+          }
+          continue;
+        case CType::CTYPES_INT16:
+          if (!TryStoreNarrowDouble<int16_t>(d, df, slot)) [[unlikely]] {
+            return ScalarFrameEntrySlow<Capacity>(env, info);
+          }
+          continue;
+        case CType::CTYPES_UINT16:
+          if (!TryStoreNarrowDouble<uint16_t>(d, df, slot)) [[unlikely]] {
+            return ScalarFrameEntrySlow<Capacity>(env, info);
+          }
+          continue;
+        case CType::CTYPES_INT64:
+        case CType::CTYPES_SSIZE_T: {
+          int64_t v = 0;
+          if (!TryExactInt(d, v)) [[unlikely]] {
+            return ScalarFrameEntrySlow<Capacity>(env, info);
+          }
+          StoreDirectFrameSlot(df, slot, v);
+          continue;
+        }
+        case CType::CTYPES_UINT64:
+        case CType::CTYPES_SIZE_T: {
+          uint64_t v = 0;
+          if (!TryExactInt(d, v)) [[unlikely]] {
+            return ScalarFrameEntrySlow<Capacity>(env, info);
+          }
+          StoreDirectFrameSlot(df, slot, v);
+          continue;
+        }
+        case CType::CTYPES_LONG: {
+          if constexpr (sizeof(long) == sizeof(int64_t)) {
+            int64_t v = 0;
+            if (!TryExactInt(d, v)) [[unlikely]] {
               return ScalarFrameEntrySlow<Capacity>(env, info);
             }
-            StoreArgument(slot, static_cast<unsigned long>(v));
+            StoreDirectFrameSlot(df, slot, static_cast<long>(v));
+          } else {
+            int32_t v = 0;
+            if (!TryExactInt(d, v)) [[unlikely]] {
+              return ScalarFrameEntrySlow<Capacity>(env, info);
+            }
+            StoreDirectFrameSlot(df, slot, static_cast<long>(v));
           }
-        } else {
-          double d = 0;
-          uint32_t v = 0;
-          if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
-            return ScalarFrameEntrySlow<Capacity>(env, info);
-          }
-          StoreArgument(slot, static_cast<unsigned long>(v));
+          continue;
         }
-        break;
+        case CType::CTYPES_ULONG: {
+          if constexpr (sizeof(unsigned long) == sizeof(uint64_t)) {
+            uint64_t v = 0;
+            if (!TryExactInt(d, v)) [[unlikely]] {
+              return ScalarFrameEntrySlow<Capacity>(env, info);
+            }
+            StoreDirectFrameSlot(df, slot, static_cast<unsigned long>(v));
+          } else {
+            uint32_t v = 0;
+            if (!TryExactInt(d, v)) [[unlikely]] {
+              return ScalarFrameEntrySlow<Capacity>(env, info);
+            }
+            StoreDirectFrameSlot(df, slot, static_cast<unsigned long>(v));
+          }
+          continue;
+        }
+        default:
+          return ScalarFrameEntrySlow<Capacity>(env, info);
       }
+    }
+    uint64_t bits = 0;
+    if (!napi_fast::TryRawBigIntWord(env, val, bits)) [[unlikely]] {
+      return ScalarFrameEntrySlow<Capacity>(env, info);
+    }
+    switch (type) {
+      case CType::CTYPES_INT64:
+      case CType::CTYPES_SSIZE_T:
+        StoreDirectFrameSlot(df, slot, static_cast<int64_t>(bits));
+        break;
+      case CType::CTYPES_UINT64:
+      case CType::CTYPES_SIZE_T:
+        StoreDirectFrameSlot(df, slot, bits);
+        break;
+      case CType::CTYPES_LONG:
+        if constexpr (sizeof(long) == sizeof(int64_t)) {
+          StoreDirectFrameSlot(df, slot, static_cast<long>(bits));
+          break;
+        }
+        return ScalarFrameEntrySlow<Capacity>(env, info);
+      case CType::CTYPES_ULONG:
+        if constexpr (sizeof(unsigned long) == sizeof(uint64_t)) {
+          StoreDirectFrameSlot(df, slot, static_cast<unsigned long>(bits));
+          break;
+        }
+        return ScalarFrameEntrySlow<Capacity>(env, info);
       default:
         return ScalarFrameEntrySlow<Capacity>(env, info);
     }
@@ -1046,38 +1017,22 @@ napi_value FFIFunction::ScalarFrameEntry(napi_env env, napi_callback_info info) 
   return RawReturnScalar(env, self->return_type_, &out);
 }
 
+napi_callback FFIFunction::SelectUnarySameCall(bool public_call) const noexcept {
+  if (!simple_call_ || fn_ptr_ == nullptr || !native_plan_.plan.fixed || scalar_as_buffer_ || arg_types_.size() != 1 ||
+      arg_types_[0] != return_type_) {
+    return nullptr;
+  }
+  return DispatchArithmeticCType(return_type_, nullptr, [public_call]<typename T>() -> napi_callback {
+    return public_call ? &UnarySameEntry<T, true, false> : &UnarySameEntry<T, false, true>;
+  });
+}
+
 napi_callback FFIFunction::SelectNullaryFastEntry(napi_callback default_callback) const noexcept {
   if (arg_types_.size() != 0 || !native_plan_.plan.fixed || scalar_as_buffer_) {
     return default_callback;
   }
-  switch (return_type_) {
-    case CType::CTYPES_VOID:
-      return &NullaryEntry<void>;
-    case CType::CTYPES_BOOL:
-      return &NullaryEntry<bool>;
-    case CType::CTYPES_INT8:
-      return &NullaryEntry<int8_t>;
-    case CType::CTYPES_UINT8:
-      return &NullaryEntry<uint8_t>;
-    case CType::CTYPES_INT16:
-      return &NullaryEntry<int16_t>;
-    case CType::CTYPES_UINT16:
-      return &NullaryEntry<uint16_t>;
-    case CType::CTYPES_INT32:
-      return &NullaryEntry<int32_t>;
-    case CType::CTYPES_UINT32:
-      return &NullaryEntry<uint32_t>;
-    case CType::CTYPES_INT64:
-      return &NullaryEntry<int64_t>;
-    case CType::CTYPES_UINT64:
-      return &NullaryEntry<uint64_t>;
-    case CType::CTYPES_FLOAT:
-      return &NullaryEntry<float>;
-    case CType::CTYPES_DOUBLE:
-      return &NullaryEntry<double>;
-    default:
-      return default_callback;
-  }
+  return DispatchArithmeticCType<true>(return_type_, default_callback,
+                                       []<typename T>() -> napi_callback { return &NullaryEntry<T>; });
 }
 
 napi_callback FFIFunction::SelectScalarFastEntry(napi_callback default_callback) const noexcept {
@@ -1086,43 +1041,8 @@ napi_callback FFIFunction::SelectScalarFastEntry(napi_callback default_callback)
   constexpr std::array mixed = {CType::CTYPES_INT8, CType::CTYPES_UINT8, CType::CTYPES_INT16, CType::CTYPES_UINT16};
   // Solo prototipi esatti T(T), già ammessi dall'invoker per questa ABI.
   if (native_plan_.plan.fixed && !scalar_as_buffer_ && declared == 1 && arg_types_[0] == return_type_) {
-    switch (return_type_) {
-      case CType::CTYPES_BOOL:
-        callback = &UnarySameEntry<bool>;
-        break;
-      case CType::CTYPES_INT8:
-        callback = &UnarySameEntry<int8_t>;
-        break;
-      case CType::CTYPES_UINT8:
-        callback = &UnarySameEntry<uint8_t>;
-        break;
-      case CType::CTYPES_INT16:
-        callback = &UnarySameEntry<int16_t>;
-        break;
-      case CType::CTYPES_UINT16:
-        callback = &UnarySameEntry<uint16_t>;
-        break;
-      case CType::CTYPES_INT32:
-        callback = &UnarySameEntry<int32_t>;
-        break;
-      case CType::CTYPES_UINT32:
-        callback = &UnarySameEntry<uint32_t>;
-        break;
-      case CType::CTYPES_INT64:
-        callback = &UnarySameEntry<int64_t>;
-        break;
-      case CType::CTYPES_UINT64:
-        callback = &UnarySameEntry<uint64_t>;
-        break;
-      case CType::CTYPES_FLOAT:
-        callback = &UnarySameEntry<float>;
-        break;
-      case CType::CTYPES_DOUBLE:
-        callback = &UnarySameEntry<double>;
-        break;
-      default:
-        break;
-    }
+    callback = DispatchArithmeticCType(return_type_, default_callback,
+                                       []<typename T>() -> napi_callback { return &UnarySameEntry<T>; });
   }
   if (callback == default_callback && !scalar_as_buffer_) {
     if (native_plan_.plan.fixed && declared <= abi::kMaxDirectArgs && std::ranges::all_of(arg_types_, [](CType t) {

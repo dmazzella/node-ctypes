@@ -1,6 +1,6 @@
 #include "types/layout.h"
 
-#include "addon.h"
+#include "runtime/addon.h"
 
 namespace ctypes {
 

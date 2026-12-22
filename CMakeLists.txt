@@ -153,11 +153,12 @@ execute_process(
     OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 add_library(${PROJECT_NAME} SHARED ${CMAKE_JS_SRC})
 target_sources(${PROJECT_NAME} PRIVATE
-    src/addon.cc src/library.cc src/module.cc
+    src/runtime/addon.cc src/runtime/library.cc src/runtime/memory_ops.cc src/runtime/module.cc
     src/abi/call_plan.cc
-    src/call/executor.cc src/call/function.cc src/call/function_async.cc src/call/function_fast.cc
-    src/call/function_fast_pointers.cc src/call/function_fast_scalars.cc src/call/function_marshal.cc
+    src/call/executor.cc src/call/function.cc src/call/function_async.cc src/call/function_marshal.cc
     src/call/signature.cc
+    src/call/fast/fast_dispatch.cc src/call/fast/fast_funcptr.cc src/call/fast/fast_pointers.cc
+    src/call/fast/fast_scalars.cc
     src/callback/callback.cc src/callback/callback_threadsafe.cc src/callback/closure_binding.cc
     src/types/array.cc src/types/layout.cc src/types/struct.cc src/types/types.cc)
 

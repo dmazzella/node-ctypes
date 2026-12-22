@@ -1,7 +1,7 @@
 #include <algorithm>
 
-#include "addon.h"
-#include "call/function_fast_helpers.h"
+#include "call/fast/entry_prologue.h"
+#include "runtime/addon.h"
 
 namespace ctypes {
 
@@ -20,11 +20,23 @@ napi_value FFIFunction::MatchInferredExtras(napi_env env,
     const auto expected = static_cast<double>(plan.inferred_type_code);
     // Il convertitore confronta la firma prima di leggere qualsiasi _buffer.
     // Anche se un getter cambia la MRU, il piano resta fissato fino all'ultima copia.
-    const auto code =
-      addon_->entry_extras_converter.Value().Call(Napi::Number::New(env, expected), args.size(), args.data());
-    const double actual = code.As<Napi::Number>().DoubleValue();
+    const napi_value converter = napi_fast::RawRefValue(env, addon_->entry_extras_converter);
+    const napi_value expected_val = napi_fast::RawDouble(env, expected);
+    if (converter == nullptr || expected_val == nullptr) [[unlikely]] {
+      return nullptr;
+    }
+    napi_value raw_code = nullptr;
+    const napi_status call_status =
+      napi_fast::CallFunctionStatus(env, expected_val, converter, args.size(), args.data(), raw_code);
+    if (call_status != napi_ok) [[unlikely]] {
+      return napi_fast::RaiseNapiStatusError(env, call_status);
+    }
+    double actual = -1;
+    if (!napi_fast::TryRawDouble(env, raw_code, actual)) [[unlikely]] {
+      throw Napi::Error::New(env, "Inconsistent extra argument conversion");
+    }
     if (actual == -1) {
-      return code;
+      return raw_code;
     }
     if (actual != expected) {
       throw Napi::Error::New(env, "Inconsistent extra argument conversion");
@@ -33,13 +45,15 @@ napi_value FFIFunction::MatchInferredExtras(napi_env env,
       StoreTypedExtraBits(bits + i * sizeof(uint64_t), plan.extra_types[i], plan.plan.signature.DirectAt(frame, i));
     }
     matched = true;
-    return code;
+    return raw_code;
   });
 }
 
-CTYPES_NOINLINE napi_value FFIFunction::InferredEntryWithSelf(napi_env env,
+CTYPES_NOINLINE napi_value FFIFunction::InferredEntryWithArgs(napi_env env,
                                                               napi_callback_info info,
-                                                              FFIFunction* self) noexcept {
+                                                              FFIFunction* self,
+                                                              std::span<napi_value> preloaded,
+                                                              size_t preloaded_argc) noexcept {
   Library* const lib = self->library_;
   ExtraCallCache* const mru = self->last_extra_cache_;
   if (self->scalar_as_buffer_ || !IsDirectScalarReturn(self->return_type_) || self->entry_defer_ ||
@@ -49,12 +63,19 @@ CTYPES_NOINLINE napi_value FFIFunction::InferredEntryWithSelf(napi_env env,
     return FastEntry<16>(env, info);
   }
   const size_t expected = mru->total_args;
-  std::array<napi_value, 16> args;
-  size_t argc = 0;
-  void* data = nullptr;
-  if (!napi_fast::TryGetArguments(env, info, std::span(args).first(expected), argc, data) || argc != expected)
-    [[unlikely]] {
+  if (preloaded_argc != 0 && preloaded_argc != expected) [[unlikely]] {
     return FastEntry<16>(env, info);
+  }
+  std::array<napi_value, 16> full_args;
+  std::span<napi_value> arg_span = preloaded;
+  if (preloaded_argc == 0 || expected > preloaded.size()) {
+    size_t argc = 0;
+    void* data = nullptr;
+    if (!napi_fast::TryGetArguments(env, info, std::span(full_args).first(expected), argc, data) || argc != expected)
+      [[unlikely]] {
+      return FastEntry<16>(env, info);
+    }
+    arg_span = std::span(full_args).first(expected);
   }
   aotffi::DirectCallFrame df;
   aotffi::InitDirectFrame(mru->plan.signature, df);
@@ -65,7 +86,7 @@ CTYPES_NOINLINE napi_value FFIFunction::InferredEntryWithSelf(napi_env env,
       return FastEntry<16>(env, info);
     }
     bool matched = false;
-    if (!self->MatchInferredExtras(env, *mru, std::span(args).first(expected), df, matched)) {
+    if (!self->MatchInferredExtras(env, *mru, arg_span, df, matched)) {
       return nullptr;
     }
     if (!matched) {
@@ -75,7 +96,7 @@ CTYPES_NOINLINE napi_value FFIFunction::InferredEntryWithSelf(napi_env env,
     for (size_t i = 0; i < expected; i++) {
       double d = 0;
       int32_t v = 0;
-      if (!napi_fast::TryRawDouble(env, args[i], d) || !TryExactInt(d, v)) [[unlikely]] {
+      if (!napi_fast::TryRawDouble(env, arg_span[i], d) || !TryExactInt(d, v)) [[unlikely]] {
         return FastEntry<16>(env, info);
       }
       StoreArgument(mru->plan.signature.DirectAt(df, i), v);
@@ -122,13 +143,21 @@ CTYPES_NOINLINE napi_value FFIFunction::InferredEntryWithSelf(napi_env env,
   return RawReturnScalar(env, self->return_type_, &out);
 }
 
+CTYPES_NOINLINE napi_value FFIFunction::InferredEntryWithSelf(napi_env env,
+                                                              napi_callback_info info,
+                                                              FFIFunction* self) noexcept {
+  return InferredEntryWithArgs(env, info, self, {}, 0);
+}
+
 napi_value FFIFunction::InferredEntry(napi_env env, napi_callback_info info) noexcept {
+  std::array<napi_value, 4> args;
   size_t argc = 0;
   void* data = nullptr;
-  if (!napi_fast::TryGetArityAndData(env, info, argc, data) || argc == 0) [[unlikely]] {
+  if (!napi_fast::TryGetArguments(env, info, args, argc, data) || argc == 0) [[unlikely]] {
     return FastEntry<16>(env, info);
   }
-  return InferredEntryWithSelf(env, info, static_cast<FFIFunction*>(data));
+  return InferredEntryWithArgs(env, info, static_cast<FFIFunction*>(data),
+                               std::span(args).first(std::min(argc, args.size())), argc);
 }
 
 CTYPES_NOINLINE napi_value FFIFunction::UnaryStringEntrySlow(napi_env env, napi_callback_info info) noexcept {
@@ -435,6 +464,53 @@ napi_value FFIFunction::DirectPointerCall(napi_env env, napi_callback_info info)
         }
         break;
       }
+      case CType::CTYPES_INT8:
+        if (!TryStoreNarrowNumber<int8_t>(env, val, df, slot)) [[unlikely]] {
+          return DirectPointerCallSlow(env, info);
+        }
+        break;
+      case CType::CTYPES_UINT8:
+        if (!TryStoreNarrowNumber<uint8_t>(env, val, df, slot)) [[unlikely]] {
+          return DirectPointerCallSlow(env, info);
+        }
+        break;
+      case CType::CTYPES_INT16:
+        if (!TryStoreNarrowNumber<int16_t>(env, val, df, slot)) [[unlikely]] {
+          return DirectPointerCallSlow(env, info);
+        }
+        break;
+      case CType::CTYPES_UINT16:
+        if (!TryStoreNarrowNumber<uint16_t>(env, val, df, slot)) [[unlikely]] {
+          return DirectPointerCallSlow(env, info);
+        }
+        break;
+      case CType::CTYPES_BOOL: {
+        bool b = false;
+        if (napi_fast::TryRawBool(env, val, b)) [[likely]] {
+          StoreDirectFrameSlot(df, slot, static_cast<uint8_t>(b ? 1 : 0));
+        } else if (double d = 0; napi_fast::TryRawDouble(env, val, d)) {
+          StoreDirectFrameSlot(df, slot, static_cast<uint8_t>(NumberTruth(d) ? 1 : 0));
+        } else {
+          return DirectPointerCallSlow(env, info);
+        }
+        break;
+      }
+      case CType::CTYPES_FLOAT: {
+        double d = 0;
+        if (!napi_fast::TryRawDouble(env, val, d)) [[unlikely]] {
+          return DirectPointerCallSlow(env, info);
+        }
+        StoreDirectFrameSlot(df, slot, static_cast<float>(d));
+        break;
+      }
+      case CType::CTYPES_DOUBLE: {
+        double d = 0;
+        if (!napi_fast::TryRawDouble(env, val, d)) [[unlikely]] {
+          return DirectPointerCallSlow(env, info);
+        }
+        StoreArgument(slot, d);
+        break;
+      }
       case CType::CTYPES_INT32: {
         double d = 0;
         int32_t v = 0;
@@ -482,6 +558,54 @@ napi_value FFIFunction::DirectPointerCall(napi_env env, napi_callback_info info)
           StoreArgument(slot, bits);
         } else {
           return DirectPointerCallSlow(env, info);
+        }
+        break;
+      }
+      case CType::CTYPES_LONG: {
+        if constexpr (sizeof(long) == sizeof(int64_t)) {
+          double d = 0;
+          int64_t v = 0;
+          if (napi_fast::TryRawDouble(env, val, d)) [[likely]] {
+            if (!TryExactInt(d, v)) [[unlikely]] {
+              return DirectPointerCallSlow(env, info);
+            }
+            StoreArgument(slot, static_cast<long>(v));
+          } else if (uint64_t bits; napi_fast::TryRawBigIntWord(env, val, bits)) {
+            StoreArgument(slot, static_cast<long>(bits));
+          } else {
+            return DirectPointerCallSlow(env, info);
+          }
+        } else {
+          double d = 0;
+          int32_t v = 0;
+          if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
+            return DirectPointerCallSlow(env, info);
+          }
+          StoreArgument(slot, static_cast<long>(v));
+        }
+        break;
+      }
+      case CType::CTYPES_ULONG: {
+        if constexpr (sizeof(unsigned long) == sizeof(uint64_t)) {
+          double d = 0;
+          uint64_t v = 0;
+          if (napi_fast::TryRawDouble(env, val, d)) [[likely]] {
+            if (!TryExactInt(d, v)) [[unlikely]] {
+              return DirectPointerCallSlow(env, info);
+            }
+            StoreArgument(slot, static_cast<unsigned long>(v));
+          } else if (uint64_t bits; napi_fast::TryRawBigIntWord(env, val, bits)) {
+            StoreArgument(slot, static_cast<unsigned long>(bits));
+          } else {
+            return DirectPointerCallSlow(env, info);
+          }
+        } else {
+          double d = 0;
+          uint32_t v = 0;
+          if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v)) [[unlikely]] {
+            return DirectPointerCallSlow(env, info);
+          }
+          StoreArgument(slot, static_cast<unsigned long>(v));
         }
         break;
       }
@@ -707,8 +831,11 @@ napi_callback FFIFunction::SelectDirectCallEntry(napi_callback default_callback,
       !scalar_as_buffer_ && IsDirectPointerReturn(return_type_) &&
       std::ranges::any_of(arg_types_, [](CType t) { return t == CType::CTYPES_POINTER; }) &&
       std::ranges::all_of(arg_types_, [](CType t) {
-        return t == CType::CTYPES_POINTER || t == CType::CTYPES_INT32 || t == CType::CTYPES_UINT32 ||
-               t == CType::CTYPES_INT64 || t == CType::CTYPES_UINT64 || t == CType::CTYPES_SIZE_T ||
+        return t == CType::CTYPES_POINTER || t == CType::CTYPES_INT8 || t == CType::CTYPES_UINT8 ||
+               t == CType::CTYPES_INT16 || t == CType::CTYPES_UINT16 || t == CType::CTYPES_BOOL ||
+               t == CType::CTYPES_FLOAT || t == CType::CTYPES_DOUBLE || t == CType::CTYPES_INT32 ||
+               t == CType::CTYPES_UINT32 || t == CType::CTYPES_INT64 || t == CType::CTYPES_UINT64 ||
+               t == CType::CTYPES_LONG || t == CType::CTYPES_ULONG || t == CType::CTYPES_SIZE_T ||
                t == CType::CTYPES_SSIZE_T;
       })) {
     aux_callback = &FFIFunction::ExtraPointerCall;

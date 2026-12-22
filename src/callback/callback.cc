@@ -1,7 +1,9 @@
 #include "callback/callback.h"
 
 #include "abi/call_platform.h"
-#include "addon.h"
+#include "callback/callback_common.h"
+#include "marshal/scalar_raw.h"
+#include "runtime/addon.h"
 #include "runtime/napi_fast.h"
 #include "types/types.h"
 
@@ -163,47 +165,7 @@ bool StoreJSCallbackResult(const Napi::Value& result, const CallbackBaseData& da
 
 // Conversione inline degli argomenti scalari/puntatori comuni (evita CToJS cross-TU).
 [[nodiscard]] CTYPES_ALWAYS_INLINE napi_value SimpleCallbackArgToJS(Napi::Env env, void* arg, CType type) {
-  switch (type) {
-    case CType::CTYPES_POINTER: {
-      void* const ptr = LoadAs<void*>(arg);
-      if (ptr == nullptr) [[unlikely]] {
-        return env.Null();
-      }
-      return napi_fast::PointerBigInt(env, reinterpret_cast<uintptr_t>(ptr));
-    }
-    case CType::CTYPES_INT8:
-      return napi_fast::Int32(env, LoadAs<int8_t>(arg));
-    case CType::CTYPES_UINT8:
-      return napi_fast::Uint32(env, LoadAs<uint8_t>(arg));
-    case CType::CTYPES_INT16:
-      return napi_fast::Int32(env, LoadAs<int16_t>(arg));
-    case CType::CTYPES_UINT16:
-      return napi_fast::Uint32(env, LoadAs<uint16_t>(arg));
-    case CType::CTYPES_BOOL:
-      return Napi::Boolean::New(env, LoadAs<uint8_t>(arg) != 0);
-    case CType::CTYPES_INT32:
-      return napi_fast::Int32(env, LoadAs<int32_t>(arg));
-    case CType::CTYPES_UINT32:
-      return napi_fast::Uint32(env, LoadAs<uint32_t>(arg));
-    case CType::CTYPES_INT64:
-      return napi_fast::Int64BigInt(env, LoadAs<int64_t>(arg));
-    case CType::CTYPES_UINT64:
-      return napi_fast::PointerBigInt(env, LoadAs<uint64_t>(arg));
-    case CType::CTYPES_SIZE_T:
-      return napi_fast::PointerBigInt(env, static_cast<uint64_t>(LoadAs<size_t>(arg)));
-    case CType::CTYPES_SSIZE_T:
-      return napi_fast::Int64BigInt(env, static_cast<int64_t>(LoadAs<ssize_t>(arg)));
-    case CType::CTYPES_LONG:
-      return napi_fast::Int64BigInt(env, static_cast<int64_t>(LoadAs<long>(arg)));
-    case CType::CTYPES_ULONG:
-      return napi_fast::PointerBigInt(env, static_cast<uint64_t>(LoadAs<unsigned long>(arg)));
-    case CType::CTYPES_DOUBLE:
-      return napi_fast::Double(env, LoadAs<double>(arg));
-    case CType::CTYPES_FLOAT:
-      return napi_fast::Double(env, static_cast<double>(LoadAs<float>(arg)));
-    default:
-      return CToJS(env, arg, type);
-  }
+  return SimpleScalarToJS(env, arg, type);
 }
 
 // Argomento di un callback: i primitivi con CToJS, le struct per valore come
@@ -540,7 +502,7 @@ void DispatchCallback(CallbackData* data, void* ret, void** args) {
   // Una Callback esegue JS solo sul thread che l'ha creata: chiamata da un
   // altro thread (es. una funzione C eseguita con callAsync che richiama il
   // puntatore) non può toccare V8. Per quei casi serve threadSafeCallback().
-  if (CurrentThreadId() != data->thread_id) [[unlikely]] {
+  if (!SameThreadId(CurrentThreadId(), data->thread_id)) [[unlikely]] {
     data->foreign_calls.store(true, std::memory_order_release);
     try {
       RecordCallbackError(data,
@@ -602,7 +564,7 @@ Callback::Callback(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Callback>(
   }
 
   data_ = std::make_shared<CallbackData>();
-  data_->thread_id = std::this_thread::get_id();
+  data_->thread_id = CurrentThreadId();
   data_->addon = env.GetInstanceData<CTypesAddon>();
   data_->js_function_ref = Napi::Persistent(PrepareCallbackFunction(info, *data_));
   data_->buffer_allocator_ref = CallbackBufferAllocator(info, data_->use_native_snapshot_pool);
@@ -630,9 +592,7 @@ Callback::Callback(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Callback>(
   // Il cleanup del FunctionReference verrà fatto in Release() o nel distruttore
   // N-API gestisce automaticamente il GC in modo thread-safe
 
-  // Imposta la proprietà pointer come BigInt (ottimizzazione per accesso frequente)
-  Napi::Object obj = info.This().As<Napi::Object>();
-  obj.Set("pointer", Napi::BigInt::New(env, reinterpret_cast<uint64_t>(data_->code_ptr)));
+  InstallCallbackPointerProperty(info, data_->code_ptr);
 }
 
 Callback::~Callback() {
@@ -652,25 +612,12 @@ void Callback::ReleaseResources(bool from_js) {
         !data_->foreign_calls.load(std::memory_order_acquire)) {
       data_->ReleaseClosure();
     }
-    if (!data_->js_function_ref.IsEmpty()) {
-      data_->js_function_ref.Reset();
-    }
-    if (!data_->error_handler_ref.IsEmpty()) {
-      data_->error_handler_ref.Reset();
-    }
-    data_->buffer_allocator_ref.Reset();
+    ResetCallbackRefs(*data_);
   }
 }
 
 Napi::Value Callback::GetPointer(const Napi::CallbackInfo& info) {
-  Napi::Env env = info.Env();
-
-  if (!data_ || data_->released.load()) {
-    Napi::Error::New(env, "Callback has been released").ThrowAsJavaScriptException();
-    return env.Undefined();
-  }
-
-  return Napi::BigInt::New(env, reinterpret_cast<uint64_t>(data_->code_ptr));
+  return CallbackGetPointer(info, data_.get(), "Callback has been released");
 }
 
 Napi::Value Callback::Release(const Napi::CallbackInfo& info) {
@@ -682,40 +629,11 @@ Napi::Value Callback::Release(const Napi::CallbackInfo& info) {
 }
 
 Napi::Value Callback::SetErrorHandler(const Napi::CallbackInfo& info) {
-  Napi::Env env = info.Env();
-
-  if (!data_ || data_->released.load()) {
-    Napi::Error::New(env, "Callback has been released").ThrowAsJavaScriptException();
-    return env.Undefined();
-  }
-
-  // null / undefined ripristina il warning di processo predefinito.
-  if (info.Length() < 1 || info[0].IsNull() || info[0].IsUndefined()) {
-    data_->error_handler_ref.Reset();
-    return env.Undefined();
-  }
-  if (!info[0].IsFunction()) {
-    Napi::TypeError::New(env, "Error handler must be a function").ThrowAsJavaScriptException();
-    return env.Undefined();
-  }
-
-  data_->error_handler_ref = Napi::Persistent(info[0].As<Napi::Function>());
-  return env.Undefined();
+  return CallbackSetErrorHandler(info, data_.get(), "Callback has been released");
 }
 
 Napi::Value Callback::GetLastError(const Napi::CallbackInfo& info) {
-  Napi::Env env = info.Env();
-
-  if (!data_) {
-    return env.Null();
-  }
-
-  std::scoped_lock lock(data_->error_mutex);
-  if (data_->last_error.empty()) {
-    return env.Null();
-  }
-
-  return Napi::String::New(env, data_->last_error);
+  return CallbackGetLastError(info, data_.get());
 }
 
 }  // namespace ctypes

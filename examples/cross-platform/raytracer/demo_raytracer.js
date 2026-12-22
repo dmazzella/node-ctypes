@@ -6,7 +6,9 @@ import { FLAG_WINDOW_HIDDEN, KEY_SPACE, MOUSE_BUTTON_LEFT } from "../vendor/rayl
 import { openTracer } from "./bindings.js";
 import { createScene } from "./scene.js";
 
-const widths = [64, 96, 128, 160, 192, 256, 320];
+const widths = [64, 96, 128, 160, 192, 256, 320, 384, 480, 640, 800, 960];
+const minWidth = 16;
+const maxWidth = 7680;
 
 function selfTest(intersect, width) {
   const center = { x: 1, y: 0, z: 0 };
@@ -109,7 +111,8 @@ async function showWindow(tracer, width, frames, hidden) {
     windowReady = rl.IsWindowReady();
     if (!windowReady) throw new Error("No usable raylib window; use --snapshot or --bench without a display");
     rl.SetTargetFPS(60);
-    let index = widths.indexOf(width);
+    const steps = widths.includes(width) ? widths : [...widths, width].sort((a, b) => a - b);
+    let index = steps.indexOf(width);
     let seconds = 0;
     let paused = false;
     let previous = performance.now();
@@ -117,13 +120,13 @@ async function showWindow(tracer, width, frames, hidden) {
     while (presented < frames && !rl.WindowShouldClose()) {
       const mouse = rl.GetMousePosition();
       if (rl.IsMouseButtonDown(MOUSE_BUTTON_LEFT) && mouse.y >= footer && mouse.x >= trackX - 10 && mouse.x <= trackX + trackW + 10) {
-        index = Math.round(Math.max(0, Math.min(1, (mouse.x - trackX) / trackW)) * (widths.length - 1));
+        index = Math.round(Math.max(0, Math.min(1, (mouse.x - trackX) / trackW)) * (steps.length - 1));
       }
       if (rl.IsKeyPressed(263)) index = Math.max(0, index - 1);
-      if (rl.IsKeyPressed(262)) index = Math.min(widths.length - 1, index + 1);
+      if (rl.IsKeyPressed(262)) index = Math.min(steps.length - 1, index + 1);
       if (rl.IsKeyPressed(KEY_SPACE)) paused = !paused;
-      if (scene?.width !== widths[index]) {
-        scene = createScene(widths[index]);
+      if (scene?.width !== steps[index]) {
+        scene = createScene(steps[index]);
         const next = rl.LoadTextureFromImage(imageOf(scene));
         if (!next.id) throw new Error(`Could not allocate ${scene.width}x${scene.height} display texture`);
         if (texture) rl.UnloadTexture(texture);
@@ -148,7 +151,7 @@ async function showWindow(tracer, width, frames, hidden) {
       rl.DrawText(`${paused ? "PAUSED" : "ORBIT"}   [SPACE]     ${w} x ${h}   [< >]`, 20, footer + 13, 17, muted);
       rl.DrawText("DETAIL", 483, footer + 13, 17, white);
       rl.DrawRectangle(trackX, footer + 18, trackW, 4, muted);
-      rl.DrawCircleV({ x: trackX + (trackW * index) / (widths.length - 1), y: footer + 20 }, 8, cyan);
+      rl.DrawCircleV({ x: trackX + (trackW * index) / (steps.length - 1), y: footer + 20 }, 8, cyan);
       rl.EndDrawing();
       presented++;
       await setImmediate();
@@ -178,7 +181,9 @@ const { values } = parseArgs({
 
 const width = Number(values.width);
 const frames = values.frames === undefined ? (values.bench ? 12 : Infinity) : Number(values.frames);
-if (!widths.includes(width)) throw new RangeError(`--width must be one of ${widths.join(", ")}`);
+if (!Number.isSafeInteger(width) || width < minWidth || width > maxWidth || width % 16 !== 0) {
+  throw new RangeError(`--width must be a multiple of 16 between ${minWidth} and ${maxWidth}`);
+}
 if (values.frames !== undefined && (!Number.isSafeInteger(frames) || frames < 1)) throw new RangeError("--frames must be a positive integer");
 if ([values.bench, values["self-test"], values.snapshot !== undefined].filter(Boolean).length > 1) {
   throw new Error("Choose only one of --bench, --self-test or --snapshot");
