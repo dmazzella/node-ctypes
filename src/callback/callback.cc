@@ -673,7 +673,7 @@ void InvokeCallbackScopeless(napi_env env,
   }
   [[maybe_unused]] uint32_t suspended_scopeless = 0;
   [[maybe_unused]] uint64_t scopeless_epoch_before = 0;
-  const auto suspend_scopeless = [&]() noexcept CTYPES_INLINE_LAMBDA {
+  const auto suspend_scopeless = [&]() CTYPES_INLINE_LAMBDA {
     if constexpr (UseScopelessCache) {
       if (addon != nullptr) [[likely]] {
         scopeless_epoch_before = addon->scopeless_cache_epoch;
@@ -681,7 +681,7 @@ void InvokeCallbackScopeless(napi_env env,
       }
     }
   };
-  const auto resume_scopeless = [&]() noexcept CTYPES_INLINE_LAMBDA {
+  const auto resume_scopeless = [&]() CTYPES_INLINE_LAMBDA {
     if constexpr (UseScopelessCache) {
       if (addon != nullptr) [[likely]] {
         addon->ResumeScopelessCallbacks(suspended_scopeless, scopeless_epoch_before);
