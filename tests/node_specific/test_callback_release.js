@@ -89,27 +89,24 @@ describe("callback release while in use", function () {
     assert.equal(calls, 1);
   });
 
-  it("pointer after release throws", function () {
-    const sync = c.callback(() => 0, c.c_int, []);
-    assert.equal(typeof sync.pointer, "bigint");
-    sync.release();
-    const threadSafe = c.threadSafeCallback(() => 0, c.c_int, []);
-    assert.equal(typeof threadSafe.pointer, "bigint");
-    threadSafe.release();
-    const rawSync = new c.Callback(() => 0, c.CType.INT32, []);
-    const rawThreadSafe = new c.ThreadSafeCallback(() => 0, c.CType.INT32, []);
-    rawSync.release();
-    rawThreadSafe.release();
-    assert.throws(() => sync.pointer, { message: "Callback has been released" });
-    assert.throws(() => rawSync.pointer, { message: "Callback has been released" });
-    assert.throws(() => sync._as_parameter_, { message: "Callback has been released" });
-    assert.throws(() => threadSafe.pointer, { message: "ThreadSafeCallback has been released" });
-    assert.throws(() => rawThreadSafe.pointer, { message: "ThreadSafeCallback has been released" });
-    // A second release() is a no-op.
-    sync.release();
-    threadSafe.release();
-    rawSync.release();
-    rawThreadSafe.release();
+  it("pointer after release throws", async function () {
+    for (const [create, message] of [
+      [() => c.callback(() => 0, c.c_int, []), "Callback has been released"],
+      [() => new c.Callback(() => 0, c.CType.INT32, []), "Callback has been released"],
+      [() => c.threadSafeCallback(() => 0, c.c_int, []), "ThreadSafeCallback has been released"],
+      [() => new c.ThreadSafeCallback(() => 0, c.CType.INT32, []), "ThreadSafeCallback has been released"],
+    ]) {
+      (() => {
+        const cb = create();
+        assert.equal(typeof cb.pointer, "bigint");
+        cb.release();
+        assert.throws(() => cb.pointer, { message });
+        assert.throws(() => cb._as_parameter_, { message });
+        // A second release() is a no-op.
+        cb.release();
+      })();
+      await collectReleasedCallbacks(gc);
+    }
   });
 
   it("passing a released wrapper as an argument throws", async function () {
