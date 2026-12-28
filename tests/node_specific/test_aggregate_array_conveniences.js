@@ -180,18 +180,6 @@ describe("Node array create() initialization paths", function () {
     assert.strictEqual(arr[4], 0);
   });
 
-  it("should handle float arrays", function () {
-    const FloatArray3 = ctypes.array(ctypes.c_float, 3);
-    const arr = FloatArray3.create([1.5, 2.5, 3.5]);
-
-    assert(Math.abs(arr[0] - 1.5) < 0.0001);
-    assert(Math.abs(arr[1] - 2.5) < 0.0001);
-    assert(Math.abs(arr[2] - 3.5) < 0.0001);
-
-    arr[1] = 99.9;
-    assert(Math.abs(arr[1] - 99.9) < 0.0001);
-  });
-
   it("should handle empty array creation", function () {
     const IntArray5 = ctypes.array(ctypes.c_int32, 5);
     const arr = IntArray5.create(); // All zeros

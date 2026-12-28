@@ -597,6 +597,90 @@ describe("Native callback ABI", { skip: !existsSync(fixture) && "native fixture 
     });
   }
 
+  for (const mode of ["ordinary", "thread-safe", "worker"]) {
+    // CPython calls the handler through its type (tp_call): an instance-level
+    // __call__ is ignored, so own call/apply properties must be ignored too.
+    it(`${mode} callbacks invoke the handler directly with exact arity, undefined receiver and C-data arguments`, async () => {
+      class Subclassed extends c.c_int32 {}
+      for (const type of [c.c_int32, Subclassed]) {
+        for (const values of [[], [3], [3, 4], [3, 4, 5], [1, 2, 3, 4, 5, 6, 7, 8, 9]]) {
+          const types = values.map(() => type);
+          const make = mode === "ordinary" ? c.callback : c.threadSafeCallback;
+          const handler = function (...args) {
+            assert.equal(this, undefined);
+            const received = type === c.c_int32 ? args : args.map((arg) => (assert.ok(arg instanceof Subclassed), arg.value));
+            assert.deepEqual(received, values);
+            // CPython: an integer result must be an int, not a C-data instance.
+            return received.reduce((sum, value) => sum + value, 0);
+          };
+          handler.call = () => 99;
+          handler.apply = () => 99;
+          const callback = make(handler, c.c_int32, types);
+          const fn = c.CFUNCTYPE(c.c_int32, ...types)(callback.pointer);
+          try {
+            assert.equal(
+              mode === "worker" ? await fn.callAsync(...values) : fn(...values),
+              values.reduce((sum, value) => sum + value, 0),
+            );
+          } finally {
+            callback.release();
+          }
+        }
+      }
+    });
+
+    it(`${mode} callbacks retain fallback diagnostics for errors without a message`, async () => {
+      const make = mode === "ordinary" ? c.callback : c.threadSafeCallback;
+      const callback = make(
+        () => {
+          throw new Error();
+        },
+        c.c_int8,
+        [c.c_int8],
+      );
+      const fn = lib.func("fixture_callback_i8", c.c_int8, [c.c_void_p, c.c_int8]);
+      const errors = [];
+      callback._callback.setErrorHandler((message) => errors.push(message));
+      const expected = mode === "ordinary" ? "Unknown error in callback" : mode === "worker" ? "Unknown error in thread-safe callback (external thread)" : "Unknown error in thread-safe callback";
+      try {
+        assert.equal(mode === "worker" ? await fn.callAsync(callback, 7) : fn(callback, 7), 0);
+        assert.equal(callback._callback.getLastError(), expected);
+        assert.deepEqual(errors, [expected]);
+      } finally {
+        callback.release();
+      }
+    });
+
+    it(`${mode} callback return conversion failures zero the result and retain diagnostics`, async () => {
+      const make = mode === "ordinary" ? c.callback : c.threadSafeCallback;
+      const callback = make(() => function invalidCallbackResult() {}, c.c_uint16, [c.c_uint16]);
+      const fn = lib.func("fixture_callback_u16", c.c_uint16, [c.c_void_p, c.c_uint16]);
+      callback._callback.setErrorHandler(() => {});
+      try {
+        assert.equal(mode === "worker" ? await fn.callAsync(callback, 65535) : fn(callback, 65535), 0);
+        assert.match(callback._callback.getLastError(), /function.*cannot be interpreted/);
+      } finally {
+        callback.release();
+      }
+    });
+  }
+
+  it("invalid callback CIFs fail before closure allocation and tolerate partial cleanup", () => {
+    for (const Callback of [c.Callback, c.ThreadSafeCallback]) {
+      assert.throws(() => new Callback(() => 1, c.CType.INT32, [new c.StructType()]), /Failed to prepare callback CIF/);
+    }
+  });
+
+  it("repeated release remains idempotent for both callback resource owners", () => {
+    for (const make of [c.callback, c.threadSafeCallback]) {
+      const callback = make((value) => value, c.c_int32, [c.c_int32]);
+      assert.equal(callback._callback.getPointer(), callback.pointer);
+      callback.release();
+      callback.release();
+      assert.throws(() => callback._callback.getPointer(), /has been released/);
+    }
+  });
+
   it("reports callback pool stats via getCallbackPoolStats()", () => {
     const before = c.getCallbackPoolStats();
     assert.ok(before.capacity > 0);

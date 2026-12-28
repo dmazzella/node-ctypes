@@ -238,49 +238,6 @@ CTYPES_ALWAYS_INLINE void StoreTypedExtraBitsToDirectFrame(const std::byte* bits
   }
 }
 
-[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryExtractVoidPtrEntryArg(napi_env env,
-                                                                  const napi_fast::ScalarBoxArena* arena,
-                                                                  napi_value val,
-                                                                  uintptr_t& out_addr) noexcept {
-  napi_valuetype kind = napi_undefined;
-  if (!napi_fast::TryRawType(env, val, kind)) [[unlikely]] {
-    return false;
-  }
-  if (kind == napi_null || kind == napi_undefined) {
-    out_addr = 0;
-    return true;
-  }
-  if (kind == napi_bigint) {
-    uint64_t word = 0;
-    if (!napi_fast::TryRawBigIntWord(env, val, word)) [[unlikely]] {
-      return false;
-    }
-    out_addr = static_cast<uintptr_t>(word);
-    return true;
-  }
-  if (kind == napi_number) {
-    double d = 0;
-    int64_t v64 = 0;
-    if (!napi_fast::TryRawDouble(env, val, d) || !TryExactInt(d, v64)) [[unlikely]] {
-      return false;
-    }
-    out_addr = static_cast<uintptr_t>(static_cast<uint64_t>(v64));
-    return true;
-  }
-  if (kind == napi_object) {
-    if (napi_fast::TryRawViewData(env, val) != nullptr) {
-      return false;
-    }
-    bool invalidated = false;
-    return napi_fast::TryUnwrapPointerFastBoxKnownObject(env, arena, val, out_addr, invalidated);
-  }
-  if (kind == napi_function) {
-    bool invalidated = false;
-    return napi_fast::TryUnwrapPointerFastBoxKnownObject(env, arena, val, out_addr, invalidated);
-  }
-  return false;
-}
-
 template <typename StoreFn>
 [[nodiscard]] CTYPES_ALWAYS_INLINE bool TryStoreRawScalarWith(napi_env env,
                                                               napi_value val,

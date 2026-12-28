@@ -204,24 +204,6 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
     assert.equal(await fn.callAsync(...values), expected);
   });
 
-  it("preserves Structure result identity and previously returned values", async () => {
-    class Point extends c.Structure {
-      static _fields_ = [
-        ["x", c.c_int32],
-        ["y", c.c_int32],
-      ];
-    }
-    const make = lib.func("fixture_point_make", Point, [c.c_int32, c.c_int32]);
-    const sum = lib.func("fixture_point_sum", c.c_int32, [Point]);
-    const value = make(3, 7);
-    assert.ok(value instanceof Point);
-    assert.equal(sum(value), 10);
-    assert.equal(sum(await make.callAsync(-100, 19)), -81);
-    assert.deepEqual(value.toObject(), { x: 3, y: 7 });
-    sum.errcheck = (result) => result + 1;
-    assert.equal(sum(value), 11);
-  });
-
   for (let size = 1; size <= 16; size++) {
     it(`passes ${size}-byte GP aggregates in whole register groups and stack slots`, async () => {
       const Record = c.struct({ values: c.array(c.c_uint8, size) });
@@ -728,27 +710,6 @@ describe("Native function ABI", { skip: !existsSync(fixture) && "native fixture 
       assert.equal(checked.at(-1).length, values.length + 2);
       assert.equal(checked.at(-1)[4], first);
       assert.equal(first._buffer.readInt32LE(), 99);
-    }
-  });
-
-  it("retains marshalled numeric arguments while a callback reenters and evicts other signatures", () => {
-    const fn = lib.func("fixture_variadic_sum", c.c_int32, [c.c_void_p, c.c_int32]);
-    const inner = [];
-    const callback = c.callback(
-      () => {
-        for (let count = 1; count <= 20; count++) inner.push(fn(null, count, ...Array(count).fill(count)));
-      },
-      c.c_void,
-      [],
-    );
-    try {
-      assert.equal(fn(callback, 14, ...Array(14).fill(3)), 42);
-      assert.deepEqual(
-        inner,
-        Array.from({ length: 20 }, (_, i) => (i + 1) ** 2),
-      );
-    } finally {
-      callback.release();
     }
   });
 

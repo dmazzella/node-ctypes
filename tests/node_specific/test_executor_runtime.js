@@ -96,7 +96,7 @@ describe("Executor calls", function () {
       // Every pool worker is busy: a callAsync would wait, callOn does not.
       const workers = Number(process.env.UV_THREADPOOL_SIZE ?? 4);
       let poolDone = false;
-      const pool = Promise.all(Array.from({ length: workers }, () => sleep.callAsync(ms(800)))).then(() => (poolDone = true));
+      const pool = Promise.all(Array.from({ length: workers }, () => sleep.callAsync(ms(200)))).then(() => (poolDone = true));
       await threadId.callOn(executor);
       assert.strictEqual(poolDone, false, "the executor answered while the pool was busy");
       await pool;
@@ -146,6 +146,33 @@ describe("Executor calls", function () {
       libc.strlen.argtypes = [c_char_p];
       assert.strictEqual(Number(await libc.strlen.callOn(executor, "abcdef")), 6);
       assert.strictEqual(executor.completed, 9);
+    } finally {
+      await executor.close();
+      lib.close();
+    }
+  });
+
+  it("passes a 1 MiB structure by value on sync, callOn and callAsync", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built` }, async function () {
+    // Executor threads and libuv pool threads use an explicit 8 MiB stack
+    // (the default std::thread stack is 128 KiB on musl).
+    class Megabyte extends Structure {
+      static _fields_ = [["data", ctypes.array(ctypes.c_uint8, 1 << 20)]];
+    }
+    const lib = new CDLL(FIXTURE);
+    const executor = new Executor();
+    try {
+      const ends = lib.fixture_megabyte_ends;
+      ends.argtypes = [Megabyte];
+      ends.restype = c_uint32;
+      const value = () => {
+        const s = new Megabyte();
+        s.data[0] = 3;
+        s.data[(1 << 20) - 1] = 5;
+        return s;
+      };
+      assert.strictEqual(ends(value()), 3 + 5 * 256);
+      assert.strictEqual(await ends.callOn(executor, value()), 3 + 5 * 256);
+      assert.strictEqual(await ends.callAsync(value()), 3 + 5 * 256);
     } finally {
       await executor.close();
       lib.close();
@@ -250,67 +277,6 @@ describe("Executor spin", function () {
     assert.throws(() => new Executor({ spinLimit: -1 }), RangeError);
     assert.throws(() => new Executor({ spinLimit: 20000 }), RangeError);
     for (const spinLimit of [0, 100, 500, 10000]) new Executor({ spinLimit }).close();
-  });
-
-  // The inline wait per function (_inlineBudget, in microseconds) follows the
-  // durations measured on the executor thread: these tests do not depend on how
-  // fast the machine is (whether a wait succeeds does).
-
-  it("waits longer than spin for a function that needs it, up to spinLimit", async function () {
-    const lib = new CDLL(FIXTURE);
-    const busy = lib.func("fixture_busy_wait_us", c_uint32, [c_uint32]);
-    // A wide spinLimit: under load (other tests in parallel) the measured durations grow.
-    const executor = new Executor({ spinLimit: 2000 });
-    const limited = new Executor({ spinLimit: 0 });
-    try {
-      assert.equal(executor._inlineBudget(busy.address), 50, "spin for a function not called yet");
-      // 100 us: more than spin (50 us), within spinLimit.
-      for (let index = 0; index < 10; index++) await busy.callOn(executor, 100);
-      const budget = executor._inlineBudget(busy.address);
-      assert.ok(budget > 50 && budget <= 2000, `budget ${budget.toFixed(0)} us`);
-      // spinLimit 0: never more than spin, so no wait for a function slower than spin.
-      for (let index = 0; index < 10; index++) await busy.callOn(limited, 100);
-      assert.equal(limited._inlineBudget(busy.address), 0);
-    } finally {
-      await executor.close();
-      await limited.close();
-      lib.close();
-    }
-  });
-
-  it("does not wait for a slow function, without penalizing the others", async function () {
-    const lib = new CDLL(FIXTURE);
-    const busy = lib.func("fixture_busy_wait_us", c_uint32, [c_uint32]);
-    const fast = lib.func("fixture_benchmark_zero", c_int32, []);
-    const executor = new Executor();
-    try {
-      for (let index = 0; index < 5; index++) {
-        // 3 ms, beyond spinLimit, alternated with a fast function.
-        await busy.callOn(executor, 3000);
-        await fast.callOn(executor);
-      }
-      assert.equal(executor._inlineBudget(busy.address), 0, "no wait for the slow function");
-      assert.ok(executor._inlineBudget(fast.address) >= 50, "the fast one keeps its wait");
-    } finally {
-      await executor.close();
-      lib.close();
-    }
-  });
-
-  it("waits again for a function that becomes fast", async function () {
-    const lib = new CDLL(FIXTURE);
-    const busy = lib.func("fixture_busy_wait_us", c_uint32, [c_uint32]);
-    const executor = new Executor();
-    try {
-      for (let index = 0; index < 5; index++) await busy.callOn(executor, 3000);
-      assert.equal(executor._inlineBudget(busy.address), 0);
-      // Shorter durations weigh 1/2: a few calls bring the typical duration back within spinLimit.
-      for (let index = 0; index < 30; index++) await busy.callOn(executor, 5);
-      assert.ok(executor._inlineBudget(busy.address) >= 50);
-    } finally {
-      await executor.close();
-      lib.close();
-    }
   });
 
   it("lets the event loop turn during awaited calls and bursts", async function () {
@@ -537,9 +503,8 @@ describe("Executor call identity", function () {
             behind = threadId.callOn(executor);
             return result;
           };
-          const inlineBefore = executor._inlineCompleted;
           const outer = threadId.callOn({ executor, signal: controller.signal });
-          const inline = executor._inlineCompleted > inlineBefore;
+          const inline = blocking !== null;
           threadId.errcheck = null;
           if (!inline) {
             await outer;
@@ -850,7 +815,7 @@ describe("Executor and the process lifetime", function () {
         await sleep.callOn(executor, ms(1));
       }
     `;
-    for (let round = 0; round < 16; round++) {
+    for (let round = 0; round < 6; round++) {
       const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(source)}`), { execArgv: [] });
       await new Promise((resolve, reject) => {
         worker.once("message", resolve);

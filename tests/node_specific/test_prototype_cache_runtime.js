@@ -8,7 +8,6 @@ import { after, before, describe, it } from "node:test";
 import v8 from "node:v8";
 import vm from "node:vm";
 import * as c from "node-ctypes";
-import { createTypeKey } from "../../lib/utils/cache.js";
 
 v8.setFlagsFromString("--expose-gc");
 const gc = vm.runInNewContext("gc");
@@ -38,39 +37,6 @@ describe("prototype signature interning", function () {
     assert.notEqual(c.CFUNCTYPE(first, first), c.CFUNCTYPE(second, second));
     // Python: a type needs from_param ("item 1 in _argtypes_ has no from_param method").
     assert.throws(() => c.CFUNCTYPE("int32", "int32"), { name: "TypeError", message: "item 1 in _argtypes_ has no from_param method" });
-  });
-
-  it("does not use mutable public metadata as the cache key or native signature", function () {
-    class Int extends c.c_int32 {}
-    const type = c.CFUNCTYPE(Int, Int);
-    type.restype = c.c_uint32;
-    type.argtypes[0] = c.c_uint32;
-    assert.equal(c.CFUNCTYPE(Int, Int), type);
-    assert.notEqual(c.CFUNCTYPE(c.c_uint32, c.c_uint32), type);
-    assert.notEqual(c.CFUNCTYPE(c.c_uint32, Int), type);
-    const callback = type((value) => {
-      assert.ok(value instanceof Int);
-      return value.value;
-    });
-    callback.release();
-  });
-
-  it("uses weak identity keys that distinguish primitive representations", async function () {
-    const key = createTypeKey();
-    assert.notEqual(key(5), key("5"));
-    assert.notEqual(key(null), key("null"));
-    assert.notEqual(key(undefined), key("undefined"));
-    const stable = {};
-    assert.equal(key(stable), key(stable));
-    assert.notEqual(key(stable), key({}));
-    function abandon() {
-      const value = {};
-      key(value);
-      return new WeakRef(value);
-    }
-    const reference = abandon();
-    await collect();
-    assert.equal(reference.deref(), undefined);
   });
 
   it("collects unused builtin signatures and recreates a valid canonical type", async function () {
@@ -263,6 +229,9 @@ describe("interned prototype bindings", { skip: !existsSync(fixture) && `${fixtu
     const type = c.CFUNCTYPE(c.c_int32, Value);
     type.restype = c.c_uint32;
     type.argtypes[0] = c.c_uint32;
+    assert.equal(c.CFUNCTYPE(c.c_int32, Value), type);
+    assert.notEqual(c.CFUNCTYPE(c.c_uint32, c.c_uint32), type);
+    assert.notEqual(c.CFUNCTYPE(c.c_uint32, Value), type);
     const fn = type(["fixture_scalar_i32", lib]);
     assert.equal(fn(-7), -7);
     const callback = type((value) => {

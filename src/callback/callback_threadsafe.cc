@@ -432,6 +432,7 @@ Napi::Value ThreadSafeCallback::Drain(const Napi::CallbackInfo& info) {
     pending = data_->pending;
   }
   size_t count = 0;
+  const CTypesAddon::ScopelessCallbacks scopeless(data_->addon);
   const auto fn = data_->js_function_ref.Value();
   for (const auto& call : pending) {
     if (DispatchThreadSafeCallback(info.Env(), fn, data_.get(), call.get())) {

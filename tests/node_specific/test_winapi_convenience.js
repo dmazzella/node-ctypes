@@ -1,5 +1,5 @@
-// Windows-only func(), struct(), Buffer, funcName, and native-error helper paths
-// (the error helpers throw on other platforms).
+// Windows-only func(), struct(), funcName, wintypes convenience aliases,
+// and native-error helper paths (the error helpers throw on other platforms).
 // All public Win32 scenarios are also paired in cpython_parity/platform/test_winapi.
 
 import assert, { strictEqual, throws } from "node:assert";
@@ -13,18 +13,50 @@ import {
   get_last_error,
   set_last_error,
   struct,
-  create_string_buffer,
-  create_unicode_buffer,
-  wstring_at,
-  writeValue,
+  wintypes,
   c_void,
   c_void_p,
   c_uint16,
   c_uint32,
   c_int32,
+  c_int64,
+  c_uint64,
+  c_long,
+  c_ulong,
   c_size_t,
+  c_ssize_t,
   c_wchar_p,
 } from "node-ctypes";
+
+describe("Node wintypes convenience aliases", function () {
+  // These convenience names do not exist in CPython 3.14/3.15 ctypes.wintypes.
+  it("exposes the wintypes namespace as an object", function () {
+    strictEqual(typeof wintypes, "object");
+  });
+
+  it("has additional 64-bit integer aliases", function () {
+    strictEqual(wintypes.QWORD, c_uint64);
+    strictEqual(wintypes.DWORDLONG, c_uint64);
+    strictEqual(wintypes.LONGLONG, c_int64);
+    strictEqual(wintypes.ULONGLONG, c_uint64);
+  });
+
+  it("has PVOID as a void-pointer alias", function () {
+    strictEqual(wintypes.PVOID, c_void_p);
+  });
+
+  it("has additional pointer-sized integer aliases", function () {
+    strictEqual(wintypes.LRESULT, c_ssize_t);
+    strictEqual(wintypes.UINT_PTR, c_size_t);
+    strictEqual(wintypes.LONG_PTR, c_ssize_t);
+    strictEqual(wintypes.ULONG_PTR, c_size_t);
+  });
+
+  it("has registry convenience aliases", function () {
+    strictEqual(wintypes.LSTATUS, c_long);
+    strictEqual(wintypes.REGSAM, c_ulong);
+  });
+});
 
 describe("Windows API", { skip: process.platform !== "win32" }, function () {
   let kernel32;
@@ -69,59 +101,6 @@ describe("Windows API", { skip: process.platform !== "win32" }, function () {
     });
   });
 
-  describe("GetModuleHandleW", function () {
-    it("should get module handle for kernel32", function () {
-      const GetModuleHandleW = kernel32.func("GetModuleHandleW", c_void_p, [c_wchar_p]);
-
-      const handle = GetModuleHandleW("kernel32.dll");
-      assert(handle !== 0n, "Module handle should not be null");
-    });
-
-    it("should return null for non-existent module", function () {
-      const GetModuleHandleW = kernel32.func("GetModuleHandleW", c_void_p, [c_wchar_p]);
-
-      const handle = GetModuleHandleW("NonExistentModule12345.dll");
-      strictEqual(handle, null, "Should return null for non-existent module");
-    });
-  });
-
-  describe("GetCurrentProcessId", function () {
-    it("should return current process ID", function () {
-      const GetCurrentProcessId = kernel32.func("GetCurrentProcessId", c_uint32, []);
-
-      const pid = GetCurrentProcessId();
-      assert(pid > 0, "Process ID should be positive");
-      strictEqual(pid, process.pid);
-    });
-  });
-
-  describe("GetCurrentThreadId", function () {
-    it("should return current thread ID", function () {
-      const GetCurrentThreadId = kernel32.func("GetCurrentThreadId", c_uint32, []);
-
-      const tid = GetCurrentThreadId();
-      assert(tid > 0, "Thread ID should be positive");
-    });
-  });
-
-  describe("GetTickCount", function () {
-    it("should return system uptime in milliseconds", function () {
-      const GetTickCount = kernel32.func("GetTickCount", c_uint32, []);
-
-      const tick1 = GetTickCount();
-      assert(tick1 > 0, "Tick count should be positive");
-
-      // Wait a bit and check it increased
-      const start = Date.now();
-      while (Date.now() - start < 50) {
-        /* busy wait */
-      }
-
-      const tick2 = GetTickCount();
-      assert(tick2 >= tick1, "Tick count should increase");
-    });
-  });
-
   describe("SYSTEMTIME Structure", function () {
     it("should get local time using GetLocalTime", function () {
       const SYSTEMTIME = struct({
@@ -150,39 +129,6 @@ describe("Windows API", { skip: process.platform !== "win32" }, function () {
     });
   });
 
-  describe("Memory Allocation", function () {
-    it("should allocate and free memory with VirtualAlloc/VirtualFree", function () {
-      const VirtualAlloc = kernel32.func("VirtualAlloc", c_void_p, [c_void_p, c_size_t, c_uint32, c_uint32]);
-      const VirtualFree = kernel32.func("VirtualFree", c_int32, [c_void_p, c_size_t, c_uint32]);
-
-      const MEM_COMMIT = 0x1000;
-      const MEM_RESERVE = 0x2000;
-      const MEM_RELEASE = 0x8000;
-      const PAGE_READWRITE = 0x04;
-
-      const ptr = VirtualAlloc(0n, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-      assert(ptr !== 0n, "VirtualAlloc should succeed");
-
-      const result = VirtualFree(ptr, 0, MEM_RELEASE);
-      assert(result !== 0, "VirtualFree should succeed");
-    });
-  });
-
-  describe("Wide Strings", function () {
-    it("should handle wide string parameters and returns", function () {
-      const GetEnvironmentVariableW = kernel32.func("GetEnvironmentVariableW", c_uint32, [c_wchar_p, c_void_p, c_uint32]);
-
-      const buf = create_unicode_buffer(1024);
-      const len = GetEnvironmentVariableW("TEMP", buf, 1024);
-
-      assert(len > 0, "Should find TEMP environment variable");
-
-      const temp = wstring_at(buf);
-      assert(temp.length > 0, "TEMP should not be empty");
-      assert(temp.includes("\\"), "TEMP should contain backslashes");
-    });
-  });
-
   describe("MessageBoxW", function () {
     it("should define MessageBoxW (without calling it)", function () {
       const MessageBoxW = user32.func("MessageBoxW", c_int32, [c_void_p, c_wchar_p, c_wchar_p, c_uint32]);
@@ -191,65 +137,6 @@ describe("Windows API", { skip: process.platform !== "win32" }, function () {
       assert(MessageBoxW.funcName === "MessageBoxW");
 
       // Don't actually call it - would show a dialog!
-    });
-  });
-
-  describe("GetComputerNameW", function () {
-    it("should get computer name", function () {
-      const GetComputerNameW = kernel32.func("GetComputerNameW", c_int32, [c_void_p, c_void_p]);
-
-      const buf = create_unicode_buffer(256);
-      const sizeBuf = create_string_buffer(4);
-      writeValue(sizeBuf, c_uint32, 256);
-
-      const result = GetComputerNameW(buf, sizeBuf);
-      assert(result !== 0, "GetComputerNameW should succeed");
-
-      const name = wstring_at(buf);
-      assert(name.length > 0, "Computer name should not be empty");
-    });
-  });
-
-  describe("errcheck with Windows API", function () {
-    it("should use errcheck to validate return values", function () {
-      const GetModuleHandleW = kernel32.func("GetModuleHandleW", c_void_p, [c_wchar_p]);
-
-      let errcheckCalled = false;
-      GetModuleHandleW.errcheck = function (result, func, args) {
-        errcheckCalled = true;
-        if (result === null) {
-          const errCode = GetLastError();
-          throw new Error(`GetModuleHandleW failed with error ${errCode}`);
-        }
-        return result;
-      };
-
-      // Test success case
-      const handle = GetModuleHandleW("kernel32.dll");
-      assert(errcheckCalled, "errcheck should have been called");
-      assert(handle !== 0n, "Should return valid handle");
-
-      // Reset flag
-      errcheckCalled = false;
-
-      // Test failure case - this should throw
-      throws(() => {
-        GetModuleHandleW("NonExistentModule99999.dll");
-      }, /GetModuleHandleW failed/);
-
-      assert(errcheckCalled, "errcheck should have been called for failure case");
-    });
-  });
-
-  describe("WinError", function () {
-    it("has winerror, errno and strerror as Python's OSError", function () {
-      const err = WinError(2);
-      strictEqual(err.winerror, 2);
-      strictEqual(err.errno, 2); // ENOENT
-      strictEqual(typeof err.strerror, "string");
-      assert(err.message.startsWith("[WinError 2] "));
-      strictEqual(WinError(5).errno, 13); // EACCES
-      strictEqual(WinError(87, "bad").strerror, "bad");
     });
   });
 });

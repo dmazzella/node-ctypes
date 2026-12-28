@@ -8,18 +8,16 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { after, before, beforeEach, describe, it } from "node:test";
 import v8 from "node:v8";
 import vm from "node:vm";
 import { Worker } from "node:worker_threads";
 import * as c from "node-ctypes";
-import { findNativeModule } from "../../lib/native/loader.js";
 
 const ROOT = path.resolve(import.meta.dirname, "..", "..");
 const FIXTURE = path.join(ROOT, "build", "fixture", `ctypes_test_fixture${process.platform === "win32" ? ".dll" : process.platform === "darwin" ? ".dylib" : ".so"}`);
-const MAX_CALLBACKS = createRequire(import.meta.url)(findNativeModule(ROOT, undefined, process.env.NODE_CTYPES_NATIVE_PATH)).maxCallbacks;
+const MAX_CALLBACKS = c.getCallbackPoolStats().capacity;
 
 // Wrapper collection and the native ThreadSafeFunction's close callback happen on separate turns.
 async function collectReleasedCallbacks(gc) {

@@ -538,6 +538,7 @@ CTYPES_NOINLINE void StoreCallbackResultSlow(napi_env raw_env,
 
 CTYPES_NOINLINE void InvokeCallbackComplexArgs(napi_env raw_env,
                                                napi_value fn,
+                                               napi_value undef,
                                                CallbackBaseData* data,
                                                void** args,
                                                void* ret,
@@ -601,7 +602,6 @@ CTYPES_NOINLINE void InvokeCallbackComplexArgs(napi_env raw_env,
     }
 
     napi_value raw_result = nullptr;
-    const napi_value undef = napi_fast::Undefined(raw_env);
     const napi_status call_status = napi_fast::CallFunctionStatus(raw_env, undef, fn, nargs, js_args, raw_result);
     if (call_status != napi_ok) [[unlikely]] {
       HandleCallbackCallFailure(Napi::Env(raw_env), call_status, data, ret, default_error, warning_type);
@@ -628,6 +628,7 @@ CTYPES_NOINLINE void InvokeCallbackComplexArgs(napi_env raw_env,
   }
 }
 
+template <bool UseScopelessCache>
 void InvokeCallbackScopeless(napi_env env,
                              napi_value raw_fn,
                              CallbackBaseData* data,
@@ -635,13 +636,62 @@ void InvokeCallbackScopeless(napi_env env,
                              void* ret,
                              const char* default_error,
                              const char* warning_type) noexcept {
-  const napi_value fn = raw_fn != nullptr ? raw_fn : napi_fast::RawRefValue(env, data->js_function_ref);
+  CTypesAddon* const addon = data->addon;
+  napi_value fn = raw_fn;
+  if (fn == nullptr) {
+    if constexpr (UseScopelessCache) {
+      if (addon != nullptr && data->scopeless_id != 0 && addon->scopeless_last_cb_id == data->scopeless_id &&
+          addon->scopeless_last_fn != nullptr) [[likely]] {
+        fn = addon->scopeless_last_fn;
+      } else {
+        fn = napi_fast::RawRefValue(env, data->js_function_ref);
+        if (addon != nullptr && fn != nullptr && data->scopeless_id != 0) [[likely]] {
+          addon->scopeless_last_cb_id = data->scopeless_id;
+          addon->scopeless_last_fn = fn;
+        }
+      }
+    } else {
+      fn = napi_fast::RawRefValue(env, data->js_function_ref);
+    }
+  }
   if (fn == nullptr) [[unlikely]] {
     ZeroCallbackReturn(*data, ret);
     return;
   }
+  napi_value undef = nullptr;
+  if constexpr (UseScopelessCache) {
+    if (addon != nullptr && addon->scopeless_undef != nullptr) [[likely]] {
+      undef = addon->scopeless_undef;
+    } else {
+      undef = napi_fast::Undefined(env);
+      if (addon != nullptr) [[likely]] {
+        addon->scopeless_undef = undef;
+      }
+    }
+  } else {
+    undef = napi_fast::Undefined(env);
+  }
+  [[maybe_unused]] uint32_t suspended_scopeless = 0;
+  [[maybe_unused]] uint64_t scopeless_epoch_before = 0;
+  const auto suspend_scopeless = [&]() noexcept CTYPES_INLINE_LAMBDA {
+    if constexpr (UseScopelessCache) {
+      if (addon != nullptr) [[likely]] {
+        scopeless_epoch_before = addon->scopeless_cache_epoch;
+        suspended_scopeless = addon->SuspendScopelessCallbacks();
+      }
+    }
+  };
+  const auto resume_scopeless = [&]() noexcept CTYPES_INLINE_LAMBDA {
+    if constexpr (UseScopelessCache) {
+      if (addon != nullptr) [[likely]] {
+        addon->ResumeScopelessCallbacks(suspended_scopeless, scopeless_epoch_before);
+      }
+    }
+  };
   if (!data->simple_args) [[unlikely]] {
-    InvokeCallbackComplexArgs(env, fn, data, args, ret, default_error, warning_type);
+    suspend_scopeless();
+    InvokeCallbackComplexArgs(env, fn, undef, data, args, ret, default_error, warning_type);
+    resume_scopeless();
     return;
   }
 
@@ -649,16 +699,19 @@ void InvokeCallbackScopeless(napi_env env,
   std::array<napi_value, kMaxInlineCallbackArgs> inline_args;
   for (size_t i = 0; i < nargs; ++i) {
     if (!TryRawSimpleCallbackArgToJS(env, args[i], data->arg_types[i].type, inline_args[i])) [[unlikely]] {
+      suspend_scopeless();
       HandleCallbackCallFailure(Napi::Env(env), napi_pending_exception, data, ret, default_error, warning_type);
+      resume_scopeless();
       return;
     }
   }
 
+  suspend_scopeless();
   napi_value raw_result = nullptr;
-  const napi_value undef = napi_fast::Undefined(env);
   const napi_status call_status = napi_fast::CallFunctionStatus(env, undef, fn, nargs, inline_args.data(), raw_result);
   if (call_status != napi_ok) [[unlikely]] {
     HandleCallbackCallFailure(Napi::Env(env), call_status, data, ret, default_error, warning_type);
+    resume_scopeless();
     return;
   }
 
@@ -667,6 +720,7 @@ void InvokeCallbackScopeless(napi_env env,
       StoreCallbackResultSlow(env, undef, raw_result, data, ret, default_error, warning_type);
     }
   }
+  resume_scopeless();
 }
 
 CTYPES_NOINLINE void InvokeCallbackWithHandleScope(napi_env env,
@@ -678,7 +732,7 @@ CTYPES_NOINLINE void InvokeCallbackWithHandleScope(napi_env env,
                                                    const char* warning_type) noexcept {
   try {
     Napi::HandleScope scope(env);
-    InvokeCallbackScopeless(env, raw_fn, data, args, ret, default_error, warning_type);
+    InvokeCallbackScopeless<false>(env, raw_fn, data, args, ret, default_error, warning_type);
   } catch (...) {
     ZeroCallbackReturn(*data, ret);
   }
@@ -694,6 +748,9 @@ Napi::Function PrepareCallbackFunction(const Napi::CallbackInfo& info, CallbackB
   std::vector<TypeSpec>& arg_types = data.arg_types;
   Napi::Env env = info.Env();
   data.raw_env = env;
+  if (data.addon != nullptr) {
+    data.scopeless_id = ++data.addon->next_scopeless_cb_id;
+  }
   if (info[1].IsObject()) {
     TypeSpec ret_spec;
     try {
@@ -874,7 +931,7 @@ void InvokeCallbackOnJsThread(napi_env env,
     InvokeCallbackWithHandleScope(env, raw_fn, data, args, ret, default_error, warning_type);
     return;
   }
-  InvokeCallbackScopeless(env, raw_fn, data, args, ret, default_error, warning_type);
+  InvokeCallbackScopeless<true>(env, raw_fn, data, args, ret, default_error, warning_type);
 }
 
 // ========================================================================
@@ -1013,7 +1070,9 @@ void Callback::ReleaseResources(bool from_js) {
     // il codice C in corso può richiamare questo trampolino, che resta valido
     // (restituisce zero senza eseguire JS) fino al GC del callback. Lo stesso
     // se un altro thread l'ha invocato: può trovarsi ancora nel trampolino.
-    if (from_js && (data_->addon == nullptr || data_->addon->running_callbacks == 0) &&
+    if (from_js &&
+        (data_->addon == nullptr ||
+         (data_->addon->running_callbacks == 0 && data_->addon->entry_conversion_depth == 0)) &&
         !data_->foreign_calls.load(std::memory_order_acquire)) {
       data_->ReleaseClosure();
     }
@@ -1027,7 +1086,8 @@ Napi::Value Callback::GetPointer(const Napi::CallbackInfo& info) {
 }
 
 Napi::Value Callback::Release(const Napi::CallbackInfo& info) {
-  ReleaseResources(true);
+  const bool defer_closure = info.Length() > 0 && info[0].ToBoolean().Value();
+  ReleaseResources(!defer_closure);
   // `pointer` (proprietà dell'istanza, lettura rapida) lascia il posto
   // all'accessor del prototipo, che lancia per un callback rilasciato.
   info.This().As<Napi::Object>().Delete("pointer");

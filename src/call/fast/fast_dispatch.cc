@@ -194,6 +194,41 @@ napi_value FFIFunction::NumericCodecScalarToPod(napi_env env, napi_callback_info
   return napi_fast::RawUndefined(env);
 }
 
+template <typename A0, typename A1, typename Pod>
+napi_value FFIFunction::NumericCodecBinaryScalarToPod(napi_env env, napi_callback_info info) noexcept {
+  void* data = nullptr;
+  if (!napi_fast::TryGetData(env, info, data)) [[unlikely]] {
+    return napi_fast::RaiseNapiStatusError(env, napi_generic_failure);
+  }
+  auto* const self = static_cast<FFIFunction*>(data);
+  Library* const lib = self->library_;
+  if (lib != nullptr && !lib->IsLoaded()) [[unlikely]] {
+    return NumericCodecInvoke(env, info);
+  }
+  const A0 arg0 = LoadAs<A0>(self->numeric_fast_args_[0]);
+  const A1 arg1 = LoadAs<A1>(self->numeric_fast_args_[1]);
+  RawFastCallGuard guard;
+  guard.Enter(lib, self->addon_, self->call_depth_);
+#if defined(_WIN32) && defined(_MSC_VER)
+  ForeignFault fault;
+  __try {
+    const Pod out = abi::direct::CallDirectValue<Pod, A0, A1>(self->fn_ptr_, arg0, arg1);
+    std::memcpy(self->numeric_return_ptr_, &out, sizeof(Pod));
+  } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+    if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+      _resetstkoflw();
+    }
+    guard.Leave();
+    return RaiseForeignFault(env, fault);
+  }
+#else
+  const Pod out = abi::direct::CallDirectValue<Pod, A0, A1>(self->fn_ptr_, arg0, arg1);
+  std::memcpy(self->numeric_return_ptr_, &out, sizeof(Pod));
+#endif
+  guard.Leave();
+  return napi_fast::RawUndefined(env);
+}
+
 template <typename Pod, typename R>
 napi_value FFIFunction::NumericCodecBinaryPod(napi_env env, napi_callback_info info) noexcept {
   void* data = nullptr;
@@ -366,28 +401,49 @@ napi_callback FFIFunction::SelectNumericCodecInvoker() const noexcept {
         return cb;
       }
     }
-  } else if (arg_types_.size() == 2 && arg_types_[0] == CType::CTYPES_STRUCT && arg_types_[1] == CType::CTYPES_STRUCT &&
-             arg_struct_infos_.size() >= 2 && arg_struct_infos_[0] && arg_struct_infos_[1]) {
-    const auto s0 = abi::direct::ClassifyAggregate(&arg_struct_infos_[0]->GetLayout(), true);
-    const auto s1 = abi::direct::ClassifyAggregate(&arg_struct_infos_[1]->GetLayout(), true);
-    if (s0 == s1) {
-      if (const napi_callback cb = VisitHotNumericPod(s0,
-                                                      [&]<typename Pod>() -> napi_callback {
-                                                        switch (return_type_) {
-                                                          case CType::CTYPES_INT32:
-                                                            return &FFIFunction::NumericCodecBinaryPod<Pod, int32_t>;
-                                                          case CType::CTYPES_DOUBLE:
-                                                            return &FFIFunction::NumericCodecBinaryPod<Pod, double>;
-                                                          case CType::CTYPES_STRUCT:
-                                                            return return_struct_info_ &&
-                                                                       abi::direct::ClassifyAggregate(
-                                                                         &return_struct_info_->GetLayout(), false) == s0
-                                                                     ? &FFIFunction::NumericCodecBinaryPod<Pod, Pod>
-                                                                     : nullptr;
-                                                          default:
-                                                            return nullptr;
-                                                        }
-                                                      });
+  } else if (arg_types_.size() == 2) {
+    if (arg_types_[0] == CType::CTYPES_STRUCT && arg_types_[1] == CType::CTYPES_STRUCT &&
+        arg_struct_infos_.size() >= 2 && arg_struct_infos_[0] && arg_struct_infos_[1]) {
+      const auto s0 = abi::direct::ClassifyAggregate(&arg_struct_infos_[0]->GetLayout(), true);
+      const auto s1 = abi::direct::ClassifyAggregate(&arg_struct_infos_[1]->GetLayout(), true);
+      if (s0 == s1) {
+        if (const napi_callback cb =
+              VisitHotNumericPod(s0,
+                                 [&]<typename Pod>() -> napi_callback {
+                                   switch (return_type_) {
+                                     case CType::CTYPES_INT32:
+                                       return &FFIFunction::NumericCodecBinaryPod<Pod, int32_t>;
+                                     case CType::CTYPES_DOUBLE:
+                                       return &FFIFunction::NumericCodecBinaryPod<Pod, double>;
+                                     case CType::CTYPES_STRUCT:
+                                       return return_struct_info_ && abi::direct::ClassifyAggregate(
+                                                                       &return_struct_info_->GetLayout(), false) == s0
+                                                ? &FFIFunction::NumericCodecBinaryPod<Pod, Pod>
+                                                : nullptr;
+                                     default:
+                                       return nullptr;
+                                   }
+                                 });
+            cb != nullptr) {
+          return cb;
+        }
+      }
+    } else if (return_type_ == CType::CTYPES_STRUCT && return_struct_info_ && arg_types_[0] == arg_types_[1]) {
+      const auto ret_shape = abi::direct::ClassifyAggregate(&return_struct_info_->GetLayout(), false);
+      if (const napi_callback cb =
+            VisitHotNumericPod(ret_shape,
+                               [&]<typename Pod>() -> napi_callback {
+                                 switch (arg_types_[0]) {
+                                   case CType::CTYPES_INT32:
+                                     return &FFIFunction::NumericCodecBinaryScalarToPod<int32_t, int32_t, Pod>;
+                                   case CType::CTYPES_DOUBLE:
+                                     return &FFIFunction::NumericCodecBinaryScalarToPod<double, double, Pod>;
+                                   case CType::CTYPES_FLOAT:
+                                     return &FFIFunction::NumericCodecBinaryScalarToPod<float, float, Pod>;
+                                   default:
+                                     return nullptr;
+                                 }
+                               });
           cb != nullptr) {
         return cb;
       }
@@ -1079,19 +1135,13 @@ CTYPES_NOINLINE bool FFIFunction::TryExtraFrameCall(Napi::Env env,
           continue;
         }
       }
-    } else if (type == CType::CTYPES_POINTER) {
-      if constexpr (!Entry) {
+    } else if constexpr (!Entry) {
+      if (type == CType::CTYPES_POINTER) {
         void* ptr = nullptr;
         bool memory = false;
         if (ResolveHintedPointer(val, pointer_hints_[i], ptr, memory)) [[likely]] {
           StoreArgument(slot, ptr);
           memory_args |= memory ? 1u << i : 0u;
-          continue;
-        }
-      } else {
-        uintptr_t addr = 0;
-        if (TryExtractVoidPtrEntryArg(env, entry_allow_fixed_box_ ? BoxArena() : nullptr, val, addr)) {
-          StoreArgument(slot, reinterpret_cast<void*>(addr));
           continue;
         }
       }
@@ -1154,12 +1204,14 @@ CTYPES_NOINLINE bool FFIFunction::TryExtraFrameCall(Napi::Env env,
     }
   }
   const uint64_t epoch = CallbackEpoch();
-  const CTypesAddon::ScopelessCallbacks scopeless(addon_);
   alignas(8) std::array<std::byte, 8> out{};
-  const SavedErrorState saved_errors = SwapInErrorState();
   ForeignFault fault;
-  InvokeForeign(fault, aotffi::DirectFrameInvoker{}, &mru->plan.signature, &df, fn_ptr_, out.data());
-  CaptureErrorState(saved_errors);
+  {
+    const CTypesAddon::ScopelessCallbacks scopeless(addon_);
+    const SavedErrorState saved_errors = SwapInErrorState();
+    InvokeForeign(fault, aotffi::DirectFrameInvoker{}, &mru->plan.signature, &df, fn_ptr_, out.data());
+    CaptureErrorState(saved_errors);
+  }
   ThrowIfForeignFault(env, fault);
   if (CallbackEpoch() != epoch && memory_args != 0) [[unlikely]] {
     ThrowIfArgumentDetached(info, memory_args);
@@ -1312,14 +1364,6 @@ bool FFIFunction::SimpleCall(const Args& info,
               (use_frame ? TryStoreBoxedFixedToDirectFrame(env, BoxArena(), val, type, df, slot)
                          : TryStoreBoxedFixedScalar(env, BoxArena(), val, type, slot))) {
             continue;
-          }
-          if (entry_allow_fixed_box_ && type == CType::CTYPES_POINTER) {
-            uintptr_t addr = 0;
-            bool invalidated = false;
-            if (napi_fast::TryUnwrapPointerFastBox(env, BoxArena(), val, addr, invalidated)) {
-              StoreArgument(slot, reinterpret_cast<void*>(addr));
-              continue;
-            }
           }
           return defer();
         }
@@ -1571,32 +1615,34 @@ bool FFIFunction::SimpleCall(const Args& info,
     call_scratch = plan.PrepareScratchSlow(return_value, scratch_.call_scratch);
   }
   const uint64_t epoch = CallbackEpoch();
-  const CTypesAddon::ScopelessCallbacks scopeless(addon_);
-  const SavedErrorState saved_errors = SwapInErrorState();
   ForeignFault fault;
-  InvokeForeign(fault, [&]() CTYPES_INLINE_LAMBDA {
-    if (cache_entry == nullptr && native_plan_.plan.fixed) [[likely]] {
-      native_plan_.plan.fixed(fn_ptr_, values.data(), return_value);
-    } else if (use_frame) {
-      aotffi::InvokeDirectFrame(native_plan_.plan.signature, df, fn_ptr_, return_value);
-    } else if (cache_entry != nullptr && cache_entry->plan.signature.CanDirectFrame()) {
-      // Firma con argomenti dedotti: gli slot (parole intere da 8 byte, vedi
-      // StoreArgument) al loro posto nel frame AOT.
-      aotffi::InitDirectFrame(cache_entry->plan.signature, df);
-      for (size_t i = 0; i < argc; i++) {
-        memcpy(cache_entry->plan.signature.DirectAt(df, i), values[i], sizeof(uint64_t));
+  {
+    const CTypesAddon::ScopelessCallbacks scopeless(addon_);
+    const SavedErrorState saved_errors = SwapInErrorState();
+    InvokeForeign(fault, [&]() CTYPES_INLINE_LAMBDA {
+      if (cache_entry == nullptr && native_plan_.plan.fixed) [[likely]] {
+        native_plan_.plan.fixed(fn_ptr_, values.data(), return_value);
+      } else if (use_frame) {
+        aotffi::InvokeDirectFrame(native_plan_.plan.signature, df, fn_ptr_, return_value);
+      } else if (cache_entry != nullptr && cache_entry->plan.signature.CanDirectFrame()) {
+        // Firma con argomenti dedotti: gli slot (parole intere da 8 byte, vedi
+        // StoreArgument) al loro posto nel frame AOT.
+        aotffi::InitDirectFrame(cache_entry->plan.signature, df);
+        for (size_t i = 0; i < argc; i++) {
+          memcpy(cache_entry->plan.signature.DirectAt(df, i), values[i], sizeof(uint64_t));
+        }
+        aotffi::InvokeDirectFrame(cache_entry->plan.signature, df, fn_ptr_, return_value);
+      } else if (!call_scratch.empty()) [[unlikely]] {
+        const abi::CallPlan& plan = cache_entry != nullptr ? cache_entry->plan : native_plan_.plan;
+        plan.InvokeWithScratch(fn_ptr_, return_value, values.data(), call_scratch);
+      } else if (cache_entry != nullptr) {
+        cache_entry->plan.Invoke(fn_ptr_, return_value, values.data());
+      } else {
+        native_plan_.plan.Invoke(fn_ptr_, return_value, values.data());
       }
-      aotffi::InvokeDirectFrame(cache_entry->plan.signature, df, fn_ptr_, return_value);
-    } else if (!call_scratch.empty()) [[unlikely]] {
-      const abi::CallPlan& plan = cache_entry != nullptr ? cache_entry->plan : native_plan_.plan;
-      plan.InvokeWithScratch(fn_ptr_, return_value, values.data(), call_scratch);
-    } else if (cache_entry != nullptr) {
-      cache_entry->plan.Invoke(fn_ptr_, return_value, values.data());
-    } else {
-      native_plan_.plan.Invoke(fn_ptr_, return_value, values.data());
-    }
-  });
-  CaptureErrorState(saved_errors);
+    });
+    CaptureErrorState(saved_errors);
+  }
   if (!call_scratch.empty()) [[unlikely]] {
     scratch_.TrimCallScratch();
   }
@@ -1747,6 +1793,8 @@ napi_value FFIFunction::MatchVariadicExtras(napi_env env,
       throw Napi::Error::New(env, "Inconsistent extra argument conversion");
     }
     if (!(actual >= 0) || actual >= 0x1p53) {
+      entry_convert_window_ = static_cast<uint16_t>(std::clamp(entry_convert_window_ * 2, 1, 1024));
+      entry_convert_skip_ = entry_convert_window_;
       return raw_code;
     }
     entry_convert_window_ = 0;
@@ -1797,6 +1845,7 @@ CTYPES_NOINLINE napi_value FFIFunction::VariadicFrameEntryWithCount(napi_env env
   aotffi::InitDirectFrame(mru->plan.signature, df);
   const napi_fast::ScalarBoxArena* const arena = self->BoxArena();
   size_t string_offset = 0;
+  bool used_fixed_fast_box = false;
   for (size_t i = 0; i < expected; ++i) {
     uint8_t* const slot = mru->plan.signature.DirectAt(df, i);
     const napi_value val = argv[i];
@@ -1822,23 +1871,18 @@ CTYPES_NOINLINE napi_value FFIFunction::VariadicFrameEntryWithCount(napi_env env
       }
       return fallback();
     }
-    if (type == CType::CTYPES_POINTER) {
-      uintptr_t addr = 0;
-      if (TryExtractVoidPtrEntryArg(env, self->entry_allow_fixed_box_ ? arena : nullptr, val, addr)) {
-        StoreDirectFrameSlot(df, slot, reinterpret_cast<void*>(addr));
-        continue;
-      }
-      return fallback();
-    }
     if (TryStoreRawScalarToDirectFrame(env, val, type, df, slot)) [[likely]] {
       continue;
     }
     if (self->entry_allow_fixed_box_ && TryStoreBoxedFixedToDirectFrame(env, arena, val, type, df, slot)) {
+      used_fixed_fast_box = true;
       continue;
     }
     return fallback();
   }
   const size_t num_extra = argc - expected;
+  // Oltre 2 box SimpleCData, una singola chiamata batch a convertEntryExtras
+  // (~160 ns) batte N chiamate napi_unwrap (~38 ns ciascuna).
   std::array<size_t, 2> non_i32_indices{};
   size_t non_i32_count = 0;
   for (size_t i = expected; i < argc; ++i) {
@@ -1850,39 +1894,36 @@ CTYPES_NOINLINE napi_value FFIFunction::VariadicFrameEntryWithCount(napi_env env
         continue;
       }
     }
-    if (non_i32_count < 2) {
-      non_i32_indices[non_i32_count] = i;
-    }
-    non_i32_count++;
-    if (non_i32_count > 2) {
+    if (non_i32_count == non_i32_indices.size()) {
+      ++non_i32_count;
       break;
     }
+    non_i32_indices[non_i32_count++] = i;
   }
-  if (non_i32_count > 0) {
-    bool unwrapped_all = non_i32_count <= 2;
-    if (unwrapped_all) {
-      for (size_t k = 0; k < non_i32_count; ++k) {
-        const size_t idx = non_i32_indices[k];
-        if (!TryStoreBoxedExtraToDirectFrame(env, arena, argv[idx], expected, mru->extra_types[idx - expected], df,
-                                             mru->plan.signature.DirectAt(df, idx))) {
-          unwrapped_all = false;
-          break;
-        }
+  bool unwrapped_all = non_i32_count <= non_i32_indices.size();
+  if (unwrapped_all) {
+    for (size_t k = 0; k < non_i32_count; ++k) {
+      const size_t idx = non_i32_indices[k];
+      const CType extra_type = mru->needs_typed_extras ? mru->extra_types[idx - expected] : CType::CTYPES_INT32;
+      if (!TryStoreBoxedExtraToDirectFrame(env, arena, argv[idx], expected, extra_type, df,
+                                           mru->plan.signature.DirectAt(df, idx))) {
+        unwrapped_all = false;
+        break;
       }
     }
-    if (!unwrapped_all) {
-      CTypesAddon* const addon = self->addon_;
-      if (num_extra > TypedExtras::kMaxPositions || self->entry_convert_skip_ != 0 || addon == nullptr ||
-          addon->entry_conversion_depth != 0 || addon->entry_extras_bits == nullptr) {
-        return fallback();
-      }
-      bool matched = false;
-      if (!self->MatchVariadicExtras(env, *mru, expected, std::span(argv + expected, num_extra), df, matched)) {
-        return nullptr;
-      }
-      if (!matched) {
-        return fallback();
-      }
+  }
+  if (!unwrapped_all) {
+    CTypesAddon* const addon = self->addon_;
+    if (used_fixed_fast_box || num_extra > TypedExtras::kMaxPositions || self->entry_convert_skip_ != 0 ||
+        addon == nullptr || addon->entry_conversion_depth != 0 || addon->entry_extras_bits == nullptr) {
+      return fallback();
+    }
+    bool matched = false;
+    if (!self->MatchVariadicExtras(env, *mru, expected, std::span(argv + expected, num_extra), df, matched)) {
+      return nullptr;
+    }
+    if (!matched || !self->errcheck_callback_.IsEmpty() || self->entry_defer_ || (lib != nullptr && !lib->IsLoaded())) {
+      return fallback();
     }
   }
   uint64_t out = 0;

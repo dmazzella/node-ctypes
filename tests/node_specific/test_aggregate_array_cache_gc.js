@@ -6,8 +6,6 @@ import { describe, it } from "node:test";
 import v8 from "node:v8";
 import vm from "node:vm";
 import * as c from "node-ctypes";
-import { _toNativeType } from "../../lib/call/native-types.js";
-import { cacheWeakValue } from "../../lib/utils/cache.js";
 
 v8.setFlagsFromString("--expose-gc");
 const gc = vm.runInNewContext("gc");
@@ -20,49 +18,6 @@ async function collectGarbage() {
 }
 
 const fixture = path.join(import.meta.dirname, "../../build/fixture", `ctypes_test_fixture${process.platform === "win32" ? ".dll" : process.platform === "darwin" ? ".dylib" : ".so"}`);
-
-describe("weak-value cache cleanup", function () {
-  it("removes collected values and their keys from a live cache", async function () {
-    const cache = new Map();
-    function populate() {
-      for (let key = 0; key < 32; key++) cacheWeakValue(cache, key, {});
-    }
-    populate();
-    assert.equal(cache.size, 32);
-    await collectGarbage();
-    assert.equal(cache.size, 0);
-  });
-
-  it("does not delete a replacement when an older value is finalized", async function () {
-    const cache = new Map();
-    function populate() {
-      cacheWeakValue(cache, 7, {});
-      return cache.get(7);
-    }
-    const previous = populate();
-    await new Promise((resolve) => setImmediate(resolve));
-    gc();
-    assert.equal(previous.deref(), undefined);
-    const replacement = {};
-    cacheWeakValue(cache, 7, replacement);
-    await collectGarbage();
-    assert.equal(cache.size, 1);
-    assert.equal(cache.get(7).deref(), replacement);
-  });
-
-  it("cleans a replacement even if an older value remains live", async function () {
-    const cache = new Map();
-    const previous = {};
-    cacheWeakValue(cache, 7, previous);
-    function replace() {
-      cacheWeakValue(cache, 7, {});
-    }
-    replace();
-    await collectGarbage();
-    assert.equal(cache.size, 0);
-    assert.deepEqual(previous, {});
-  });
-});
 
 describe("aggregate array element views", function () {
   for (const Base of [c.Structure, c.Union]) {
@@ -292,14 +247,7 @@ describe("array type cache lifetime", function () {
     });
   }
 
-  it("collects cached byte-array wrappers without invalidating native layout owners", async function () {
-    const descriptors = [];
-    class TrackedArray extends c.ArrayType {
-      constructor(...args) {
-        super(...args);
-        descriptors.push(new WeakRef(this));
-      }
-    }
+  it("retains large packed structure layouts across GC once bound to a function", { skip: !existsSync(fixture) && `${fixture} not built` }, async function () {
     function prepare() {
       class Packed extends c.Structure {
         static _pack_ = 1;
@@ -308,16 +256,22 @@ describe("array type cache lifetime", function () {
           ["values", c.array(c.c_uint32, 6001)],
         ];
       }
-      return _toNativeType(Packed, { ...c, ArrayType: TrackedArray });
+      const target = c.CFUNCTYPE(c.c_uint32, Packed)((s) => s.tag + s.values[0] + s.values[6000]);
+      const fn = c.CFUNCTYPE(c.c_uint32, Packed)(c.cast(target, c.c_void_p).value);
+      return { Packed, target, fn };
     }
-    const nativeType = prepare();
-    assert.equal(descriptors.length, 1);
-    await collectGarbage();
-    assert.equal(descriptors[0].deref(), undefined);
-    assert.equal(nativeType.getSize(), 24005);
-    assert.equal(nativeType.getAlignment(), 1);
-    const instance = nativeType.create();
-    assert.equal(instance._buffer.length, 24005);
-    assert.equal(nativeType.read(instance._buffer)["__bytes@1"].length, 24004);
+    const { Packed, target, fn } = prepare();
+    try {
+      await collectGarbage();
+      assert.equal(c.sizeof(Packed), 24005);
+      assert.equal(c.alignment(Packed), 1);
+      const instance = new Packed();
+      instance.tag = 2;
+      instance.values[0] = 10;
+      instance.values[6000] = 30;
+      assert.equal(fn(instance), 42);
+    } finally {
+      target.release();
+    }
   });
 });

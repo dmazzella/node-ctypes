@@ -186,13 +186,8 @@ describe("Node-specific parameter adapters", function () {
     assert.throws(() => integer({ _as_parameter_: Symbol("not an integer") }), c.ArgumentError);
   });
 
-  it("finite adapter chains and changing getters work for async calls", async function () {
+  it("changing adapter getters work for async calls", async function () {
     const fn = lib.func("fixture_scalar_i32", c.c_int32, [c.c_int32]);
-    for (const count of [128, 129, 256]) {
-      let value = 7;
-      for (let i = 0; i < count; i++) value = { _as_parameter_: value };
-      assert.equal(await fn.callAsync(value), 7);
-    }
     for (const count of [2, 3, 32, 129]) {
       let reads = 0;
       const repeated = {

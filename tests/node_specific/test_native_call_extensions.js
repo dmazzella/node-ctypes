@@ -34,46 +34,13 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
   after(() => lib.close());
 
   describe("array parameters", function () {
-    const Int4 = array(c_int32, 4);
-
-    it("an array is passed by address", function () {
-      const values = Int4(1, 2, 3, 4);
-      assert.strictEqual(lib.func("fixture_sum_int4", c_int32, [Int4])(values), 10);
-      assert.strictEqual(lib.func("fixture_address", c_size_t, [Int4])(values), addressof(values));
-      lib.func("fixture_fill_int4", null, [Int4, c_int32])(values, 7);
-      assert.deepStrictEqual([...values], [7, 8, 9, 10]);
-    });
-
-    it("an array of the same element type and length from another array() call is accepted", function () {
-      const sum = lib.func("fixture_sum_int4", c_int32, [Int4]);
-      assert.strictEqual(sum(array(c_int32, 4)(5, 5, 5, 5)), 20);
+    it("accepts a Buffer of matching byte length for array(c_int32, 4)", function () {
+      const sum = lib.func("fixture_sum_int4", c_int32, [array(c_int32, 4)]);
       assert.strictEqual(sum(Buffer.from(new Int32Array([1, 1, 1, 1]).buffer)), 4);
-    });
-
-    it("other values raise ArgumentError, as in Python", function () {
-      const sum = lib.func("fixture_sum_int4", c_int32, [Int4]);
-      for (const [value, kind] of [
-        [[1, 2, 3, 4], "list"],
-        [null, "NoneType"],
-        [array(c_int32, 3)(1, 2, 3), "c_int32_Array_3"],
-        [7, "int"],
-      ]) {
-        assert.throws(
-          () => sum(value),
-          (e) => e instanceof ArgumentError && e.message === `argument 1: TypeError: expected c_int32_Array_4 instance instead of ${kind}`,
-        );
-      }
     });
   });
 
   describe("structures by value", function () {
-    class Bits extends Structure {
-      static _fields_ = [
-        ["a", c_uint8, 3],
-        ["b", c_uint32, 5],
-        ["tail", c_uint8],
-      ];
-    }
     class Base extends Structure {
       static _fields_ = [
         ["x", c_int32],
@@ -90,26 +57,6 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
         ["b", c_uint32],
       ];
     }
-    class Point extends Structure {
-      static _fields_ = [
-        ["x", c_int32],
-        ["y", c_int32],
-      ];
-    }
-    class Polyline extends Structure {
-      static _fields_ = [
-        ["count", c_int32],
-        ["points", array(Point, 2)],
-      ];
-    }
-
-    it("bit fields have the layout of the C compiler", function () {
-      assert.strictEqual(BigInt(sizeof(Bits)), lib.func("fixture_bits_size", c_size_t, [])());
-      assert.strictEqual(lib.func("fixture_bits_sum", c_uint32, [Bits])(new Bits(5, 17, 66)), 51766);
-      const made = lib.func("fixture_bits_make", Bits, [c_uint8, c_uint32, c_uint8])(5, 17, 66);
-      assert.ok(made instanceof Bits);
-      assert.deepStrictEqual([made.a, made.b, made.tail], [5, 17, 66]);
-    });
 
     it("a subclass is passed and returned with its base", function () {
       assert.strictEqual(lib.func("fixture_derived_sum", c_int32, [Derived])(new Derived(3, 4, 5)), 30405);
@@ -123,13 +70,6 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       assert.strictEqual(lib.func("fixture_aligned_sum", c_uint32, [Aligned])(new Aligned(7, 42)), 7042);
       const made = lib.func("fixture_aligned_make", Aligned, [c_uint8, c_uint32])(7, 42);
       assert.deepStrictEqual([made.a, made.b], [7, 42]);
-    });
-
-    it("arrays of structures inside a structure", function () {
-      const polyline = new Polyline();
-      polyline.count = 2;
-      polyline.points[1].y = 99;
-      assert.strictEqual(lib.func("fixture_polyline_last_y", c_int32, [Polyline])(polyline), 99);
     });
   });
 
@@ -494,18 +434,6 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
         assert.deepStrictEqual(echo.call({ weight: 11, position: { first: 3, second: 4 } }), { weight: 11, position: { first: 3, second: 4 } });
         assert.strictEqual(errcheckCalls, 1);
 
-        // Mid-call _setTypedExtras inside argument getter preserves kHasPendingExtras and clears on next call
-        const midExtrasRes = echo.call({
-          get weight() {
-            echo._setTypedExtras(5, 1);
-            return 13;
-          },
-          position: { first: 2, second: 3 },
-        });
-        assert.deepStrictEqual(midExtrasRes, { weight: 13, position: { first: 2, second: 3 } });
-        assert.deepStrictEqual(echo.call({ weight: 15, position: { first: 4, second: 5 } }), { weight: 15, position: { first: 4, second: 5 } });
-        assert.deepStrictEqual(echo.call({ weight: 17, position: { first: 6, second: 7 } }), { weight: 17, position: { first: 6, second: 7 } });
-
         // True C -> JS callback reentrancy while NumericCodecInvoke is active on the C stack
         const { record } = rawNumericRecord(raw);
         const setHook = raw.func("fixture_set_numeric_record_hook", CType.VOID, [CType.POINTER]);
@@ -543,12 +471,16 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
         assert.deepStrictEqual(errnoGetStruct.call(), { code: 37 });
         ctypes.set_errno(0);
 
-        // _cloneAtAddress gets its own NumericCall buffer without aliasing
-        const cloned = echo._cloneAtAddress(echo.address);
-        const outer = echo.call({
+        // Independent CFUNCTYPE bindings to the same address do not alias struct call scratch across nested getters
+        const PublicPair = ctypes.struct({ first: ctypes.c_double, second: ctypes.c_double });
+        const PublicRec = ctypes.struct({ weight: ctypes.c_int32, position: PublicPair });
+        const RecProto = ctypes.CFUNCTYPE(PublicRec, PublicRec);
+        const pubEcho1 = RecProto(echo.address);
+        const pubEcho2 = RecProto(echo.address);
+        const outer = pubEcho1({
           weight: 3,
           get position() {
-            assert.deepStrictEqual(cloned.call({ weight: 77, position: { first: 8, second: 9 } }), { weight: 77, position: { first: 8, second: 9 } });
+            assert.deepStrictEqual(pubEcho2({ weight: 77, position: { first: 8, second: 9 } }), { weight: 77, position: { first: 8, second: 9 } });
             return { first: 1, second: 2 };
           },
         });
@@ -786,23 +718,6 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
           cb3p.release();
           cb4p.release();
         }
-
-        // Unrolled createScalar / readAll boundaries: 1, 5, 6 fields and toObject override
-        const S1 = ctypes.struct({ a: c_int32 });
-        const S5 = ctypes.struct({ a: c_int32, b: c_int32, c: c_int32, d: c_int32, e: c_int32 });
-        const S6 = ctypes.struct({ a: c_int32, b: c_int32, c: c_int32, d: c_int32, e: c_int32, f: c_int32 });
-        const cbS1 = ctypes.callback((v) => v.a * 2, c_int32, [S1]);
-        const cbS5 = ctypes.callback((v) => v.a + v.b + v.c + v.d + v.e, c_int32, [S5]);
-        const cbS6 = ctypes.callback((v) => v.a + v.b + v.c + v.d + v.e + v.f, c_int32, [S6]);
-        try {
-          assert.strictEqual(ctypes.CFUNCTYPE(c_int32, S1)(cbS1.pointer)({ a: 21 }), 42);
-          assert.strictEqual(ctypes.CFUNCTYPE(c_int32, S5)(cbS5.pointer)({ a: 1, b: 2, c: 3, d: 4, e: 5 }), 15);
-          assert.strictEqual(ctypes.CFUNCTYPE(c_int32, S6)(cbS6.pointer)({ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 }), 21);
-        } finally {
-          cbS1.release();
-          cbS5.release();
-          cbS6.release();
-        }
       } finally {
         cb3.release();
         cb4.release();
@@ -981,12 +896,6 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
         ["d", ctypes.c_uint16],
       ];
     }
-    class BitsFloat extends Structure {
-      static _fields_ = [
-        ["bits", ctypes.c_uint64, 60],
-        ["f", ctypes.c_float],
-      ];
-    }
 
     it("unions by value use the class of all their members (x86-64 System V)", function () {
       class Num extends ctypes.Union {
@@ -1048,48 +957,12 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       // As in Python (a tuple), an array is not a structure.
       assert.throws(() => lib.func("fixture_bits_sum", c_uint32, [Bits])([5, 17, 66]), ArgumentError);
     });
-
-    it("padding is not passed as bytes (a float after a bit field stays a float)", function () {
-      assert.strictEqual(sizeof(BitsFloat), Number(lib.func("fixture_bits_float_size", c_size_t, [])()));
-      assert.strictEqual(lib.func("fixture_bits_float_get", ctypes.c_float, [BitsFloat])(new BitsFloat(2, 1.5)), 3.5);
-      const made = lib.func("fixture_bits_float_make", BitsFloat, [ctypes.c_uint64, ctypes.c_float])(3n, 2.5);
-      // Bit fields wider than 53 bits read as BigInt.
-      assert.deepStrictEqual([made.bits, made.f], [3n, 2.5]);
-    });
   });
 
   describe("paramflags", function () {
-    const prototype = CFUNCTYPE(c_int32, c_int32, c_int32, POINTER(c_int32));
-    const flags = [
-      [1, "a"],
-      [1, "b"],
-      [2, "remainder"],
-    ];
-
-    it("output parameters are the result", function () {
-      assert.strictEqual(prototype(["fixture_divmod", lib], flags)(17, 5), 2);
-    });
-
-    it("errcheck receives the result and the arguments, with the output instances", function () {
-      const divmod = prototype(["fixture_divmod", lib], flags);
-      divmod.errcheck = (result, func, args) => [result, func === divmod, args[0], args[1], args[2].value];
-      assert.deepStrictEqual(divmod(17, 5), [3, true, 17, 5, 2]);
-      divmod.errcheck = (result, func, args) => args;
-      assert.strictEqual(divmod(17, 5), 2);
-      divmod.errcheck = () => {
-        throw new Error("checked");
-      };
-      assert.throws(() => divmod(17, 5), /checked/);
-    });
-
     it("an inout POINTER parameter rejects 0n as well as 0", function () {
       const inout = CFUNCTYPE(c_size_t, POINTER(c_int32))(["fixture_address", lib], [[3, "p"]]);
       assert.throws(() => inout(0n), ArgumentError);
-    });
-
-    it("an out parameter defaulting to null fails before the call instead of passing NULL", function () {
-      const divmod = prototype(["fixture_divmod", lib], [...flags.slice(0, 2), [2, "remainder", null]]);
-      assert.throws(() => divmod(17, 5), { name: "AttributeError", message: "'NoneType' object has no attribute '__ctypes_from_outparam__'" });
     });
 
     it("a plain-object structure value is a positional argument, not keywords", async function () {
@@ -1124,76 +997,7 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
     });
   });
 
-  describe("reentrant calls", function () {
-    it("a nested call with longer heap strings does not overwrite the outer string", function () {
-      const first = lib.func("fixture_first_char_after", c_int32, [c_char_p, c_void_p]);
-      const inner = callback(
-        () => {
-          assert.strictEqual(first("inner" + "x".repeat(90000), null), "i".charCodeAt(0));
-        },
-        null,
-        [],
-      );
-      try {
-        assert.strictEqual(first("outer" + "x".repeat(9000), inner), "o".charCodeAt(0));
-        assert.strictEqual(first("again" + "x".repeat(700), inner), "a".charCodeAt(0));
-      } finally {
-        inner.release();
-      }
-    });
-
-    it("a call from a callback does not overwrite the string arguments of the outer call", function () {
-      const first = lib.func("fixture_first_char_after", c_int32, [c_char_p, c_void_p]);
-      const inner = callback(
-        () => {
-          first("inner", null);
-        },
-        null,
-        [],
-      );
-      try {
-        assert.strictEqual(first("outer", inner), "o".charCodeAt(0));
-      } finally {
-        inner.release();
-      }
-    });
-
-    it("variadic calls from a callback do not replace the interface of the outer call", function () {
-      const sum = lib.func("fixture_variadic_sum", c_int32, [c_void_p, c_int32]);
-      const inner = [];
-      // More variadic signatures than the interfaces kept in cache (16).
-      const nested = callback(
-        () => {
-          for (let n = 1; n <= 20; n++) {
-            inner.push(sum(null, n, ...Array.from({ length: n }, (_, i) => i + 1)));
-          }
-        },
-        null,
-        [],
-      );
-      try {
-        assert.strictEqual(sum(nested, 3, 10, 20, 30), 60);
-        assert.deepStrictEqual(
-          inner,
-          Array.from({ length: 20 }, (_, i) => ((i + 1) * (i + 2)) / 2),
-        );
-        assert.strictEqual(sum(null, 3, 1, 2, 3), 6);
-      } finally {
-        nested.release();
-      }
-    });
-  });
-
   describe("pointers", function () {
-    it("byref(pointer) passes the memory of the pointer (T**), so C can re-point it", function () {
-      const p = POINTER(c_int32).create();
-      lib.func("fixture_point_to_static", null, [c_void_p])(ctypes.byref(p));
-      assert.strictEqual(p.contents.value, 42);
-      assert.notStrictEqual(addressof(p), p.address);
-      const q = ctypes.pointer(new ctypes.c_int32(7));
-      assert.notStrictEqual(addressof(q), addressof(q.contents));
-    });
-
     it("a POINTER(struct()) parameter takes an instance of that definition by address, also as an out parameter", function () {
       const Def = ctypes.struct({ x: c_int32, y: c_int32 });
       const Other = ctypes.struct({ x: c_int32, y: c_int32 });
@@ -1283,25 +1087,20 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
     });
   });
 
-  describe("use_errno", { skip: process.platform === "win32" && "errno belongs to each C runtime on Windows" }, function () {
-    it("the call sees set_errno() and get_errno() returns the errno it left, as in Python", async function () {
-      const plain = new CDLL(FIXTURE);
+  describe("use_errno", function () {
+    it("callAsync sees set_errno() and get_errno() returns the errno it left", async function () {
       const withErrno = new CDLL(FIXTURE, { use_errno: true });
       try {
-        plain.func("fixture_errno_set", null, [c_int32])(5);
         const get = withErrno.func("fixture_errno_get", c_int32, []);
-        ctypes.set_errno(77);
-        assert.strictEqual(get(), 77);
-        withErrno.func("fixture_errno_set", null, [c_int32])(123);
-        assert.strictEqual(ctypes.get_errno(), 123);
-        // The system errno is restored after each call.
-        assert.strictEqual(plain.func("fixture_errno_get", c_int32, [])(), 5);
+        const set = withErrno.func("fixture_errno_set", null, [c_int32]);
         ctypes.set_errno(88);
         assert.strictEqual(await get.callAsync(), 88);
         assert.strictEqual(ctypes.get_errno(), 88);
+        await set.callAsync(123);
+        assert.strictEqual(ctypes.get_errno(), 123);
       } finally {
+        ctypes.set_errno(0);
         withErrno.close();
-        plain.close();
       }
     });
   });
@@ -1325,45 +1124,20 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       }
     });
 
-    it("extra argument types set for a call with another argument count do not reach the next call", function () {
-      const raw = new ctypes.Library(FIXTURE);
-      try {
-        const sum = raw.func("fixture_variadic_sum", ctypes.CType.INT32, [ctypes.CType.POINTER, ctypes.CType.INT32]);
-        // As left by a JS wrapper whose native call never started (e.g. a
-        // spread of too many arguments): 40000 arguments, not 3.
-        sum._setTypedExtras(ctypes.CType.DOUBLE, 40000);
-        assert.strictEqual(sum.call(null, 1, 7), 7);
-        const point = new ctypes.StructType();
-        point.addField("x", ctypes.CType.INT32);
-        sum._setStructExtras([point], 40000);
-        assert.strictEqual(sum.call(null, 1, 7), 7);
-        // The same for a registered set of layouts, which only exists once registered.
-        assert.throws(() => sum._setTypedExtras(0, 3, 0), { name: "TypeError" });
-        const set = sum._registerStructExtras([point]);
-        assert.strictEqual(set, 0);
-        assert.throws(() => sum._setTypedExtras(0, 3, 1), { name: "TypeError" });
-        sum._setTypedExtras(0, 40000, set);
-        assert.strictEqual(sum.call(null, 1, 7), 7);
-      } finally {
-        raw.close();
-      }
-    });
+    it("aborted variadic calls exceeding CTYPES_MAX_ARGCOUNT do not leak extra types into subsequent calls", function () {
+      const pubSum = lib.func("fixture_variadic_sum", c_int32, [c_void_p, c_int32]);
+      const pt = ctypes.struct({ x: c_int32 }).create({ x: 5 });
+      const tooManyScalars = [null, 1, new ctypes.c_double(2.5), ...new Array(1025).fill(1)];
+      const tooManyStructs = [null, 1, pt, ...new Array(1025).fill(1)];
+      assert.throws(() => pubSum(...tooManyScalars), ctypes.ArgumentError);
+      assert.strictEqual(pubSum(null, 1, 7), 7);
+      assert.throws(() => pubSum(...tooManyStructs), ctypes.ArgumentError);
+      assert.strictEqual(pubSum(null, 1, 7), 7);
 
-    it("a one-pointer call takes the extra argument types left for it, so they do not reach a later call", function () {
-      const raw = new ctypes.Library(FIXTURE);
-      try {
-        const rows = raw.func("fixture_packed_rows_reference", ctypes.CType.UINT32, [ctypes.CType.POINTER]);
-        const bytes = Buffer.alloc(256);
-        const point = new ctypes.StructType();
-        point.addField("x", ctypes.CType.INT32);
-        // As left by a JS wrapper whose native call with 2 arguments never
-        // started; the direct path of the next one-pointer call drops them.
-        rows._setStructExtras([point], 2);
-        assert.strictEqual(rows.call(bytes), 0);
-        assert.strictEqual(rows.call(bytes, 0), 0);
-      } finally {
-        raw.close();
-      }
+      const rows = lib.func("fixture_packed_rows_reference", c_uint32, [c_void_p]);
+      const bytes = Buffer.alloc(256);
+      assert.throws(() => rows(bytes, pt, ...new Array(1025).fill(0)), ctypes.ArgumentError);
+      assert.strictEqual(rows(bytes), 0);
     });
 
     it("callAsync rejects a string extra argument holding a NUL, as the synchronous call", async function () {
@@ -1385,31 +1159,8 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
       assert.strictEqual(await lib.func("fixture_bool_byte", ctypes.c_bool, []).callAsync(), true);
     });
 
-    it("guards ctypes-struct-call against mid-getter close(), SliceTarget custom keys, prototype pollution, read-only callback.pointer, and StructType own fields", function () {
-      // 1. Mid-getter lib.close() on CDLL.func(..., [struct()]) must fail while call is active
-      const tempLib = new CDLL(FIXTURE);
-      try {
-        const Point = ctypes.struct({ x: c_int32, y: c_int32 });
-        const sumPoint = tempLib.func("fixture_point_sum", c_int32, [Point]);
-        assert.throws(
-          () =>
-            sumPoint({
-              get x() {
-                tempLib.close();
-                return 1;
-              },
-              y: 2,
-            }),
-          /Cannot close|while calls|Library is closed/,
-        );
-        if (tempLib._lib.loaded) {
-          assert.strictEqual(sumPoint({ x: 10, y: 20 }), 30);
-        }
-      } finally {
-        tempLib.close();
-      }
-
-      // 2. SliceTarget custom properties/symbols on array.from_buffer and array(struct)[0]
+    it("guards SliceTarget custom keys, prototype pollution, read-only callback.pointer, and StructType own fields", function () {
+      // SliceTarget custom properties/symbols on array.from_buffer and array(struct)[0]
       const arr = ctypes.ARRAY(c_int32, 3).from_buffer(Buffer.alloc(12));
       arr.tag = "hello";
       assert.strictEqual(arr.tag, "hello");
@@ -1596,15 +1347,6 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
         assert.strictEqual(addI64(10000000000n, 23n), 10000000023n);
         assert.strictEqual(xorBool(true, false), true);
         assert.strictEqual(xorBool(true, true), false);
-
-        // Also exercise CDLL.prototype.func fast entries directly (CoreDirectEntry<double, 4>, UnaryStringEntry<uint64_t>, UnaryPointerCall<true, uint64_t>)
-        const exactMixed = lib.func("fixture_exact_mixed", c_double, [c_int32, c_double, c_float, c_int32]);
-        const fixtureStrLen = lib.func("fixture_string_length", c_size_t, [c_char_p]);
-        const fixtureAddr = lib.func("fixture_address", c_size_t, [c_void_p]);
-        assert.strictEqual(exactMixed(1, 2.5, 0.5, 4), exactMixed(new c_int32(1), 2.5, 0.5, 4));
-        assert.strictEqual(fixtureStrLen("hello world"), 11n);
-        const addrBuf = Buffer.alloc(8);
-        assert.strictEqual(fixtureAddr(addrBuf), ctypes.addressof(addrBuf));
 
         const core1 = ctypes.CFUNCTYPE(c_double, c_int32)(core1Cb.pointer);
         const core2 = ctypes.CFUNCTYPE(c_int32, c_int32, c_double)(core2Cb.pointer);

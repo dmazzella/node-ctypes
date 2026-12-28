@@ -23,6 +23,8 @@ before(() => {
 });
 after(async () => {
   await executor.close();
+  lib.close();
+  libc.close();
 });
 
 // The three ways to run a call: synchronous, libuv pool, Executor.
@@ -100,6 +102,11 @@ describe("asynchronous calls pass memory in place", function () {
 });
 
 describe("asynchronous argument conversions", function () {
+  it("marshals mixed narrow and 64-bit integer arguments on fixture_exact_fallback.callAsync", needsFixture, async function () {
+    const fn = lib.func("fixture_exact_fallback", c.c_int32, [c.c_int16, c.c_int32, c.c_uint64]);
+    assert.equal(await fn.callAsync(-7, 8, 9n), 10);
+  });
+
   it("passes a JS string to c_void_p as wchar_t* and a Buffer as char*", async function () {
     using fixture = new c.CDLL(FIXTURE);
     const wide = fixture.fixture_wstring_length;

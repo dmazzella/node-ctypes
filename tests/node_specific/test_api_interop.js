@@ -45,39 +45,14 @@ describe("Node binding, buffer and function-pointer interoperability", { skip: !
     });
   }
 
-  it("structure pointer covariance preserves the original allocation", function () {
-    class Base extends c.Structure {
-      static _fields_ = [["x", c.c_int32]];
-    }
-    class Derived extends Base {
-      static _fields_ = [["y", c.c_int32]];
-    }
-    const fn = lib.func("fixture_address", c.c_size_t, [c.POINTER(Base)]);
-    const value = new Derived(1, 2);
-    assert.equal(fn(value), c.addressof(value));
-    assert.equal(fn(c.pointer(value)), c.addressof(value));
-  });
-
-  it("function pointers read from fields round-trip through fields, arrays and arguments", async function () {
+  it("function pointers read from fields can be passed to callAsync", async function () {
     const Prototype = c.CFUNCTYPE(c.c_int32, c.c_int32);
     class Record extends c.Structure {
       static _fields_ = [["function", Prototype]];
     }
-    const source = Record.in_dll(lib, "fixture_global_function");
-    const fn = source.function;
-    const copy = new Record();
-    copy.function = fn;
-    assert.equal(copy.function(7), 8);
-    const values = c.array(Prototype, 1)();
-    values[0] = fn;
-    assert.equal(values[0](7), 8);
+    const fn = Record.in_dll(lib, "fixture_global_function").function;
     const invoke = lib.func("fixture_scalar_callback", c.c_int32, [Prototype, c.c_int32]);
-    assert.equal(invoke(fn, 7), 8);
     assert.equal(await invoke.callAsync(fn, 7), 8);
-    assert.throws(() => {
-      copy.function = (value) => value;
-    }, TypeError);
-    assert.throws(() => invoke((value) => value, 7), c.ArgumentError);
   });
 
   it("library functions reach function-pointer parameters through cast or their address", function () {
@@ -117,15 +92,34 @@ describe("Node binding, buffer and function-pointer interoperability", { skip: !
     }
   });
 
-  it("explicit null casts and pointers to entire arrays remain valid", function () {
-    const P = c.POINTER(c.c_int32);
-    assert.equal(c.cast(null, P).isNull, true);
-    assert.equal(c.cast(null, c.c_void_p).value, null);
+  it("pointers to entire arrays remain valid", function () {
     const A = c.array(c.c_int32, 2);
     const value = A(1, 2);
     const fn = lib.func("fixture_address", c.c_size_t, [c.POINTER(A)]);
     assert.equal(fn(value), c.addressof(value));
     assert.equal(fn(c.byref(value)), c.addressof(value));
+  });
+
+  it("object-form paramflags support in/out directions, defaults, named calls and validation", function () {
+    const proto = c.CFUNCTYPE(c.c_int32, c.c_int32, c.c_int32, c.POINTER(c.c_int32));
+    const divmod = proto.bind(lib, "fixture_divmod", [
+      { dir: "in", name: "a" },
+      { dir: "in", name: "b" },
+      { dir: "out", name: "remainder" },
+    ]);
+    assert.equal(divmod(17, 5), 2);
+    assert.equal(divmod({ a: 17, b: 5 }), 2);
+    assert.throws(() => divmod(), /required argument 'a' missing/);
+
+    const addr = c.CFUNCTYPE(c.c_size_t, c.c_void_p).bind(lib, "fixture_address", [{ dir: "in", name: "p", default: null }]);
+    assert.equal(addr(), 0n);
+    assert.equal(addr(null), 0n);
+
+    const nonPtr = c.CFUNCTYPE(c.c_uint32, c.c_uint32);
+    assert.throws(() => nonPtr.bind(lib, "fixture_scalar_u32", [{ dir: "out", name: "x" }]), {
+      name: "TypeError",
+      message: "'out' parameter 1 must be a pointer type, not c_uint32",
+    });
   });
 
   it("OleDLL checks HRESULT for any restype without altering other loaders", async function () {

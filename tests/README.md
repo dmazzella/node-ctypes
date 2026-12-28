@@ -23,8 +23,6 @@ check_parity.js
 - [node_specific/](./node_specific/) retains additional Node API paths,
   functional definitions, Buffer/TypedArray representations, async scheduling,
   weak caches, resource release and V8 collection checks.
-  [manual_windows.js](./node_specific/manual_windows.js) is an interactive
-  MessageBox/beep example, not an automated or parity test.
 - [python_specific/](./python_specific/) retains genuine CPython-only scheduling
   checks, without pretending that Python has Node's `callAsync`.
 - [fixtures/](./fixtures/) contains the shared C library and layout vectors.

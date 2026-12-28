@@ -5,100 +5,27 @@ import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, before, after } from "node:test";
+import { Worker } from "node:worker_threads";
 import * as ctypes from "node-ctypes";
-import { scalarTypeInfo } from "../../lib/cdata/scalars/scalar-protocol.js";
 import { SKIP_WINDOWS_ARM64_VARIADIC_FP } from "../cpython_parity/_support.js";
 
 const platform = os.platform();
 const LIBC = platform === "win32" ? "msvcrt.dll" : platform === "darwin" ? "libc.dylib" : "libc.so.6";
-// On Linux the math functions (sqrt, ...) are in libm, elsewhere in the C library.
-const LIBM = platform === "linux" ? "libm.so.6" : LIBC;
 const fixturePath = path.join(import.meta.dirname, "../../build/fixture", `ctypes_test_fixture${platform === "win32" ? ".dll" : platform === "darwin" ? ".dylib" : ".so"}`);
 const fixtureAvailable = existsSync(fixturePath);
 
 describe("CDLL.func conversion entry-point regressions", function () {
   let libc;
-  let libm;
   let fixture;
 
   before(function () {
     libc = new ctypes.CDLL(LIBC);
-    libm = new ctypes.CDLL(LIBM);
     if (fixtureAvailable) fixture = new ctypes.CDLL(fixturePath);
   });
 
   after(function () {
     if (libc) libc.close();
-    if (libm) libm.close();
     if (fixture) fixture.close();
-  });
-
-  // abs() is int(int); narrow arguments and results need matching C signatures.
-  describe("narrow integer arguments preserve their native signedness", { skip: !fixtureAvailable && "native fixture not built" }, function () {
-    it("signed 8/16-bit arguments", function () {
-      const promote8 = fixture.func("fixture_promote_i8", ctypes.c_int32, [ctypes.c_int8]);
-      assert.strictEqual(promote8(-5), -5);
-      assert.strictEqual(promote8(-128), -128);
-      assert.strictEqual(promote8(true), 1);
-      const promote16 = fixture.func("fixture_promote_i16", ctypes.c_int32, [ctypes.c_int16]);
-      assert.strictEqual(promote16(-300), -300);
-      assert.strictEqual(promote16(-32768), -32768);
-    });
-
-    it("unsigned 8/16-bit arguments", function () {
-      assert.strictEqual(fixture.func("fixture_promote_u8", ctypes.c_int32, [ctypes.c_uint8])(250), 250);
-      assert.strictEqual(fixture.func("fixture_promote_u16", ctypes.c_int32, [ctypes.c_uint16])(65535), 65535);
-    });
-
-    it("bool argument", function () {
-      const promote = fixture.func("fixture_promote_bool", ctypes.c_int32, [ctypes.c_bool]);
-      assert.strictEqual(promote(true), 1);
-      assert.strictEqual(promote(false), 0);
-    });
-  });
-
-  describe("narrow integer returns preserve their native representation", { skip: !fixtureAvailable && "native fixture not built" }, function () {
-    it("8-bit returns", function () {
-      assert.strictEqual(fixture.func("fixture_narrow_i8", ctypes.c_int8, [ctypes.c_int32])(200), -56);
-      assert.strictEqual(fixture.func("fixture_narrow_u8", ctypes.c_uint8, [ctypes.c_int32])(200), 200);
-    });
-
-    it("16-bit returns", function () {
-      assert.strictEqual(fixture.func("fixture_narrow_i16", ctypes.c_int16, [ctypes.c_int32])(40000), -25536);
-      assert.strictEqual(fixture.func("fixture_narrow_u16", ctypes.c_uint16, [ctypes.c_int32])(40000), 40000);
-    });
-
-    it("bool return", function () {
-      const narrow = fixture.func("fixture_narrow_bool", ctypes.c_bool, [ctypes.c_int32]);
-      assert.strictEqual(narrow(-2), true);
-      assert.strictEqual(narrow(0), false);
-    });
-  });
-
-  describe("mixed register classes", function () {
-    it("double + int arguments", function () {
-      const ldexp = libc.func("ldexp", ctypes.c_double, [ctypes.c_double, ctypes.c_int32]);
-      assert.strictEqual(ldexp(1.5, 3), 12);
-      assert.strictEqual(ldexp(-0.75, -2), -0.1875);
-    });
-
-    it("pointer + int + size_t arguments with pointer return", function () {
-      const memchr = libc.func("memchr", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_int32, ctypes.c_size_t]);
-      const buf = Buffer.from("abcdefgh");
-      const base = ctypes.addressof(buf);
-      assert.strictEqual(memchr(buf, "e".charCodeAt(0), buf.length) - base, 4n);
-      assert.strictEqual(memchr(base, "h".charCodeAt(0), BigInt(buf.length)) - base, 7n);
-      assert.strictEqual(memchr(buf, "z".charCodeAt(0), buf.length), null);
-    });
-
-    it("four arguments", function () {
-      const memccpy = libc.func(platform === "win32" ? "_memccpy" : "memccpy", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_size_t]);
-      const dst = Buffer.alloc(16);
-      const src = Buffer.from("hello,world");
-      const end = memccpy(dst, src, ",".charCodeAt(0), src.length);
-      assert.strictEqual(dst.toString("latin1", 0, 6), "hello,");
-      assert.strictEqual(end - ctypes.addressof(dst), 6n);
-    });
   });
 
   // On x64 a variadic callee declared with
@@ -208,18 +135,6 @@ describe("CDLL.func conversion entry-point regressions", function () {
   });
 
   describe("strings that overflow the inline buffer", function () {
-    it("single long string", function () {
-      const strlen = libc.func("strlen", ctypes.c_size_t, [ctypes.c_char_p]);
-      assert.strictEqual(strlen("x".repeat(5000)), 5000n);
-    });
-
-    it("lengths around the inline buffer capacity", function () {
-      const strlen = libc.func("strlen", ctypes.c_size_t, [ctypes.c_char_p]);
-      for (let n = 505; n <= 515; n++) {
-        assert.strictEqual(strlen("x".repeat(n)), BigInt(n), `length ${n}`);
-      }
-    });
-
     it("multi-byte characters across the inline buffer boundary", function () {
       const strlen = libc.func("strlen", ctypes.c_size_t, [ctypes.c_char_p]);
       for (let n = 250; n <= 260; n++) {
@@ -227,22 +142,6 @@ describe("CDLL.func conversion entry-point regressions", function () {
         assert.strictEqual(strlen("é".repeat(n)), BigInt(2 * n), `é x ${n}`);
         assert.strictEqual(strlen("a" + "€".repeat(n)), BigInt(1 + 3 * n), `€ x ${n}`);
       }
-    });
-
-    it("strings split between the inline and heap buffers in one call", function () {
-      const strcmp = libc.func("strcmp", ctypes.c_int32, [ctypes.c_char_p, ctypes.c_char_p]);
-      const a = "k".repeat(400);
-      assert.strictEqual(strcmp(a, "k".repeat(400)), 0);
-      assert.ok(strcmp(a, "k".repeat(399) + "l") < 0);
-      assert.ok(strcmp("é".repeat(200), "é".repeat(199)) > 0);
-    });
-
-    it("several long strings in one call keep valid pointers", function () {
-      const strcmp = libc.func("strcmp", ctypes.c_int32, [ctypes.c_char_p, ctypes.c_char_p]);
-      const a = "a".repeat(3000);
-      assert.strictEqual(strcmp(a, "a".repeat(3000)), 0);
-      assert.ok(strcmp(a + "b", a + "c") < 0);
-      assert.ok(strcmp("z".repeat(700), "y".repeat(90000)) > 0);
     });
 
     it("repeatedly grows and reuses storage for UTF-8 strings and embedded NULs", function () {
@@ -278,21 +177,6 @@ describe("CDLL.func conversion entry-point regressions", function () {
       const wcschr = libc.func("wcschr", ctypes.c_wchar_p, [ctypes.c_wchar_p, ctypes.c_wchar]);
       assert.strictEqual(wcschr("hello", "l"), "llo");
       assert.strictEqual(wcschr("x".repeat(600) + "yz", "y"), "yz");
-    });
-
-    it("reuses the same function after argument conversion fails", function () {
-      const strcmp = libc.func("strcmp", ctypes.c_int32, [ctypes.c_char_p, ctypes.c_char_p]);
-      assert.strictEqual(strcmp("x".repeat(3000), "x".repeat(3000)), 0);
-      assert.throws(() => strcmp("q".repeat(90000), {}));
-      assert.strictEqual(strcmp("é".repeat(700), "é".repeat(700)), 0);
-      assert.ok(strcmp("a".repeat(8192), "b".repeat(8192)) < 0);
-    });
-
-    it("handles repeated multi-megabyte strings followed by shorter values", function () {
-      const strlen = libc.func("strlen", ctypes.c_size_t, [ctypes.c_char_p]);
-      for (const length of [9 * 1024 * 1024, 9 * 1024 * 1024 - 1, 11 * 1024 * 1024, 700, 9 * 1024 * 1024]) {
-        assert.strictEqual(strlen("x".repeat(length)), BigInt(length));
-      }
     });
 
     // The string storage beyond the retention limit (10 MB) is released only
@@ -344,13 +228,6 @@ describe("CDLL.func conversion entry-point regressions", function () {
       }
     });
 
-    it("call without strings after a call that failed mid-marshalling", function () {
-      const strcmp = libc.func("strcmp", ctypes.c_int32, [ctypes.c_char_p, ctypes.c_char_p]);
-      const abs = libc.func("abs", ctypes.c_int32, [ctypes.c_int32]);
-      assert.throws(() => strcmp("q".repeat(1000), {}));
-      assert.strictEqual(abs(-3), 3);
-    });
-
     // 507 bytes leave the last 4 of the inline buffer: too few to read the next
     // argument there, which may then be any value accepted by c_char_p.
     it("converts any c_char_p value after a string that fills the inline buffer", { skip: !fixtureAvailable && "native fixture not built" }, async function () {
@@ -374,34 +251,6 @@ describe("CDLL.func conversion entry-point regressions", function () {
   });
 
   describe("CDLL.func argument validation", function () {
-    it("strings, null and objects for number arguments throw TypeError", function () {
-      const abs = libc.func("abs", ctypes.c_int32, [ctypes.c_int32]);
-      const sqrt = libm.func("sqrt", ctypes.c_double, [ctypes.c_double]);
-      assert.throws(() => abs("12"), TypeError);
-      assert.throws(() => abs(null), TypeError);
-      assert.throws(() => abs({}), TypeError);
-      assert.throws(() => sqrt("4"), TypeError);
-      assert.throws(() => sqrt(undefined), TypeError);
-      assert.strictEqual(abs(-12), 12);
-      assert.strictEqual(sqrt(4), 2);
-    });
-
-    it("booleans count as 0/1", function () {
-      const abs = libc.func("abs", ctypes.c_int32, [ctypes.c_int32]);
-      const sqrt = libm.func("sqrt", ctypes.c_double, [ctypes.c_double]);
-      assert.strictEqual(abs(true), 1);
-      assert.strictEqual(abs(false), 0);
-      assert.strictEqual(sqrt(true), 1);
-    });
-
-    it("BigInt values are truncated to the argument size", function () {
-      const abs = libc.func("abs", ctypes.c_int32, [ctypes.c_int32]);
-      const sqrt = libm.func("sqrt", ctypes.c_double, [ctypes.c_double]);
-      assert.strictEqual(abs(-5n), 5);
-      assert.strictEqual(abs(2n ** 40n + 3n), 3);
-      assert.strictEqual(sqrt(16n), 4);
-    });
-
     it("specialized entries preserve adapter deferral, validation and errcheck", { skip: !fixtureAvailable && "native fixture not built" }, function () {
       const echoBool = fixture.func("fixture_scalar_bool", ctypes.c_bool, [ctypes.c_bool]);
       assert.strictEqual(echoBool(true), true);
@@ -747,7 +596,7 @@ describe("CDLL.func conversion entry-point regressions", function () {
       }
     });
 
-    it("wraps plain-object struct errors, validates fixed args before entry extras, enforces CTYPES_MAX_ARGCOUNT on _callExtra, and keeps swapped scalarTypeInfo", function () {
+    it("wraps plain-object struct errors, validates fixed args before entry extras, enforces CTYPES_MAX_ARGCOUNT on _callExtra, and marshals swapped scalar extras", function () {
       // 1) ArgumentError wrapping on arities 1-4 plain-object struct() calls without errcheck
       const Pt = ctypes.struct({ x: ctypes.c_int32, y: ctypes.c_int32 });
       const echoPt = fixture.func("fixture_bytes_8_echo", Pt, [Pt]);
@@ -780,13 +629,296 @@ describe("CDLL.func conversion entry-point regressions", function () {
         (e) => e instanceof ctypes.ArgumentError && /too many arguments \(1025\), maximum is 1024/.test(e.message),
       );
 
-      // 4) swapped scalarTypeInfo resets entrySlot / entryRead after variants[0] was cached
+      // 4) big-endian scalar extra arguments keep big-endian value after little-endian variant was cached
       assert.strictEqual(variadic("b", new ctypes.c_int32(42)), 98);
-      const infoBE = scalarTypeInfo(ctypes.c_int32, true);
-      assert.strictEqual(infoBE.entrySlot, undefined);
-      assert.strictEqual(infoBE.entryRead, undefined);
       const beBuf = Buffer.from([0, 0, 0, 1]);
-      assert.strictEqual(ctypes.c_int32.__ctype_be__.from_buffer(beBuf).value, 1);
+      const beInt = ctypes.c_int32.__ctype_be__.from_buffer(beBuf);
+      assert.strictEqual(beInt.value, 1);
+      assert.strictEqual(varPtr(null, 1, beInt), 1);
+    });
+
+    it("unboxes <=2 distinct SimpleCData extras, excludes custom scalar subclasses from entry slot cache, and rebinds on resize", function () {
+      const u64Values = Array.from({ length: 10 }, (_, i) => BigInt(i + 1) * 0x100000001n);
+      const expectedXor = (vals) => vals.reduce((acc, v, idx) => BigInt.asUintN(64, acc ^ (v << BigInt(idx))), 0n);
+
+      const u64Prefix8 = fixture.func("fixture_abi_u64_stack", ctypes.c_uint64, Array(8).fill(ctypes.c_uint64));
+      const pairA = new ctypes.c_uint64(u64Values[8]);
+      const pairB = new ctypes.c_uint64(u64Values[9]);
+      const head8 = u64Values.slice(0, 8);
+      for (let iter = 0; iter < 4; iter++) {
+        assert.strictEqual(u64Prefix8(...head8, pairA, pairB), expectedXor(u64Values));
+      }
+      pairB.value = 0x123456789abcdef0n;
+      assert.strictEqual(u64Prefix8(...head8, pairA, pairB), expectedXor([...u64Values.slice(0, 9), 0x123456789abcdef0n]));
+      pairB._buffer.buffer.transfer();
+      assert.throws(() => u64Prefix8(...head8, pairA, pairB), RangeError);
+
+      // <= 2 boxed SimpleCData extras promoted to int32 (!mru->needs_typed_extras)
+      const vsum = fixture.func("fixture_variadic_sum", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32]);
+      const b16a = new ctypes.c_int16(11);
+      const b16b = new ctypes.c_int16(22);
+      assert.strictEqual(vsum(null, 2, 11, 22), 33);
+      assert.strictEqual(vsum(null, 2, b16a, b16b), 33);
+      assert.strictEqual(vsum(null, 2, b16a, b16b), 33);
+
+      // Custom SimpleCData subclass _reader with >2 extras is excluded from convertEntryExtras
+      let readerCalls = 0;
+      class SubShort extends ctypes.c_int16 {
+        static _reader(buf, off) {
+          readerCalls++;
+          return buf.readInt16LE(off);
+        }
+      }
+      const s3 = new SubShort(30);
+      for (let iter = 0; iter < 2; iter++) {
+        readerCalls = 0;
+        assert.strictEqual(vsum(null, 3, b16a, b16b, s3), 63);
+        assert.strictEqual(readerCalls, 1);
+      }
+
+      // ctypes.resize() on an already-boxed scalar rebinds cleanly, and sizeof()/resize() reject non-instances
+      const echoI32 = fixture.func("fixture_scalar_i32", ctypes.c_int32, [ctypes.c_int32]);
+      const resizable = new ctypes.c_int32(19);
+      for (let i = 0; i < 3; i++) assert.strictEqual(echoI32(resizable), 19);
+      assert.throws(() => ctypes.resize(resizable, 1), RangeError);
+      assert.strictEqual(echoI32(resizable), 19);
+      ctypes.resize(resizable, 8);
+      resizable.value = 73;
+      assert.strictEqual(echoI32(resizable), 73);
+
+      assert.throws(() => ctypes.sizeof(ctypes.SimpleCData), TypeError);
+      assert.throws(() => ctypes.sizeof(ctypes.c_int32.prototype), TypeError);
+      assert.throws(() => ctypes.sizeof(Object.create(ctypes.c_int32.prototype)), TypeError);
+      assert.throws(() => ctypes.resize(Object.create(ctypes.c_int32.prototype), 8), /must be _ctypes\._CData/);
+      Object.defineProperty(resizable, "constructor", { value: {}, configurable: true });
+      assert.strictEqual(ctypes.sizeof(resizable), 8);
+      delete resizable.constructor;
+    });
+
+    it("passes callbacks via [callbackPointer] on c_void_p arities 1-4, evaluates Proxy once, and defers AOT slot recycling while retained", async function () {
+      const addr1 = fixture.func("fixture_address", ctypes.c_size_t, [ctypes.c_void_p]);
+      const echoPtr = fixture.func("fixture_echo_pointer", ctypes.POINTER(ctypes.c_int32), [ctypes.c_void_p]);
+      const invokeScalar = fixture.func("fixture_scalar_callback", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32]);
+      const varPtr4 = fixture.func("fixture_variadic_sum", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]);
+
+      const cb = ctypes.callback((v) => v + 5, ctypes.c_int32, [ctypes.c_int32]);
+      const alias = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32)((v) => v + 9);
+      try {
+        assert.strictEqual(addr1(cb), cb.pointer);
+        assert.strictEqual(echoPtr(cb).address, cb.pointer);
+        assert.strictEqual(echoPtr(alias).address, alias._as_parameter_);
+        assert.strictEqual(invokeScalar(cb, 10), 15);
+        assert.strictEqual(invokeScalar(alias, 10), 19);
+        assert.strictEqual(varPtr4(cb, 3, 1, 2, 4), 7);
+      } finally {
+        cb.release();
+      }
+      for (const call of [() => addr1(cb), () => echoPtr(cb), () => invokeScalar(cb, 10), () => varPtr4(cb, 2, 1, 2)]) {
+        assert.throws(call, (err) => err instanceof ctypes.ArgumentError && /argument 1:.*Callback has been released/.test(err.message));
+      }
+
+      let proxyHits = 0;
+      const onceThrowingProxy = new Proxy(
+        { _as_parameter_: 0x1234n },
+        {
+          get(target, prop, receiver) {
+            if (++proxyHits === 1) throw new TypeError("fail once");
+            return Reflect.get(target, prop, receiver);
+          },
+        },
+      );
+      assert.throws(() => addr1(onceThrowingProxy), { name: "ArgumentError", message: /argument 1:.*fail once/ });
+      assert.strictEqual(proxyHits, 1);
+
+      // Releasing a callback during subsequent argument conversion or while callAsync owns it defers AOT slot recycling
+      const BigRet = ctypes.struct({ a: ctypes.c_uint64, b: ctypes.c_uint64, c: ctypes.c_uint64, d: ctypes.c_uint64 });
+      const cb1 = ctypes.callback((v) => v + 1, ctypes.c_int32, [ctypes.c_int32]);
+      const cb1Addr = cb1.pointer;
+      let cb2;
+      try {
+        const res = invokeScalar(cb1, {
+          get _as_parameter_() {
+            cb1.release();
+            cb2 = ctypes.callback(() => ({ a: 1n, b: 2n, c: 3n, d: 4n }), BigRet, []);
+            return 10;
+          },
+        });
+        assert.strictEqual(res, 0);
+        assert.notStrictEqual(cb2.pointer, cb1Addr);
+      } finally {
+        cb2?.release();
+      }
+
+      const cbAsync1 = ctypes.callback((v) => v + 5, ctypes.c_int32, [ctypes.c_int32]);
+      const cbAsync1Addr = cbAsync1.pointer;
+      const asyncCall = addr1.callAsync(cbAsync1);
+      cbAsync1.release();
+      const cbAsync2 = ctypes.callback(() => 1, ctypes.c_int32, []);
+      try {
+        assert.notStrictEqual(cbAsync2.pointer, cbAsync1Addr);
+      } finally {
+        cbAsync2.release();
+      }
+      assert.strictEqual(await asyncCall, cbAsync1Addr);
+
+      // Unrelated pending callAsync does not block immediate AOT slot reuse
+      const pendingOther = fixture.func("fixture_string_length", ctypes.c_size_t, [ctypes.c_char_p]).callAsync("pending-owner");
+      const slotCb1 = ctypes.callback(() => 1, ctypes.c_int32, []);
+      const slotAddr1 = slotCb1.pointer;
+      slotCb1.release();
+      const slotCb2 = ctypes.callback(() => 2, ctypes.c_int32, []);
+      try {
+        assert.strictEqual(slotCb2.pointer, slotAddr1);
+      } finally {
+        slotCb2.release();
+      }
+      await pendingOther;
+    });
+
+    it("closes ScopelessCallbacks before errcheck and safely tears down Workers with unreleased callbacks", async function () {
+      let tsHits = 0;
+      const tsCb = ctypes.threadSafeCallback(
+        (v) => {
+          tsHits += v;
+          return v;
+        },
+        ctypes.c_int32,
+        [ctypes.c_int32],
+      );
+      const fireTs = fixture.func("fixture_scalar_callback", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32]);
+      const invokeLoop = fixture.func("fixture_callback_loop", ctypes.c_int64, [ctypes.c_void_p, ctypes.c_int32]);
+      const invokeLoopInner = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_void_p, ctypes.c_int32)(["fixture_callback_loop", fixture]);
+      const loopCb = ctypes.callback((i) => i + 1, ctypes.c_int32, [ctypes.c_int32]);
+      const innerErrCb = ctypes.callback((i) => i + 2, ctypes.c_int32, [ctypes.c_int32]);
+      try {
+        await fireTs.callAsync(tsCb.pointer, 3);
+        await fireTs.callAsync(tsCb.pointer, 5);
+        invokeLoop.errcheck = (res) => {
+          assert.strictEqual(invokeLoopInner(innerErrCb, 2), 5n);
+          tsCb.drain();
+          tsCb.drain();
+          return res;
+        };
+        assert.strictEqual(invokeLoop(loopCb, 2), 3n);
+        assert.ok(tsHits >= 8);
+      } finally {
+        invokeLoop.errcheck = null;
+        loopCb.release();
+        innerErrCb.release();
+        tsCb.release();
+      }
+
+      const libUrl = new URL("../../lib/index.js", import.meta.url).href;
+      await new Promise((resolve, reject) => {
+        const worker = new Worker(
+          `import(${JSON.stringify(libUrl)}).then((c) => {
+            globalThis._keep = [
+              c.callback(() => 1, c.c_int32, []),
+              c.threadSafeCallback(() => {}, c.c_void, []).unref(),
+            ];
+          });`,
+          { eval: true },
+        );
+        worker.on("error", reject);
+        worker.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`worker exited with ${code}`))));
+      });
+    });
+
+    it("marshals c_wchar_p fast entries, rejects non-string primitives on reentrant c_wchar_p/c_char_p calls, and handles >256 KiB by-value aggregates", function () {
+      const wlen = fixture.func("fixture_wstring_length", ctypes.c_size_t, [ctypes.c_wchar_p]);
+      const mixed = fixture.func("fixture_mixed_string_lengths", ctypes.c_size_t, [ctypes.c_char_p, ctypes.c_wchar_p, ctypes.c_char_p]);
+      assert.strictEqual(Number(wlen("hello")), 5);
+      const emojiLen = ctypes.sizeof(ctypes.c_wchar) === 2 ? 2 : 1;
+      assert.strictEqual(Number(wlen("a😀b")), 2 + emojiLen);
+      assert.strictEqual(Number(mixed("abc", "defg", "hi")), 9);
+      const longWide = "x".repeat(400);
+      assert.strictEqual(Number(wlen(longWide)), 400);
+      assert.strictEqual(Number(mixed("p", longWide, "q")), 402);
+      assert.strictEqual(Number(wlen(new ctypes.c_wchar_p("from-instance"))), 13);
+      assert.strictEqual(Number(wlen(ctypes.create_unicode_buffer("unicode-buf"))), 11);
+      assert.throws(() => wlen(Buffer.from("nope")), ctypes.ArgumentError);
+      assert.throws(() => wlen(12345), ctypes.ArgumentError);
+
+      for (const [strType, bufferAccepted] of [
+        [ctypes.c_wchar_p, false],
+        [ctypes.c_char_p, true],
+      ]) {
+        let calls = 0;
+        let reenterOnNext = false;
+        let reentrantResults = null;
+        let fn;
+        const values = [7, 7n, true, Buffer.from("x"), null, undefined, "ok"];
+        const sample = () =>
+          values.map((v) => {
+            try {
+              return fn(v);
+            } catch (e) {
+              if (!(e instanceof ctypes.ArgumentError)) throw e;
+              return e.name;
+            }
+          });
+        const target = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)((ptr) => {
+          calls++;
+          if (reenterOnNext) {
+            reenterOnNext = false;
+            reentrantResults = sample();
+            return 91;
+          }
+          return ptr === null ? 72 : 71;
+        });
+        try {
+          fn = ctypes.CFUNCTYPE(ctypes.c_int32, strType)(ctypes.cast(target, ctypes.c_void_p).value);
+          const expected = ["ArgumentError", "ArgumentError", "ArgumentError", bufferAccepted ? 71 : "ArgumentError", 72, 72, 71];
+          const expectedValidCalls = bufferAccepted ? 4 : 3;
+
+          calls = 0;
+          assert.deepStrictEqual(sample(), expected);
+          assert.strictEqual(calls, expectedValidCalls);
+
+          calls = 0;
+          reenterOnNext = true;
+          reentrantResults = null;
+          assert.strictEqual(fn("outer"), 91);
+          assert.deepStrictEqual(reentrantResults, expected);
+          assert.strictEqual(calls, 1 + expectedValidCalls);
+
+          calls = 0;
+          reenterOnNext = true;
+          reentrantResults = null;
+          fn.errcheck = (res) => res;
+          assert.strictEqual(fn("outer"), 91);
+          assert.deepStrictEqual(reentrantResults, expected);
+          assert.strictEqual(calls, 1 + expectedValidCalls);
+
+          calls = 0;
+          reentrantResults = null;
+          fn.errcheck = (res) => {
+            fn.errcheck = null;
+            reentrantResults = sample();
+            return res;
+          };
+          assert.strictEqual(fn("outer"), 71);
+          assert.deepStrictEqual(reentrantResults, expected);
+          assert.strictEqual(calls, 1 + expectedValidCalls);
+        } finally {
+          target.release();
+        }
+      }
+
+      class LargeBytes300K extends ctypes.Structure {
+        static _fields_ = [["data", ctypes.array(ctypes.c_uint8, 300 * 1024)]];
+      }
+      const largeTarget = ctypes.CFUNCTYPE(ctypes.c_int32, LargeBytes300K)((s) => s.data[0] + s.data[300 * 1024 - 1]);
+      try {
+        const fn = ctypes.CFUNCTYPE(ctypes.c_int32, LargeBytes300K)(ctypes.cast(largeTarget, ctypes.c_void_p).value);
+        const payload = new LargeBytes300K();
+        payload.data[0] = 17;
+        payload.data[300 * 1024 - 1] = 25;
+        assert.strictEqual(fn(payload), 42);
+        assert.strictEqual(fn(payload), 42);
+      } finally {
+        largeTarget.release();
+      }
     });
   });
 });

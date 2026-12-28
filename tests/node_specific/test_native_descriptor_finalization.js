@@ -4,7 +4,6 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import * as c from "node-ctypes";
-import { _toNativeType } from "../../lib/call/native-types.js";
 
 const fixture = path.join(import.meta.dirname, "../../build/fixture", `ctypes_test_fixture${process.platform === "win32" ? ".dll" : process.platform === "darwin" ? ".dylib" : ".so"}`);
 const finalized = /finalized|finalised|frozen/i;
@@ -22,44 +21,6 @@ function cannotGrow(type) {
 }
 
 describe("native descriptor finalization", function () {
-  it("propagates unaligned array elements to the enclosing ABI descriptor for both declaration styles", function () {
-    class Packed extends c.Structure {
-      static _pack_ = 1;
-      static _fields_ = [
-        ["tag", c.c_uint8],
-        ["value", c.c_uint32],
-      ];
-    }
-    const members = { tag: c.c_uint8, value: c.c_uint32 };
-    for (const enclosing of [c.struct, c.union]) {
-      for (const [element, dimensions, memoryClass] of [
-        [Packed, [2], true],
-        [c.struct(members, { pack: 1 }), [2], true],
-        [c.struct(members), [2], false],
-        [Packed, [0], false],
-        [c.struct(members, { pack: 1 }), [0], false],
-        [Packed, [2, 2], true],
-        [c.struct(members, { pack: 1 }), [2, 2], true],
-        [c.struct(members), [2, 2], false],
-        [Packed, [0, 2], false],
-        [Packed, [2, 0], false],
-      ]) {
-        const options = [];
-        class Builder extends c.StructType {
-          constructor(opts) {
-            super(opts);
-            options.push(opts);
-          }
-        }
-        const items = dimensions.reduce((type, count) => c.array(type, count), element);
-        const def = enclosing({ items, tail: c.c_uint8 });
-        const descriptor = _toNativeType(def, { StructType: Builder, ArrayType: c.ArrayType, CType: c.CType });
-        assert.equal(descriptor.getSize(), def.size);
-        assert.equal(options[0].memoryClass, memoryClass);
-      }
-    }
-  });
-
   it("size/alignment queries leave a standalone builder open", function () {
     const type = new c.StructType();
     assert.equal(type.getSize(), 0);
@@ -211,6 +172,39 @@ describe("native descriptor finalization", function () {
     second.addField("tail", c.CType.INT32);
     assert.equal(second.getSize(), 12);
   });
+
+  it("rejects invalid packed field alignment without consuming a nested builder", function () {
+    const child = new c.StructType().addField("x", c.CType.FLOAT);
+    const outer = new c.StructType().addField("tag", c.CType.UINT8);
+    assert.throws(() => outer.addField("bad", child, { alignment: 3 }), RangeError);
+    assert.throws(() => outer.addField("bad", child, { alignment: 8 }), /natural alignment/);
+    child.addField("y", c.CType.FLOAT);
+    outer.addField("pair", child, { alignment: 1 });
+    const value = outer.create({ tag: 7, pair: { x: 1.5, y: -2.25 } });
+    assert.equal(value._buffer.length, 9);
+    assert.deepEqual([value._buffer[0], value._buffer.readFloatLE(1), value._buffer.readFloatLE(5)], [7, 1.5, -2.25]);
+  });
+
+  it("non-power-of-two layouts are serializable but cannot pretend to be a native ABI", function () {
+    class Record extends c.Structure {
+      static _layout_ = "ms";
+      static _pack_ = 3;
+      static _fields_ = [
+        ["a", c.c_uint8],
+        ["b", c.c_uint32],
+      ];
+    }
+    // CPython (and node-ctypes) reject CDLL(None) on Windows.
+    const library = process.platform === "win32" ? new c.CDLL("msvcrt.dll") : new c.CDLL(null);
+    try {
+      assert.equal(c.sizeof(Record), 9);
+      assert.throws(() => library.func("abs", c.c_int32, [Record]), /power-of-two alignment/);
+      assert.throws(() => new c.StructType({ alignment: 3 }), /power of two/);
+      assert.throws(() => new c.StructType({ alignment: 2.1 }), /power of two/);
+    } finally {
+      library.close();
+    }
+  });
 });
 
 describe("finalized ABI descriptors in prepared calls", { skip: !existsSync(fixture) && `${fixture} not built` }, function () {
@@ -345,8 +339,6 @@ describe("finalized ABI descriptors in prepared calls", { skip: !existsSync(fixt
     }
     const sum = lib.func("fixture_packed_sum", c.c_double, [Packed]);
     const bits = lib.func("fixture_bits_sum", c.c_uint32, [Bits]);
-    cannotGrow(_toNativeType(Packed, c));
-    cannotGrow(_toNativeType(Bits, c));
     assert.equal(sum(new Packed(1, 2, 3.5, 4)), 10.5);
     assert.equal(bits(new Bits(5, 17, 66)), 51766);
   });

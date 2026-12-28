@@ -5,6 +5,126 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.20.1] - 2026-12-27
+
+Direct `[callbackPointer]` JS `c_void_p` fast binders, `ScopelessCallbacks`
+local handle caching for synchronous C callback loops, binary scalar-to-POD
+register invokers and `AggregateBytes` struct return views, compact 32-byte
+`ScalarFastBox` unboxing, removal of superseded `VoidPtrPrefixEntry` /
+`PointerFastBox` native plumbing (`-298` net production lines), and CPython
+parity and callback slot lifetime fixes.
+
+### Performance
+
+- **Direct `[callbackPointer]` fast paths in JS `c_void_p` binders (arities 1–4
+  and pointer-returning sync wrappers)**
+  ([`lib/call/plan/fast-binders.js`](./lib/call/plan/fast-binders.js),
+  [`lib/call/invocation.js`](./lib/call/invocation.js)): extract
+  `a0[callbackPointer]` directly on `c_void_p`-leading binders (arities 1–4 in
+  `fast-binders.js` and unary pointer-result bindings in `buildResultSyncMethod`)
+  while pinning `a0` on `activeOwnerStack` across subsequent argument conversions
+  and the foreign call (**−36%** on 4-argument `c_void_p` callback calls,
+  **−24%** on pointer-returning `c_void_p` callback calls).
+- **`ScopelessCallbacks` local handle cache and hot cache-line layout on
+  `CTypesAddon`**
+  ([`src/runtime/addon.h`](./src/runtime/addon.h),
+  [`src/callback/callback.cc`](./src/callback/callback.cc),
+  [`src/callback/callback.h`](./src/callback/callback.h),
+  [`src/callback/callback_common.h`](./src/callback/callback_common.h),
+  [`src/callback/callback_threadsafe.cc`](./src/callback/callback_threadsafe.cc),
+  [`src/call/function.cc`](./src/call/function.cc),
+  [`src/call/fast/fast_dispatch.cc`](./src/call/fast/fast_dispatch.cc)):
+  cache `napi_get_undefined` (`scopeless_undef`) and the active callback's
+  `napi_get_reference_value` (`scopeless_last_fn`, keyed by monotonic
+  `scopeless_id` and `scopeless_cache_epoch`) across synchronous C callback
+  loops while keeping `LeaveScopelessCallbacks` to a single store instruction,
+  invalidating lazily on initial budget consumption and scope teardown, and
+  co-locating hot per-call fields in the first cache line of `CTypesAddon`
+  (**−12%** on 64-iteration C callback loops, **30%–33% faster than Koffi
+  3.5.1**).
+- **Binary scalar-to-aggregate register invoker and `AggregateBytes` struct
+  returns**
+  ([`src/call/fast/fast_dispatch.cc`](./src/call/fast/fast_dispatch.cc),
+  [`src/call/function.h`](./src/call/function.h),
+  [`lib/call/plan/struct-call.js`](./lib/call/plan/struct-call.js)):
+  add `NumericCodecBinaryScalarToPod<A0, A1, Pod>` for `(T, T) -> Struct`
+  signatures (`int32`, `float`, `double`) and materialize `struct()` /
+  `Structure` return copies directly into `AggregateBytes` without
+  `Buffer.allocUnsafe` (**−9%** on `struct return {x,y}`, **10% faster than
+  Koffi 3.5.1**; **−5% to −8%** on `Structure` class returns).
+- **Compact 32-byte `ScalarFastBox` unboxing and `<= 2` distinct variadic
+  `SimpleCData` extra fast path**
+  ([`src/runtime/napi_fast.h`](./src/runtime/napi_fast.h),
+  [`src/call/fast/fast_pointers.cc`](./src/call/fast/fast_pointers.cc),
+  [`src/call/fast/fast_dispatch.cc`](./src/call/fast/fast_dispatch.cc),
+  [`lib/cdata/scalars/SimpleCData.js`](./lib/cdata/scalars/SimpleCData.js),
+  [`lib/call/arguments/variadic.js`](./lib/call/arguments/variadic.js)):
+  remove redundant `IsObjectOrFunction` `napi_typeof` checks ahead of
+  `napi_unwrap`, shrink `ScalarFastBox` from 40 to 32 bytes (power-of-two arena
+  alignment), and track first-seen variadic `SimpleCData` extras in a `WeakSet`
+  so `InferredEntry` and `VariadicFrameEntryWithCount` unbox up to 2 distinct
+  non-`int32` boxed extras directly in C++ while batching `> 2` extras through
+  `convertEntryExtras` (**−8%** on boxed `SimpleCData` calls, **−7%** on 2-box
+  variadic calls).
+
+### Fixed
+
+- **Deferred AOT callback slot recycling across `callAsync` and multi-argument
+  conversions, `ScopelessCallbacks` scope isolation, and Worker teardown safety**
+  ([`lib/call/callback/callback.js`](./lib/call/callback/callback.js),
+  [`lib/call/plan/fast-binders.js`](./lib/call/plan/fast-binders.js),
+  [`src/callback/callback.cc`](./src/callback/callback.cc),
+  [`src/callback/callback_threadsafe.cc`](./src/callback/callback_threadsafe.cc),
+  [`src/call/function.cc`](./src/call/function.cc),
+  [`src/call/fast/fast_dispatch.cc`](./src/call/fast/fast_dispatch.cc)):
+  check `activeOwnerStack` and `activeArgumentOwners` on `cb.release()` so AOT
+  trampoline slots are not recycled while an in-flight `callAsync` or subsequent
+  argument conversion still retains the callback, close `ScopelessCallbacks`
+  strictly before `ConvertReturn` / `errcheck` (wrapping
+  `ThreadSafeCallback::Drain` in its own scope), and avoid dereferencing
+  `CTypesAddon` from `ResetCallbackRefs` during Worker environment destruction.
+- **CPython `sizeof()` / `resize()` parity on scalar prototypes and stateful
+  `Proxy` error propagation on `c_void_p`**
+  ([`lib/cdata/operations.js`](./lib/cdata/operations.js),
+  [`lib/cdata/scalars/SimpleCData.js`](./lib/cdata/scalars/SimpleCData.js),
+  [`lib/call/plan/fast-binders.js`](./lib/call/plan/fast-binders.js),
+  [`lib/call/invocation.js`](./lib/call/invocation.js)):
+  validate `SimpleCData` instances via private `#scalarInfo` brand so
+  `sizeof(c_int32.prototype)`, `sizeof(SimpleCData)`, and
+  `resize(Object.create(c_int32.prototype), ...)` reject non-instances without
+  exposing `_buffer`, exclude custom `SimpleCData` subclasses from
+  `convertEntryExtras` slot caching, and propagate `Proxy` getter errors on
+  `c_void_p` arguments on first evaluation without re-triggering traps.
+
+### Changed
+
+- **Removed superseded `VoidPtrPrefixEntry` and `PointerFastBox` native plumbing
+  (`-298` net production lines, no public API changes)**
+  ([`src/call/fast/fast_pointers.cc`](./src/call/fast/fast_pointers.cc),
+  [`src/call/fast/entry_prologue.h`](./src/call/fast/entry_prologue.h),
+  [`src/call/fast/fast_dispatch.cc`](./src/call/fast/fast_dispatch.cc),
+  [`src/runtime/napi_fast.h`](./src/runtime/napi_fast.h),
+  [`src/runtime/addon.h`](./src/runtime/addon.h),
+  [`src/runtime/addon.cc`](./src/runtime/addon.cc),
+  [`lib/call/callback/callback.js`](./lib/call/callback/callback.js),
+  [`FLOWS.md`](./FLOWS.md)):
+  remove the C++ `VoidPtrPrefixEntry` template matrix and `PointerFastBox`
+  (`attachPointerBox` / `invalidatePointerBox` / `TryExtractVoidPtrEntryArg`)
+  superseded by direct `[callbackPointer]` JS binders, keeping all 112 public
+  value exports and `lib/index.d.ts` 100% unchanged.
+- **Deduplicated and decoupled `tests/node_specific/` suite and removed
+  test-only native diagnostics**
+  ([`tests/node_specific/`](./tests/node_specific/),
+  [`src/call/function.cc`](./src/call/function.cc),
+  [`src/call/executor.cc`](./src/call/executor.cc)):
+  consolidate 12 legacy/fragmented test files (`-3,900+` net lines), remove
+  test-only native methods (`_inspectPlan`, `_inlineBudget`,
+  `_inlineCompleted`, `_lastJob`) and private internal `lib/` imports in favor
+  of observable public-API and GC behavior assertions, enable `use_errno`
+  `callAsync` testing on Windows (shared UCRT), and exercise genuine
+  `Symbol.dispose` and JS `allocSnapshot` paths without instance
+  monkey-patching.
+
 ## [2.20.0] - 2026-12-22
 
 Zero-bounce native `ScalarFastBox` unboxing across fixed, inferred, and
@@ -4079,7 +4199,10 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.18.4...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.20.1...HEAD
+[2.20.1]: https://github.com/dmazzella/node-ctypes/compare/v2.20.0...v2.20.1
+[2.20.0]: https://github.com/dmazzella/node-ctypes/compare/v2.19.0...v2.20.0
+[2.19.0]: https://github.com/dmazzella/node-ctypes/compare/v2.18.4...v2.19.0
 [2.18.4]: https://github.com/dmazzella/node-ctypes/compare/v2.18.3...v2.18.4
 [2.18.3]: https://github.com/dmazzella/node-ctypes/compare/v2.18.2...v2.18.3
 [2.18.2]: https://github.com/dmazzella/node-ctypes/compare/v2.18.1...v2.18.2

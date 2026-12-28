@@ -68,9 +68,6 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   Napi::Value MakeFastFuncPtr(const Napi::CallbackInfo& info);
   Napi::Value UpdateFastFuncPtr(const Napi::CallbackInfo& info);
   Napi::Value InstallFastAsync(const Napi::CallbackInfo& info);
-  // Diagnostica interna per test (senza contatori sul percorso caldo): restituisce
-  // la scelta tra invoker fisso, frame diretto e piano generale.
-  Napi::Value InspectPlan(const Napi::CallbackInfo& info);
 
   // ==========================================================================
   // CallContext — mutable state shared tra le fasi di Call().
@@ -248,16 +245,6 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   static napi_value UnaryStringEntry(napi_env env, napi_callback_info info) noexcept;
   CTYPES_NOINLINE static napi_value UnaryStringEntrySlow(napi_env env, napi_callback_info info) noexcept;
   CTYPES_NOINLINE static napi_value UnaryStringCapturedEntry(napi_env env, FFIFunction* self, const char* str) noexcept;
-  template <typename R, size_t Arity>
-  static napi_value VoidPtrPrefixEntry(napi_env env, napi_callback_info info) noexcept;
-  template <size_t Arity>
-  CTYPES_NOINLINE static napi_value VoidPtrPrefixEntrySlow(napi_env env,
-                                                           napi_callback_info info,
-                                                           FFIFunction* self,
-                                                           const napi_value* preloaded,
-                                                           size_t argc,
-                                                           uintptr_t ptr0 = 0,
-                                                           bool has_ptr0 = false) noexcept;
   // VerifiedView: `_callView` del wrapper JS, che ha appena letto byteLength
   // diverso da zero (vedi napi_fast::TryVerifiedViewData); altrimenti `call`.
   template <bool VerifiedView, typename R>
@@ -781,6 +768,8 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   static napi_value NumericCodecUnaryPod(napi_env env, napi_callback_info info) noexcept;
   template <typename A0, typename Pod>
   static napi_value NumericCodecScalarToPod(napi_env env, napi_callback_info info) noexcept;
+  template <typename A0, typename A1, typename Pod>
+  static napi_value NumericCodecBinaryScalarToPod(napi_env env, napi_callback_info info) noexcept;
   template <typename Pod, typename R>
   static napi_value NumericCodecBinaryPod(napi_env env, napi_callback_info info) noexcept;
   static Napi::Value NumericCodecSlowArg(const Napi::CallbackInfo& info);

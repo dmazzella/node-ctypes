@@ -1,15 +1,25 @@
-// Native descriptor introspection, async results and owner-map/GC assertions.
+// Aggregate accessors, async Structure results, and observable pointer-owner GC lifetimes.
 import assert from "node:assert";
 import { describe, it } from "node:test";
 import * as ctypes from "node-ctypes";
 import v8 from "node:v8";
 import vm from "node:vm";
-import { keptObject } from "../../lib/memory/ownership.js";
-import { buildCallbackStructView } from "../../lib/cdata/aggregates/wrap.js";
 import { LIBC } from "../cpython_parity/_support.js";
-const { Structure, Union, BigEndianStructure, CDLL, sizeof, alignment, c_int8, c_uint8, c_uint16, c_int32, c_uint32, c_int64, c_uint64, c_char_p } = ctypes;
+
+const { Structure, Union, BigEndianStructure, CDLL, CFUNCTYPE, sizeof, alignment, cast, c_int8, c_uint8, c_int32, c_uint32, c_char_p, c_void_p } = ctypes;
 v8.setFlagsFromString("--expose-gc");
 const gc = vm.runInNewContext("gc");
+
+async function collectAndChurn() {
+  const churn = [];
+  for (let i = 0; i < 6; i++) {
+    gc();
+    churn.push(Buffer.alloc(1024, 0x7a));
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  return churn.length;
+}
+
 class Base extends Structure {
   static _fields_ = [
     ["x", c_int32],
@@ -20,15 +30,14 @@ class Derived extends Base {
   static _fields_ = [["z", c_int8]];
 }
 
-describe("Node aggregate accessors, native descriptors and owner bookkeeping", function () {
+describe("Node aggregate accessors, native descriptors and owner lifetimes", function () {
   it("a subclass with _fields_ extends the base layout", function () {
-    // The base is used (and cached) first: its definition must not leak into the subclass.
     assert.strictEqual(sizeof(new Base()), 8);
     const d = new Derived(1, 2, 3);
     assert.strictEqual(sizeof(Derived), 12);
     assert.deepStrictEqual([d.x, d.y, d.z], [1, 2, 3]);
     assert.deepStrictEqual(Object.keys(d.toObject()), ["x", "y", "z"]);
-    assert.strictEqual(Derived._structDef.fieldMap.get("z").offset, 8);
+    assert.strictEqual(Derived.z.offset, 8);
     assert.deepStrictEqual(Derived.toObject(d), { x: 1, y: 2, z: 3 });
   });
 
@@ -63,7 +72,7 @@ describe("Node aggregate accessors, native descriptors and owner bookkeeping", f
     libc.close();
   });
 
-  it("the native aggregate has the size and alignment of the JS layout", function () {
+  it("complex bitfield, derived, over-aligned and nested array structures round-trip by value across C ABI", function () {
     class Bits extends Structure {
       static _layout_ = "gcc-sysv";
       static _fields_ = [
@@ -71,15 +80,6 @@ describe("Node aggregate accessors, native descriptors and owner bookkeeping", f
         ["b", c_uint32, 5],
         ["tail", c_uint8],
       ];
-    }
-    class Base extends Structure {
-      static _fields_ = [
-        ["x", c_int32],
-        ["y", c_int8],
-      ];
-    }
-    class Derived extends Base {
-      static _fields_ = [["z", c_int8]];
     }
     class Aligned extends Structure {
       static _align_ = 16;
@@ -100,18 +100,20 @@ describe("Node aggregate accessors, native descriptors and owner bookkeeping", f
         ["points", ctypes.array(Point, 2)],
       ];
     }
-    const libc = new CDLL(LIBC);
-    for (const T of [Bits, Derived, Aligned, Polyline]) {
-      // The signature alone builds the native type (the function is not called).
-      libc.func("abs", c_int32, [T]);
-      const nativeType = T._structDef._nativeStructType;
-      assert.strictEqual(nativeType.getSize(), sizeof(T), `${T.name} size`);
-      assert.strictEqual(nativeType.getAlignment(), alignment(T), `${T.name} alignment`);
+    for (const [T, make, read] of [
+      [Bits, () => new Bits(5, 17, 9), (v) => v.a + v.b + v.tail],
+      [Derived, () => new Derived(10, 20, 30), (v) => v.x + v.y + v.z],
+      [Aligned, () => new Aligned(3, 40), (v) => v.a + v.b],
+      [Polyline, () => new Polyline(2, [new Point(1, 2), new Point(3, 4)]), (v) => v.count + v.points[1].y],
+    ]) {
+      using cb = ctypes.callback(read, c_int32, [T]);
+      const call = CFUNCTYPE(c_int32, T)(cb.pointer);
+      const val = make();
+      assert.strictEqual(call(val), read(val));
     }
-    libc.close();
   });
 
-  it("a string assigned through a nested structure lives with the outer one", async function () {
+  it("a string assigned through a nested structure lives with the outer one across GC", async function () {
     class Child extends Structure {
       static _fields_ = [["text", c_char_p]];
     }
@@ -122,17 +124,18 @@ describe("Node aggregate accessors, native descriptors and owner bookkeeping", f
       ];
     }
     const outer = new Outer();
-    outer.child.text = "kept with outer";
-    const offset = Outer._structDef.fieldMap.get("child").offset;
-    for (let i = 0; i < 5; i++) {
-      gc();
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-    assert.ok(Buffer.isBuffer(keptObject(outer._buffer, offset)), "the converted string is kept");
+    let ref;
+    (() => {
+      const buf = ctypes.create_string_buffer("kept with outer", 8192);
+      ref = new WeakRef(buf.buffer);
+      outer.child.text = cast(buf, c_char_p);
+    })();
+    await collectAndChurn();
+    assert.notStrictEqual(ref.deref(), undefined);
     assert.strictEqual(outer.child.text, "kept with outer");
   });
 
-  it("copying a structure into a field copies the objects it keeps alive", function () {
+  it("copying a structure, self-assigning, or overlapping writeValue preserves pointee lifetimes across GC", async function () {
     class Child extends Structure {
       static _fields_ = [["text", c_char_p]];
     }
@@ -142,30 +145,20 @@ describe("Node aggregate accessors, native descriptors and owner bookkeeping", f
         ["child", Child],
       ];
     }
-    const source = new Child();
-    source.text = "copied";
     const outer = new Outer();
-    outer.child = source;
-    const offset = Outer._structDef.fieldMap.get("child").offset;
-    assert.strictEqual(keptObject(outer._buffer, offset), keptObject(source._buffer, 0));
+    let copiedRef;
+    (() => {
+      const buf = ctypes.create_string_buffer("copied", 8192);
+      copiedRef = new WeakRef(buf.buffer);
+      const source = new Child();
+      source.text = cast(buf, c_char_p);
+      outer.child = source;
+      outer.child = outer.child;
+    })();
+    await collectAndChurn();
+    assert.notStrictEqual(copiedRef.deref(), undefined);
     assert.strictEqual(outer.child.text, "copied");
-  });
 
-  it("self-assignment preserves nested keepalives", function () {
-    class Child extends Structure {
-      static _fields_ = [["text", c_char_p]];
-    }
-    class Outer extends Structure {
-      static _fields_ = [["child", Child]];
-    }
-    const outer = new Outer();
-    outer.child.text = "self";
-    const owner = keptObject(outer._buffer, 0);
-    outer.child = outer.child;
-    assert.strictEqual(keptObject(outer._buffer, 0), owner);
-  });
-
-  it("overlapping typed copies snapshot the owners before clearing the target", function () {
     class Pair extends Structure {
       static _fields_ = [
         ["first", c_char_p],
@@ -174,18 +167,29 @@ describe("Node aggregate accessors, native descriptors and owner bookkeeping", f
     }
     const word = sizeof(c_char_p);
     const buffer = Buffer.alloc(word * 3);
-    const source = Pair.from_buffer(buffer);
     const destination = Pair.from_buffer(buffer, word);
-    source.first = "first";
-    source.second = "second";
-    const first = keptObject(buffer, 0);
-    const second = keptObject(buffer, word);
-    ctypes.writeValue(destination, Pair, source);
-    assert.strictEqual(keptObject(buffer, word), first);
-    assert.strictEqual(keptObject(buffer, word * 2), second);
+    let r1;
+    let r2;
+    (() => {
+      const b1 = ctypes.create_string_buffer("first", 8192);
+      const b2 = ctypes.create_string_buffer("second", 8192);
+      r1 = new WeakRef(b1.buffer);
+      r2 = new WeakRef(b2.buffer);
+      const source = Pair.from_buffer(buffer);
+      source.first = cast(b1, c_char_p);
+      source.second = cast(b2, c_char_p);
+      ctypes.writeValue(destination, Pair, source);
+      // Clear slot 0 so only the overlapping destination slots retain b1 and b2.
+      buffer.fill(0, 0, word);
+    })();
+    await collectAndChurn();
+    assert.notStrictEqual(r1.deref(), undefined);
+    assert.notStrictEqual(r2.deref(), undefined);
+    assert.strictEqual(destination.first, "first");
+    assert.strictEqual(destination.second, "second");
   });
 
-  it("array fields and nested array elements transfer their keepalives", function () {
+  it("array fields, nested array elements, and functional structure assignments transfer pointee lifetimes", async function () {
     const Strings = ctypes.array(c_char_p, 2);
     class Record extends Structure {
       static _fields_ = [["items", Strings]];
@@ -193,70 +197,92 @@ describe("Node aggregate accessors, native descriptors and owner bookkeeping", f
     class Value extends Union {
       static _fields_ = [["items", Strings]];
     }
-    const source = Strings("one", "two");
-    const owners = [keptObject(source._buffer, 0), keptObject(source._buffer, sizeof(c_char_p))];
-    for (const target of [new Record(), new Value()]) {
-      target.items = source;
-      assert.strictEqual(keptObject(target._buffer, 0), owners[0]);
-      assert.strictEqual(keptObject(target._buffer, sizeof(c_char_p)), owners[1]);
-    }
+    const record = new Record();
+    const unionVal = new Value();
     const nested = ctypes.array(Strings, 2)();
-    nested[1] = source;
-    assert.strictEqual(keptObject(nested._buffer, sizeof(Strings)), owners[0]);
-    assert.strictEqual(keptObject(nested._buffer, sizeof(Strings) + sizeof(c_char_p)), owners[1]);
-  });
-
-  it("functional structure assignments transfer owners rather than copying bytes only", function () {
     const Child = ctypes.struct({ text: c_char_p });
     const Parent = ctypes.struct({ child: Child });
-    const source = Child.create({ text: "functional" });
-    const target = Parent.create();
-    target.child = source;
-    assert.strictEqual(keptObject(target._buffer, 0), keptObject(source._buffer, 0));
+    const parentTarget = Parent.create();
+    const refs = [];
+    (() => {
+      const b1 = ctypes.create_string_buffer("one", 8192);
+      const b2 = ctypes.create_string_buffer("two", 8192);
+      const bf = ctypes.create_string_buffer("functional", 8192);
+      refs.push(new WeakRef(b1.buffer), new WeakRef(b2.buffer), new WeakRef(bf.buffer));
+      const source = Strings(cast(b1, c_char_p), cast(b2, c_char_p));
+      record.items = source;
+      unionVal.items = source;
+      nested[1] = source;
+      const fnSource = Child.create({ text: cast(bf, c_char_p) });
+      parentTarget.child = fnSource;
+    })();
+    await collectAndChurn();
+    for (const ref of refs) assert.notStrictEqual(ref.deref(), undefined);
+    assert.deepStrictEqual([...record.items], ["one", "two"]);
+    assert.deepStrictEqual([...unionVal.items], ["one", "two"]);
+    assert.deepStrictEqual([...nested[1]], ["one", "two"]);
+    assert.strictEqual(parentTarget.child.text, "functional");
   });
 
-  it("typed copies keep known pointer owners but raw memmove does not", function () {
+  it("typed copies keep pointer owners alive across GC while raw memmove does not, and failed writes preserve previous owner", async function () {
     class Record extends Structure {
       static _fields_ = [["text", c_char_p]];
     }
-    const source = new Record("known owner");
-    const typed = Record.from_buffer_copy(source);
-    assert.strictEqual(keptObject(typed._buffer, 0), keptObject(source._buffer, 0));
-    const strings = ctypes.array(c_char_p, 1).from_buffer_copy(source);
-    assert.strictEqual(keptObject(strings._buffer, 0), keptObject(source._buffer, 0));
-    const scalar = c_char_p.from_buffer_copy(source._buffer);
-    assert.strictEqual(keptObject(scalar._buffer, 0), keptObject(source._buffer, 0));
+    let typed;
+    let strings;
+    let scalar;
+    let keptRef;
+    let unkeptRef;
     const raw = Buffer.alloc(sizeof(Record));
-    ctypes.memmove(raw, source, raw.length);
-    assert.strictEqual(keptObject(raw, 0), undefined);
-  });
+    (() => {
+      const keptBuf = ctypes.create_string_buffer("known owner", 8192);
+      keptRef = new WeakRef(keptBuf.buffer);
+      const source = new Record(cast(keptBuf, c_char_p));
+      typed = Record.from_buffer_copy(source);
+      strings = ctypes.array(c_char_p, 1).from_buffer_copy(source);
+      scalar = c_char_p.from_buffer_copy(source._buffer);
 
-  it("failed pointer writes leave the previous reference intact", function () {
-    class Record extends Structure {
-      static _fields_ = [["text", c_char_p]];
-    }
-    const record = new Record("still owned");
-    const owner = keptObject(record._buffer, 0);
+      const rawBuf = ctypes.create_string_buffer("raw bytes only", 8192);
+      unkeptRef = new WeakRef(rawBuf.buffer);
+      const rawSource = new Record(cast(rawBuf, c_char_p));
+      ctypes.memmove(raw, rawSource, raw.length);
+    })();
+    await collectAndChurn();
+    assert.notStrictEqual(keptRef.deref(), undefined);
+    assert.strictEqual(unkeptRef.deref(), undefined);
+    assert.strictEqual(typed.text, "known owner");
+    assert.strictEqual(strings[0], "known owner");
+    assert.strictEqual(scalar.value, "known owner");
+
     assert.throws(() => {
-      record.text = 1.5;
+      typed.text = 1.5;
     }, TypeError);
-    assert.strictEqual(keptObject(record._buffer, 0), owner);
-    assert.strictEqual(record.text, "still owned");
+    await collectAndChurn();
+    assert.notStrictEqual(keptRef.deref(), undefined);
+    assert.strictEqual(typed.text, "known owner");
   });
 
   it("an array field of a callback struct view rejects writes out of range", function () {
-    const SD = ctypes.struct({ a: ctypes.array(ctypes.c_int32, 2) });
-    const arr = buildCallbackStructView(SD)(new Uint8Array(SD.size)).a;
-    for (const index of [2, -1]) {
-      assert.throws(
-        () => {
-          arr[index] = 1;
-        },
-        { name: "RangeError", message: "invalid index" },
-      );
-    }
-    arr[1] = 7;
-    assert.deepStrictEqual([...arr], [0, 7]);
+    const SD = ctypes.struct({ a: ctypes.array(c_int32, 2) });
+    using cb = ctypes.callback(
+      (s) => {
+        for (const index of [2, -1]) {
+          assert.throws(
+            () => {
+              s.a[index] = 1;
+            },
+            { name: "RangeError", message: "invalid index" },
+          );
+        }
+        s.a[1] = 7;
+        assert.deepStrictEqual([...s.a], [0, 7]);
+        return s.a[1];
+      },
+      c_int32,
+      [SD],
+    );
+    const call = CFUNCTYPE(c_int32, SD)(cast(cb, c_void_p).value);
+    assert.strictEqual(call({ a: [0, 0] }), 7);
   });
 });
 

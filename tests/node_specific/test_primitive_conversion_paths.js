@@ -185,11 +185,6 @@ describe("Node primitive conversion paths", function () {
     }
   }
 
-  it("a variadic wide-string argument leaves the simple path before marshalling it", function () {
-    const fn = lib.func("fixture_variadic_wchar", c.c_uint32, [c.c_int32]);
-    assert.equal(fn(0, new c.c_wchar_p("\u4e2d")), 0x4e2d);
-  });
-
   it("native float storage and async calls round arbitrary BigInts and reject true overflow", async function () {
     for (const [name, Type] of [
       ["float", c.c_float],

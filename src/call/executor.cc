@@ -291,9 +291,6 @@ Napi::Function Executor::GetClass(Napi::Env env) {
                        InstanceAccessor("completed", &Executor::GetCompleted, nullptr),
                        InstanceAccessor("running", &Executor::GetRunning, nullptr),
                        InstanceAccessor("closed", &Executor::GetClosed, nullptr),
-                       InstanceAccessor("_lastJob", &Executor::GetLastJob, nullptr),
-                       InstanceAccessor("_inlineCompleted", &Executor::GetInlineCompleted, nullptr),
-                       InstanceMethod("_inlineBudget", &Executor::GetInlineBudget),
                      });
 }
 
@@ -443,7 +440,6 @@ uint64_t Executor::Submit(Napi::Env env, std::unique_ptr<FFIFunction::PreparedCa
     Start(env);
   }
   const uint64_t id = ++next_job_;
-  last_job_ = id;
   pending_++;
   Hold(env);
   // Attesa in linea fuori da Deliver, se la funzione di solito termina entro il
@@ -567,7 +563,6 @@ void Executor::AwaitInline(Napi::Env env, uint64_t finished, std::chrono::nanose
     InlineOutcome(function, false);
     return;
   }
-  inline_completed_++;
   // Prima di Deliver, che aggiorna la durata tipica (e può svuotare la tabella).
   InlineOutcome(function, true);
   // Siamo dentro fn.callOn(): un errore inatteso di Deliver diventa
@@ -703,25 +698,6 @@ Napi::Value Executor::GetRunning(const Napi::CallbackInfo& info) {
 
 Napi::Value Executor::GetClosed(const Napi::CallbackInfo& info) {
   return Napi::Boolean::New(info.Env(), closed_);
-}
-
-Napi::Value Executor::GetInlineBudget(const Napi::CallbackInfo& info) {
-  Napi::Env env = info.Env();
-  if (info.Length() < 1 || !info[0].IsBigInt()) {
-    throw Napi::TypeError::New(env, "_inlineBudget requires a function address (BigInt)");
-  }
-  bool lossless = false;
-  const uint64_t address = info[0].As<Napi::BigInt>().Uint64Value(&lossless);
-  const std::chrono::nanoseconds budget = InlineBudget(reinterpret_cast<const void*>(static_cast<uintptr_t>(address)));
-  return Napi::Number::New(env, std::chrono::duration<double, std::micro>(budget).count());
-}
-
-Napi::Value Executor::GetInlineCompleted(const Napi::CallbackInfo& info) {
-  return Napi::Number::New(info.Env(), static_cast<double>(inline_completed_));
-}
-
-Napi::Value Executor::GetLastJob(const Napi::CallbackInfo& info) {
-  return Napi::Number::New(info.Env(), static_cast<double>(last_job_));
 }
 
 }  // namespace ctypes

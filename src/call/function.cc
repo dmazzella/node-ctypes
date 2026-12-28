@@ -1,5 +1,3 @@
-#include <aotffi/format.h>
-
 #include "call/function_marshal.h"
 #include "runtime/addon.h"
 #include "types/array.h"
@@ -121,7 +119,6 @@ Napi::Function FFIFunction::GetClass(Napi::Env env) {
                        InstanceMethod("_makeFastFuncPtr", &FFIFunction::MakeFastFuncPtr),
                        InstanceMethod("_updateFastFuncPtr", &FFIFunction::UpdateFastFuncPtr),
                        InstanceMethod("_installFastAsync", &FFIFunction::InstallFastAsync),
-                       InstanceMethod("_inspectPlan", &FFIFunction::InspectPlan),
                        InstanceMethod("_setStructExtras", &FFIFunction::SetStructExtras),
                        InstanceMethod("_registerStructExtras", &FFIFunction::RegisterStructExtras),
                        InstanceMethod("setErrcheck", &FFIFunction::SetErrcheck),
@@ -138,27 +135,6 @@ Napi::Value FFIFunction::GetLastErrorCaptured(const Napi::CallbackInfo& info) {
 
 Napi::Value FFIFunction::GetErrnoCaptured(const Napi::CallbackInfo& info) {
   return Napi::Number::New(info.Env(), last_errno_);
-}
-
-// Diagnostica interna del piano di dispatch idoneo alla firma (fixed,
-// direct_frame o general); chiamate rientranti e asincrone passano comunque da
-// ExecuteCall.
-Napi::Value FFIFunction::InspectPlan(const Napi::CallbackInfo& info) {
-  Napi::Env env = info.Env();
-  Napi::Object out = Napi::Object::New(env);
-  const std::string_view path = native_plan_.prepared ? native_plan_.plan.PathName() : std::string_view{"unprepared"};
-  out.Set("path", Napi::String::New(env, path.data(), path.size()));
-  out.Set("simpleCall", Napi::Boolean::New(env, simple_call_));
-  out.Set("directFrame", Napi::Boolean::New(env, native_plan_.plan.signature.CanDirectFrame()));
-  out.Set("hasFixedInvoker", Napi::Boolean::New(env, native_plan_.plan.fixed != nullptr));
-  out.Set("hasNativeEntry", Napi::Boolean::New(env, !entry_fallback_.IsEmpty()));
-  out.Set("stackSize", Napi::Number::New(env, static_cast<double>(native_plan_.plan.signature.stack_size)));
-  out.Set("indirectCopyBytes",
-          Napi::Number::New(env, static_cast<double>(native_plan_.plan.signature.indirect_copy_bytes)));
-  out.Set("signature", native_plan_.plan.signature.prepared
-                         ? Napi::String::New(env, aotffi::FormatSignature(native_plan_.plan.signature))
-                         : Napi::String::New(env, ""));
-  return out;
 }
 
 Napi::Value FFIFunction::CloneAtAddress(const Napi::CallbackInfo& info) {
@@ -1012,15 +988,17 @@ Napi::Value FFIFunction::CallArguments(const FunctionArguments& info,
     call_scratch = ctx.plan->PrepareScratchSlow(ctx.return_ptr, ctx.scratch->call_scratch);
   }
   const uint64_t epoch = CallbackEpoch();
-  const CTypesAddon::ScopelessCallbacks scopeless(addon_);
   ForeignFault fault;
-  const SavedErrorState saved_errors = SwapInErrorState();
-  if (!call_scratch.empty()) [[unlikely]] {
-    InvokeForeign(fault, [&] { ctx.plan->InvokeWithScratch(fn_ptr_, ctx.return_ptr, ctx.arg_values, call_scratch); });
-  } else {
-    InvokeForeign(fault, [&] { ctx.plan->Invoke(fn_ptr_, ctx.return_ptr, ctx.arg_values); });
+  {
+    const CTypesAddon::ScopelessCallbacks scopeless(addon_);
+    const SavedErrorState saved_errors = SwapInErrorState();
+    if (!call_scratch.empty()) [[unlikely]] {
+      InvokeForeign(fault, [&] { ctx.plan->InvokeWithScratch(fn_ptr_, ctx.return_ptr, ctx.arg_values, call_scratch); });
+    } else {
+      InvokeForeign(fault, [&] { ctx.plan->Invoke(fn_ptr_, ctx.return_ptr, ctx.arg_values); });
+    }
+    CaptureErrorState(saved_errors);
   }
-  CaptureErrorState(saved_errors);
   if (!call_scratch.empty()) [[unlikely]] {
     ctx.scratch->TrimCallScratch();
   }

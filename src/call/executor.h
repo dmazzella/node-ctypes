@@ -125,10 +125,6 @@ class Executor : public Napi::ObjectWrap<Executor> {
   Napi::Value GetCompleted(const Napi::CallbackInfo& info);
   Napi::Value GetRunning(const Napi::CallbackInfo& info);
   Napi::Value GetClosed(const Napi::CallbackInfo& info);
-  Napi::Value GetLastJob(const Napi::CallbackInfo& info);
-  Napi::Value GetInlineCompleted(const Napi::CallbackInfo& info);
-  // _inlineBudget(address): attesa in linea (µs) per la funzione a quell'indirizzo (per i test).
-  Napi::Value GetInlineBudget(const Napi::CallbackInfo& info);
 
   void Start(Napi::Env env);
   // Thread inattivo: lo ferma, attende che esca e rilascia la TSFN.
@@ -177,8 +173,6 @@ class Executor : public Napi::ObjectWrap<Executor> {
   std::chrono::nanoseconds spin_limit_{0};
   // Durata tipica per funzione chiamata (thread JS).
   std::unordered_map<const void*, FunctionTiming> timings_;
-  // Chiamate completate in linea (per i test).
-  uint64_t inline_completed_ = 0;
   // Completamenti in linea per giro dell'event loop: dal primo, al più
   // kInlineSlice; poi le chiamate passano dalla TSFN e il loop gira (timer, I/O,
   // UI). Un giro nuovo si riconosce dalla consegna del segnaposto della TSFN,
@@ -193,7 +187,6 @@ class Executor : public Napi::ObjectWrap<Executor> {
   size_t pending_ = 0;
   uint64_t completed_ = 0;
   uint64_t next_job_ = 0;
-  uint64_t last_job_ = 0;
   // close(): la stessa Promise per ogni chiamata, risolta quando il thread è fermo.
   std::optional<Napi::Promise::Deferred> closing_;
   Napi::ObjectReference close_promise_;

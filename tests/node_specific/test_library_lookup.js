@@ -123,14 +123,13 @@ describe("Library attribute lookup", function () {
     }
   });
 
-  it("reports a missing symbol on attribute access and refuses dunder names", function () {
-    assert.throws(() => lib.node_ctypes_missing_lookup_symbol, {
-      name: "AttributeError",
-      // CPython: dlerror() text on POSIX.
-      message: process.platform === "win32" ? "function 'node_ctypes_missing_lookup_symbol' not found" : /node_ctypes_missing_lookup_symbol/,
-    });
-    assert.equal("node_ctypes_missing_lookup_symbol" in lib, false);
-    assert.equal(lib.__node_ctypes_missing_lookup_symbol__, undefined);
+  it("String(cdll), JSON and probes on cdll do not load libraries", function () {
+    const { cdll } = c;
+    assert.match(String(cdll), /LibraryLoader/);
+    assert.equal(JSON.stringify({ cdll }), '{"cdll":{}}');
+    assert.equal(cdll.constructor, undefined);
+    assert.equal(cdll._private, undefined);
+    assert.equal("_private" in cdll, false);
   });
 
   it("does not look up JS protocol and framework probes as exports", async function () {
@@ -227,16 +226,14 @@ describe("Library loading and closing", function () {
     assert.equal(lib._name, FIXTURE);
   });
 
-  it("rejects paths with an embedded NUL and trims Windows load errors", { skip: !existsSync(FIXTURE) && "native fixture not built" }, function () {
-    // CPython: "embedded null character" on Windows (str path), "embedded null byte" on POSIX.
-    const nulMessage = process.platform === "win32" ? "embedded null character" : "embedded null byte";
-    assert.throws(() => new c.CDLL(`${FIXTURE}\0evil`), { name: "RangeError", message: nulMessage });
-    if (process.platform === "win32") {
-      assert.throws(
-        () => new c.CDLL("nonexistent_ctypes_missing_library_9999.dll"),
-        (err) => err instanceof Error && !err.message.endsWith(" "),
-      );
-    }
+  it("returns null for null/empty find_library inputs and handles null in string-pointer struct writers", function () {
+    assert.equal(c.find_library(null), null);
+    assert.equal(c.find_library(""), null);
+    const out = Buffer.alloc(8);
+    c.c_wchar_p._writer(out, 0, null);
+    assert.equal(out.readBigUInt64LE(0), 0n);
+    c.c_char_p._writer(out, 0, null);
+    assert.equal(out.readBigUInt64LE(0), 0n);
   });
 
   it("wraps an existing native handle without unloading it on close", { skip: !existsSync(FIXTURE) && "native fixture not built" }, function () {

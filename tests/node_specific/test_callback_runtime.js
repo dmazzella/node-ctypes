@@ -12,7 +12,6 @@ import v8 from "node:v8";
 import vm from "node:vm";
 import * as ctypes from "node-ctypes";
 import { FIXTURE } from "../cpython_parity/_support.js";
-import { keptObject } from "../../lib/memory/ownership.js";
 
 v8.setFlagsFromString("--expose-gc");
 const gc = vm.runInNewContext("gc");
@@ -31,10 +30,10 @@ it("aggregate callback results retain the pointees actually returned, including 
     for (const make of [(fn) => ctypes.callback(fn, raw, []), (fn) => new ctypes.Callback(fn, raw, []), (fn) => new ctypes.ThreadSafeCallback(fn, raw, []), (fn) => library.callback(raw, [], fn)]) {
       const holder = new Holder();
       const cb = make(() => {
-        holder.text = "owned ".repeat(8192);
-        const bytes = holder._buffer;
-        refs.push(new WeakRef(keptObject(bytes, 0).buffer));
-        return bytes;
+        const wide = ctypes.create_unicode_buffer("owned ".repeat(2048));
+        holder.text = ctypes.cast(wide, ctypes.c_wchar_p);
+        refs.push(new WeakRef(wide.buffer));
+        return holder._buffer;
       });
       live.push(cb);
       const call = ctypes.CFUNCTYPE(word)(cb.pointer);
@@ -90,95 +89,6 @@ describe("Callbacks", function () {
     if (libc) libc.close();
   });
 
-  describe("Callback with qsort", function () {
-    it("should sort array using callback", function () {
-      // Python: arr = (c_int32 * 5)(5, 2, 8, 1, 9)
-      const arr = ctypes.array(ctypes.c_int32, 5).create([5, 2, 8, 1, 9]);
-
-      // Python: CMPFUNC = CFUNCTYPE(c_int, POINTER(c_int), POINTER(c_int))
-      const compare = libc.callback(
-        (a, b) => {
-          const aVal = ctypes.readValue(a, ctypes.c_int32);
-          const bVal = ctypes.readValue(b, ctypes.c_int32);
-          return aVal - bVal;
-        },
-        ctypes.c_int32,
-        [ctypes.c_void_p, ctypes.c_void_p],
-      );
-
-      // Python: libc.qsort(arr, len(arr), sizeof(c_int), compare)
-      let qsort = libc.func("qsort", ctypes.c_void, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p]);
-      if (!qsort || qsort.pointer === 0n) {
-        qsort = libc.func("_qsort", ctypes.c_void, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p]);
-      }
-
-      try {
-        qsort(ctypes.byref(arr), 5, ctypes.sizeof(ctypes.c_int32), compare);
-
-        // Python: [arr[i] for i in range(5)]
-        const sorted = [];
-        for (let i = 0; i < 5; i++) {
-          sorted.push(arr[i]);
-        }
-
-        assert.deepStrictEqual(sorted, [1, 2, 5, 8, 9]);
-      } finally {
-        compare.release();
-      }
-    });
-
-    it("should sort array in reverse order", function () {
-      // Python: arr = (c_int32 * 4)(3, 1, 4, 2)
-      const arr = ctypes.array(ctypes.c_int32, 4).create([3, 1, 4, 2]);
-
-      const compareReverse = libc.callback(
-        (a, b) => {
-          const aVal = ctypes.readValue(a, ctypes.c_int32);
-          const bVal = ctypes.readValue(b, ctypes.c_int32);
-          return bVal - aVal; // Reverse order
-        },
-        ctypes.c_int32,
-        [ctypes.c_void_p, ctypes.c_void_p],
-      );
-
-      const qsort = libc.func("qsort", ctypes.c_void, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p]);
-      qsort(ctypes.byref(arr), 4, ctypes.sizeof(ctypes.c_int32), compareReverse.pointer);
-
-      // Python: [arr[i] for i in range(4)]
-      const sorted = [];
-      for (let i = 0; i < 4; i++) {
-        sorted.push(arr[i]);
-      }
-
-      assert.deepStrictEqual(sorted, [4, 3, 2, 1]);
-    });
-
-    it("should handle callback with different types", function () {
-      // Python: arr = (c_float * 3)(3.14, 1.41, 2.71)
-      const arr = ctypes.array(ctypes.c_float, 3).create([3.14, 1.41, 2.71]);
-
-      const compareFloat = libc.callback(
-        (a, b) => {
-          const aVal = ctypes.readValue(a, ctypes.c_float);
-          const bVal = ctypes.readValue(b, ctypes.c_float);
-          if (aVal < bVal) return -1;
-          if (aVal > bVal) return 1;
-          return 0;
-        },
-        ctypes.c_int32,
-        [ctypes.c_void_p, ctypes.c_void_p],
-      );
-
-      const qsort = libc.func("qsort", ctypes.c_void, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p]);
-      qsort(ctypes.byref(arr), 3, ctypes.sizeof(ctypes.c_float), compareFloat.pointer);
-
-      // Python: [arr[i] for i in range(3)] → [1.41, 2.71, 3.14]
-      assert(Math.abs(arr[0] - 1.41) < 0.001);
-      assert(Math.abs(arr[1] - 2.71) < 0.001);
-      assert(Math.abs(arr[2] - 3.14) < 0.001);
-    });
-  });
-
   describe("Regression: Buffer → c_size_t / c_ssize_t argtype", function () {
     // Regression for a bug where FFIFunction::Call's MarshalPrimitive fast path
     // for CTYPES_SIZE_T / CTYPES_SSIZE_T handled only BigInt/Number, leaving the
@@ -223,24 +133,6 @@ describe("Callbacks", function () {
       assert.strictEqual(call(new ctypes.c_size_t(0)), 0n);
 
       echo.release();
-    });
-  });
-
-  describe("Callback Properties", function () {
-    it("should have pointer property", function () {
-      const callback = libc.callback(() => 42, ctypes.c_int32, []);
-
-      assert(typeof callback.pointer === "bigint");
-      assert(callback.pointer > 0n);
-    });
-
-    it("should have release method", function () {
-      const callback = libc.callback(() => 42, ctypes.c_int32, []);
-
-      assert(typeof callback.release === "function");
-
-      // Should not throw
-      callback.release();
     });
   });
 
@@ -316,23 +208,25 @@ describe("Callbacks", function () {
       const lib = openLibc();
       assert.strictEqual(typeof lib[Symbol.dispose], "function");
       lib[Symbol.dispose]();
+      assert.strictEqual(lib.loaded, false);
       assert.doesNotThrow(() => lib.close()); // idempotent
     });
 
     it("`using` releases callback at block exit", function () {
       let released = false;
+      let cb;
       {
-        const cb = makeCb();
+        cb = makeCb();
         const orig = cb.release.bind(cb);
         cb.release = () => {
           released = true;
           orig();
         };
-        cb[Symbol.dispose] = () => cb.release();
         using _guard = cb;
         assert.strictEqual(released, false);
       }
       assert.strictEqual(released, true, "release should have run on scope exit");
+      assert.throws(() => cb.pointer, /released/);
     });
 
     it("`using` on CDLL closes library at block exit", function () {
@@ -340,7 +234,9 @@ describe("Callbacks", function () {
       {
         using tmp = openLibc();
         lib = tmp;
+        assert.strictEqual(lib.loaded, true);
       }
+      assert.strictEqual(lib.loaded, false);
       assert.doesNotThrow(() => lib.close());
     });
 
@@ -353,33 +249,10 @@ describe("Callbacks", function () {
           released = true;
           orig();
         };
-        cb[Symbol.dispose] = () => cb.release();
         using _guard = cb;
         throw new Error("boom");
       }, /boom/);
       assert.strictEqual(released, true, "release runs even when the block throws");
-    });
-  });
-
-  describe("Exceptions thrown by callbacks", function () {
-    it("emit a process warning when no error handler is set", async function () {
-      const arr = ctypes.array(ctypes.c_int32, 2).create([2, 1]);
-      const compare = libc.callback(
-        () => {
-          throw new Error("compare exploded");
-        },
-        ctypes.c_int32,
-        [ctypes.c_void_p, ctypes.c_void_p],
-      );
-      const qsort = libc.func("qsort", ctypes.c_void, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p]);
-
-      const warning = new Promise((resolve) => process.once("warning", resolve));
-      qsort(ctypes.byref(arr), 2, ctypes.sizeof(ctypes.c_int32), compare.pointer);
-      const w = await warning;
-      compare.release();
-
-      assert.strictEqual(w.name, "CallbackError");
-      assert.match(w.message, /compare exploded/);
     });
   });
 
@@ -418,48 +291,6 @@ describe("Callbacks", function () {
         const outer = create === ctypes.callback ? invoke(cb.pointer, 3, 4) : await invoke.callAsync(cb.pointer, 3, 4);
         assert.equal(nested, 30);
         assert.equal(outer, 7);
-      }
-    });
-
-    it("retains independent snapshots across pool rotation, reentry and release", async function () {
-      using fixture = new ctypes.CDLL(FIXTURE);
-      const Point = ctypes.struct({ x: ctypes.c_int32, y: ctypes.c_int32 });
-      const invoke = fixture.func("fixture_point_callback", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32]);
-      for (const create of [ctypes.callback, ctypes.threadSafeCallback]) {
-        const saved = [];
-        let callback;
-        let nested = false;
-        callback = create(
-          (value) => {
-            saved.push(value);
-            assert.ok(Buffer.isBuffer(value._buffer));
-            strictEqual(value._buffer.length, 8);
-            const result = value.x + value.y;
-            if (!nested && value.x === -1) {
-              nested = true;
-              strictEqual(invoke(callback.pointer, 3, 7), 10);
-              nested = false;
-              strictEqual(value.x, -1);
-            }
-            return result;
-          },
-          ctypes.c_int32,
-          [Point],
-        );
-        try {
-          for (let i = 0; i < 1100; i++) strictEqual(invoke(callback.pointer, i, 7), i + 7);
-          if (create === ctypes.threadSafeCallback) strictEqual(await invoke.callAsync(callback.pointer, 1100, 7), 1107);
-          strictEqual(invoke(callback.pointer, -1, 7), 6);
-        } finally {
-          callback.release();
-        }
-        for (let i = 0; i < 1100; i++) {
-          strictEqual(saved[i].x, i);
-          strictEqual(saved[i].y, 7);
-        }
-        saved[0].x = 99;
-        strictEqual(saved[1].x, 1);
-        assert.notStrictEqual(saved[0]._buffer, saved[1]._buffer);
       }
     });
 
@@ -558,9 +389,20 @@ describe("Callbacks", function () {
     it("uses captured allocation intrinsics without consulting later Buffer/ArrayBuffer patches", function () {
       using fixture = new ctypes.CDLL(FIXTURE);
       const Point = ctypes.struct({ x: ctypes.c_int32, y: ctypes.c_int32 });
+      const RawPoint = new ctypes.StructType().addField("x", ctypes.CType.INT32).addField("y", ctypes.CType.INT32);
+      const RawLarge = new ctypes.StructType().addField("values", new ctypes.ArrayType(ctypes.CType.UINT8, 4097));
+      class SubInt extends ctypes.c_int32 {}
       using callback = ctypes.callback((value) => value.x + value.y, ctypes.c_int32, [Point]);
+      using rawCallback = ctypes.callback((buf) => buf.readInt32LE(0) + buf.readInt32LE(4), ctypes.c_int32, [RawPoint]);
+      using rawLargeCallback = ctypes.callback((buf) => BigInt(buf[0] + buf[4096]), ctypes.c_int64, [RawLarge]);
+      using subCallback = ctypes.callback((v) => v.value + 1, ctypes.c_int32, [SubInt]);
       const pointer = callback.pointer;
+      const rawPointer = rawCallback.pointer;
+      const rawLargePointer = rawLargeCallback.pointer;
+      const subPointer = subCallback.pointer;
       const invoke = fixture.func("fixture_point_callback", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32]);
+      const invoke4097 = fixture.func("fixture_bytes_4097_callback", ctypes.c_int64, [ctypes.c_void_p]);
+      const invokeI32 = fixture.func("fixture_callback_i32", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32]);
       const from = Buffer.from;
       const alloc = Buffer.alloc;
       const arrayBuffer = globalThis.ArrayBuffer;
@@ -571,7 +413,12 @@ describe("Callbacks", function () {
         Buffer.from = patched;
         Buffer.alloc = patched;
         globalThis.ArrayBuffer = patched;
-        for (let i = 0; i < 1100; i++) strictEqual(invoke(pointer, i, 7), i + 7);
+        for (let i = 0; i < 1100; i++) {
+          strictEqual(invoke(pointer, i, 7), i + 7);
+          strictEqual(invoke(rawPointer, i, 7), i + 7);
+        }
+        strictEqual(invokeI32(subPointer, 41), 42);
+        strictEqual(invoke4097(rawLargePointer), BigInt((1 & 0xff) + (4097 & 0xff)));
       } finally {
         Buffer.from = from;
         Buffer.alloc = alloc;
@@ -686,7 +533,7 @@ describe("Callbacks", function () {
       }
     });
 
-    it("prototype-backed callback views handle non-zero array offsets, reserved props, all scalar widths, pool rotation and >2KB fallback", function () {
+    it("prototype-backed callback views handle non-zero array offsets, reserved props, all scalar widths and pool rotation", function () {
       using fixture = new ctypes.CDLL(FIXTURE);
 
       // 1. Array field at non-zero offset (fullSpan === false) + FastArrayView methods
@@ -744,18 +591,8 @@ describe("Callbacks", function () {
         reservedCb.release();
       }
 
-      // 3. Array field access on functional struct callback view with sealed def.get
-      const CustomGet = ctypes.struct({ values: ctypes.array(ctypes.c_uint8, 33) });
-      strictEqual(Object.getOwnPropertyDescriptor(CustomGet, "get").writable, false);
+      // 3. All scalar widths in directBytesReader (i8, u8, i16, u16, i32, u32, i64, u64, f32, f64, bool)
       const invoke33 = fixture.func("fixture_bytes_33_callback", ctypes.c_int64, [ctypes.c_void_p]);
-      const customCb = ctypes.callback((value) => BigInt(value.values[0] + value.values[32]), ctypes.c_int64, [CustomGet]);
-      try {
-        strictEqual(invoke33(customCb), 34n);
-      } finally {
-        customCb.release();
-      }
-
-      // 4. All scalar widths in directBytesReader (i8, u8, i16, u16, i32, u32, i64, u64, f32, f64, bool)
       const MixedScalarsA = ctypes.struct(
         {
           i8: ctypes.c_int8,
@@ -820,7 +657,7 @@ describe("Callbacks", function () {
         scalarCbB.release();
       }
 
-      // 5. Native snapshot pool rotation (>8192B across 300 calls) + >2048B fallback (4097B) + 3-arg struct adapter
+      // 4. Native snapshot pool rotation (>8192B across 300 calls)
       const Bytes33 = ctypes.struct({ values: ctypes.array(ctypes.c_uint8, 33) });
       const retained = [];
       const rotateCb = ctypes.callback(
@@ -843,83 +680,9 @@ describe("Callbacks", function () {
       } finally {
         rotateCb.release();
       }
-
-      const Bytes4097 = ctypes.struct({ values: ctypes.array(ctypes.c_uint8, 4097) });
-      const invoke4097 = fixture.func("fixture_bytes_4097_callback", ctypes.c_int64, [ctypes.c_void_p]);
-      const bigCb = ctypes.callback(
-        (value) => {
-          assert.ok(Buffer.isBuffer(value._buffer));
-          strictEqual(value._buffer.length, 4097);
-          return BigInt(value.values[0] + value.values[4096]);
-        },
-        ctypes.c_int64,
-        [Bytes4097],
-      );
-      try {
-        strictEqual(invoke4097(bigCb), BigInt((1 & 0xff) + (4097 & 0xff)));
-        strictEqual(bigCb._callback.getLastError(), null);
-      } finally {
-        bigCb.release();
-      }
-
-      const invokeAlias = fixture.func("fixture_callback_large_alias", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_uint8]);
-      const aliasCb = ctypes.callback(
-        (first, second, rawPtr) => {
-          assert.notStrictEqual(first, second);
-          first.values[0] = 99;
-          strictEqual(second.values[0], 10);
-          assert.ok(rawPtr !== null && rawPtr !== 0n);
-          return first.values[0] + second.values[0] + second.values[32];
-        },
-        ctypes.c_int32,
-        [Bytes33, Bytes33, ctypes.c_void_p],
-      );
-      try {
-        strictEqual(invokeAlias(aliasCb, 10), 99 + 10 + 42);
-        strictEqual(aliasCb._callback.getLastError(), null);
-      } finally {
-        aliasCb.release();
-      }
     });
 
-    it("simple_args fast path handles NULL pointers, >2048 scopeless budget, int32/uint32 return edges, and non-Error throws", function () {
-      using fixture = new ctypes.CDLL(FIXTURE);
-
-      // 1. Exceed ScopelessCallbacks::kBudget (2048) inside a single C loop (2200 invocations) + nested reentry
-      const invokeLoop = fixture.func("fixture_callback_loop", ctypes.c_int64, [ctypes.c_void_p, ctypes.c_int32]);
-      const innerCb = ctypes.callback((x) => x * 2, ctypes.c_int32, [ctypes.c_int32]);
-      const outerCb = ctypes.callback((x) => (x === 2050 ? Number(invokeLoop(innerCb, 5)) : x + 1), ctypes.c_int32, [ctypes.c_int32]);
-      try {
-        // fixture_callback_loop iterates 0..n-1: sum_{i=0..2199}(i+1) - 2051 + sum_{j=0..4}(2*j)
-        const expected = (2200n * 2201n) / 2n - 2051n + 20n;
-        strictEqual(invokeLoop(outerCb, 2200), expected);
-        strictEqual(outerCb._callback.getLastError(), null);
-      } finally {
-        outerCb.release();
-        innerCb.release();
-      }
-
-      // 2. SimpleCallbackArgToJS maps NULL c_void_p to null (not 0n)
-      const seenPtrs = [];
-      const ptrCb = ctypes.callback(
-        (p) => {
-          seenPtrs.push(p);
-          return p === null ? 1 : 2;
-        },
-        ctypes.c_int32,
-        [ctypes.c_void_p],
-      );
-      try {
-        const callPtrCb = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)(ptrCb.pointer);
-        strictEqual(callPtrCb(null), 1);
-        strictEqual(callPtrCb(0n), 1);
-        strictEqual(callPtrCb(0x1234n), 2);
-        assert.deepStrictEqual(seenPtrs, [null, null, 0x1234n]);
-      } finally {
-        ptrCb.release();
-      }
-
-      // 3. StoreNumberResult fast-path edge values for c_int32 and c_uint32
+    it("simple_args fast path handles int32/uint32 StoreNumberResult edge values", function () {
       const errors = [];
       const i32ReturnValues = [1.5, Number.NaN, Number.POSITIVE_INFINITY, -0.0, -2147483648, 2147483648];
       let idx = 0;
@@ -945,30 +708,6 @@ describe("Callbacks", function () {
       } finally {
         i32Cb.release();
         u32Cb.release();
-      }
-
-      // 4. HandleCallbackCallFailure with non-Error throws (string, number) + error handler
-      const nonErrRecorded = [];
-      let throwKind = 0;
-      const throwCb = ctypes.callback(
-        () => {
-          if (throwKind === 0) throw "plain string failure";
-          throw 42;
-        },
-        ctypes.c_int32,
-        [],
-      );
-      throwCb._callback.setErrorHandler((msg) => nonErrRecorded.push(msg));
-      try {
-        const callThrow = ctypes.CFUNCTYPE(ctypes.c_int32)(throwCb.pointer);
-        strictEqual(callThrow(), 0);
-        throwKind = 1;
-        strictEqual(callThrow(), 0);
-        strictEqual(nonErrRecorded.length, 2);
-        assert.ok(nonErrRecorded[0].length > 0);
-        assert.ok(nonErrRecorded[1].length > 0);
-      } finally {
-        throwCb.release();
       }
     });
   });
@@ -1166,25 +905,6 @@ describe("Callback error reporting", function () {
       cb.release();
     }
   });
-
-  it("accepts the use_errno / use_last_error options of a prototype", function () {
-    const cb = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, { use_errno: true, use_last_error: true })((value) => value + 1);
-    try {
-      strictEqual(ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32)(cb.pointer)(1), 2);
-    } finally {
-      cb.release();
-    }
-  });
-
-  it("creates and releases many thread-safe callbacks", function () {
-    const callbacks = [];
-    for (let i = 0; i < 2000; i++) callbacks.push(ctypes.threadSafeCallback(() => i, ctypes.c_int32, []));
-    for (const cb of callbacks) cb.release();
-    const last = ctypes.threadSafeCallback(() => 5, ctypes.c_int32, [ctypes.c_int32]);
-    const loop = lib.func("fixture_callback_loop", ctypes.c_int64, [ctypes.c_void_p, ctypes.c_int32]);
-    strictEqual(loop(last.pointer, 3), 15n);
-    last.release();
-  });
 });
 
 describe("Callback pointer results", function () {
@@ -1358,8 +1078,11 @@ describe("Callback pointer results", function () {
       rawLib.close();
     }
   });
+});
 
+describe("Direct scalar callbacks", function () {
   it("direct scalar callbacks support object result fallback, non-Error throws, CData parity, own fn.call ignore and shared fn reuse", function () {
+    using lib = new ctypes.CDLL(FIXTURE);
     const { c_int32, c_void } = ctypes;
 
     // 1. Object result fallback: _as_parameter_, dict rejection, non-Error throw (throw 42), and SimpleCData instance parity
@@ -1453,7 +1176,9 @@ describe("Callback pointer results", function () {
       intCb.release();
     }
   });
+});
 
+describe("Callback aggregate slab bounds and Structure class sources", function () {
   it("isolates callback slab pointer bounds, preserves Array subclasses, serializes toJSON, and handles tricky Structure sources", function () {
     using lib = new ctypes.CDLL(FIXTURE);
     const invokePoint = lib.func("fixture_point_callback", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32]);

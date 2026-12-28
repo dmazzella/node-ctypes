@@ -767,14 +767,11 @@ class AsyncWorkHandle {
 
 struct ScalarFastBox {
   const uint8_t* fixed_data = nullptr;
-  uint64_t inline_word = 0;
   napi_ref view_ref = nullptr;
   ScalarFastBox* next_free = nullptr;
   int32_t ctype_code = 0;
   uint8_t byte_size = 0;
   bool allow_fixed_arg = false;
-  bool is_pointer_box = false;
-  bool invalidated = false;
   bool live = false;
 
   static void Finalize(napi_env env, void* finalize_data, void* finalize_hint) noexcept;
@@ -822,10 +819,7 @@ class ScalarBoxArena {
       return;
     }
     box->fixed_data = nullptr;
-    box->inline_word = 0;
     box->view_ref = nullptr;
-    box->is_pointer_box = false;
-    box->invalidated = false;
     box->live = false;
     box->next_free = free_head_;
     free_head_ = box;
@@ -895,15 +889,11 @@ inline bool RebindScalarFastBox(napi_env env,
     return false;
   }
   auto* const box = static_cast<ScalarFastBox*>(raw);
-  if (box->is_pointer_box) {
-    return false;
-  }
   if (box->view_ref != nullptr) {
     napi_delete_reference(env, box->view_ref);
     box->view_ref = nullptr;
   }
   box->fixed_data = nullptr;
-  box->invalidated = false;
   void* data = nullptr;
   size_t len = 0;
   if (napi_get_buffer_info(env, buffer_view, &data, &len) != napi_ok || len < box->byte_size || data == nullptr) {
@@ -958,70 +948,12 @@ inline bool AttachScalarFastBox(napi_env env,
   return true;
 }
 
-inline bool AttachPointerFastBox(napi_env env,
-                                 const std::shared_ptr<ScalarBoxArena>& arena,
-                                 napi_value instance,
-                                 uint64_t addr,
-                                 int32_t pointer_ctype_code) noexcept {
-  if (arena == nullptr || !IsObjectOrFunction(env, instance)) {
-    return false;
-  }
-  void* existing = nullptr;
-  if (napi_unwrap(env, instance, &existing) == napi_ok && existing != nullptr) {
-    if (!arena->OwnsLive(existing)) {
-      return false;
-    }
-    auto* const box = static_cast<ScalarFastBox*>(existing);
-    if (box->view_ref != nullptr) {
-      napi_delete_reference(env, box->view_ref);
-      box->view_ref = nullptr;
-    }
-    box->ctype_code = pointer_ctype_code;
-    box->byte_size = static_cast<uint8_t>(sizeof(uintptr_t));
-    box->allow_fixed_arg = true;
-    box->is_pointer_box = true;
-    box->invalidated = false;
-    box->inline_word = addr;
-    box->fixed_data = reinterpret_cast<const uint8_t*>(&box->inline_word);
-    return true;
-  }
-  ScalarFastBox* const box = arena->Allocate(arena);
-  box->ctype_code = pointer_ctype_code;
-  box->byte_size = static_cast<uint8_t>(sizeof(uintptr_t));
-  box->allow_fixed_arg = true;
-  box->is_pointer_box = true;
-  box->invalidated = false;
-  box->inline_word = addr;
-  box->fixed_data = reinterpret_cast<const uint8_t*>(&box->inline_word);
-  if (napi_wrap(env, instance, box, &ScalarFastBox::Finalize, arena.get(), nullptr) != napi_ok) {
-    arena->Free(box);
-    return false;
-  }
-  return true;
-}
-
-inline bool InvalidatePointerFastBox(napi_env env, const ScalarBoxArena& arena, napi_value instance) noexcept {
-  if (!IsObjectOrFunction(env, instance)) {
-    return false;
-  }
-  void* raw = nullptr;
-  if (napi_unwrap(env, instance, &raw) != napi_ok || raw == nullptr || !arena.OwnsLive(raw)) {
-    return false;
-  }
-  auto* const box = static_cast<ScalarFastBox*>(raw);
-  if (!box->is_pointer_box) {
-    return false;
-  }
-  box->invalidated = true;
-  return true;
-}
-
-[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryUnwrapPointerFastBoxKnownObject(napi_env env,
-                                                                           const ScalarBoxArena* arena,
-                                                                           napi_value val,
-                                                                           uintptr_t& out_addr,
-                                                                           bool& out_invalidated) noexcept {
-  out_invalidated = false;
+[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryUnwrapScalarFastBox(napi_env env,
+                                                               const ScalarBoxArena* arena,
+                                                               napi_value val,
+                                                               int32_t& out_ctype,
+                                                               const uint8_t*& out_bytes,
+                                                               bool* out_allow_fixed = nullptr) noexcept {
   if (arena == nullptr) [[unlikely]] {
     return false;
   }
@@ -1030,54 +962,6 @@ inline bool InvalidatePointerFastBox(napi_env env, const ScalarBoxArena& arena, 
     return false;
   }
   const auto* const box = static_cast<const ScalarFastBox*>(raw);
-  if (!box->is_pointer_box) {
-    return false;
-  }
-  if (box->invalidated) [[unlikely]] {
-    out_invalidated = true;
-    return false;
-  }
-  out_addr = static_cast<uintptr_t>(box->inline_word);
-  return true;
-}
-
-[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryUnwrapPointerFastBox(napi_env env,
-                                                                const ScalarBoxArena* arena,
-                                                                napi_value val,
-                                                                uintptr_t& out_addr,
-                                                                bool& out_invalidated) noexcept {
-  out_invalidated = false;
-  if (arena == nullptr || !IsObjectOrFunction(env, val)) {
-    return false;
-  }
-  return TryUnwrapPointerFastBoxKnownObject(env, arena, val, out_addr, out_invalidated);
-}
-
-[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryUnwrapPointerFastBox(napi_env env,
-                                                                const ScalarBoxArena& arena,
-                                                                napi_value val,
-                                                                uintptr_t& out_addr,
-                                                                bool& out_invalidated) noexcept {
-  return TryUnwrapPointerFastBox(env, &arena, val, out_addr, out_invalidated);
-}
-
-[[nodiscard]] CTYPES_ALWAYS_INLINE bool TryUnwrapScalarFastBox(napi_env env,
-                                                               const ScalarBoxArena* arena,
-                                                               napi_value val,
-                                                               int32_t& out_ctype,
-                                                               const uint8_t*& out_bytes,
-                                                               bool* out_allow_fixed = nullptr) noexcept {
-  if (arena == nullptr || !IsObjectOrFunction(env, val)) {
-    return false;
-  }
-  void* raw = nullptr;
-  if (napi_unwrap(env, val, &raw) != napi_ok || raw == nullptr || !arena->OwnsLive(raw)) {
-    return false;
-  }
-  const auto* const box = static_cast<const ScalarFastBox*>(raw);
-  if (box->invalidated) [[unlikely]] {
-    return false;
-  }
   if (box->fixed_data != nullptr) {
     out_ctype = box->ctype_code;
     out_bytes = box->fixed_data;

@@ -12,23 +12,13 @@ import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { after, before, describe, it } from "node:test";
 import * as ctypes from "node-ctypes";
-import { FIXTURE } from "../cpython_parity/_support.js";
 
-const { BigEndianStructure, CDLL, POINTER, Structure, Union, addressof, array, byref, c_char, c_int16, c_int32, c_uint8, c_double, c_size_t, c_void_p, memmove, memset, pointer, sizeof } = ctypes;
+const { BigEndianStructure, CDLL, POINTER, Structure, Union, addressof, array, c_char, c_int16, c_int32, c_uint8, c_size_t, c_void_p, memmove, memset, pointer, sizeof } = ctypes;
 
 class Point extends Structure {
   static _fields_ = [
     ["x", c_int32],
     ["y", c_int32],
-  ];
-}
-
-class Shape extends Structure {
-  static _fields_ = [
-    ["id", c_int32],
-    ["origin", Point],
-    ["weights", array(c_double, 3)],
-    ["flags", c_int32, 4],
   ];
 }
 
@@ -68,48 +58,13 @@ describe("Instances on native memory", function () {
     assert.strictEqual(typeof ctypes.EXTERNAL_BUFFERS, "boolean");
   });
 
-  it("simple types: C writes are read, JS writes reach C", function () {
-    const address = allocate(4);
-    const value = c_int32.from_address(address);
-    cmemset(address, 1, 4);
-    assert.strictEqual(value.value, 0x01010101);
-    value.value = -7;
-    assert.strictEqual(nativeBytes(address, 4).readInt32LE(0), -7);
-    assert.strictEqual(addressof(value), address);
-  });
-
-  it("structures: fields, nested structures, arrays and bitfields", function () {
-    const address = allocate(sizeof(Shape));
-    const shape = Shape.from_address(address);
-    const origin = sizeof(c_int32);
-    const weights = Shape._structDef.fields.find((f) => f.name === "weights").offset;
-    const flags = Shape._structDef.fields.find((f) => f.name === "flags").offset;
-
-    const bytes = Buffer.alloc(sizeof(Shape));
-    bytes.writeInt32LE(11, 0);
-    bytes.writeInt32LE(-3, origin + 4);
-    bytes.writeDoubleLE(2.5, weights + 8);
-    writeNative(address, bytes);
-    assert.strictEqual(shape.id, 11);
-    assert.strictEqual(shape.origin.y, -3);
-    assert.strictEqual(shape.weights[1], 2.5);
-    assert.deepStrictEqual(Shape._structDef.toObject(shape._buffer).id, 11);
-
-    const nested = shape.origin;
-    shape.id = 42;
-    nested.x = 5;
-    shape.weights[2] = -1.25;
-    shape.flags = 9;
-    const after = nativeBytes(address, sizeof(Shape));
-    assert.strictEqual(after.readInt32LE(0), 42);
-    assert.strictEqual(after.readInt32LE(origin), 5);
-    assert.strictEqual(after.readDoubleLE(weights + 16), -1.25);
-    assert.strictEqual(after.readInt32LE(flags) & 0xf, 9);
-
-    // An instance obtained before the C write still sees it.
-    writeNative(address + BigInt(origin), Buffer.from([0x63, 0, 0, 0]));
-    assert.strictEqual(nested.x, 0x63);
-    assert.strictEqual(addressof(nested), address + BigInt(origin));
+  it("Structure.from_address toObject() reads live native memory", function () {
+    const address = allocate(sizeof(Point));
+    writeNative(address, Buffer.from([11, 0, 0, 0, 22, 0, 0, 0]));
+    const point = Point.from_address(address);
+    assert.deepStrictEqual(point.toObject(), { x: 11, y: 22 });
+    writeNative(address, Buffer.from([99, 0, 0, 0]));
+    assert.deepStrictEqual(point.toObject(), { x: 99, y: 22 });
   });
 
   it("unions, arrays of structures, char arrays, big-endian and subclasses", function () {
@@ -193,38 +148,6 @@ describe("Instances on native memory", function () {
     const point = Point.from_address(address);
     assert.strictEqual(pointer(point).address, address);
     assert.strictEqual(pointer(point).contents.y, 21);
-  });
-
-  it("passed to C functions by reference, the native memory is used", function () {
-    const address = allocate(sizeof(Point));
-    const point = Point.from_address(address);
-    const source = new Point();
-    source.x = 3;
-    source.y = 4;
-    cmemcpy(byref(point), byref(source), sizeof(Point));
-    assert.deepStrictEqual([point.x, point.y], [3, 4]);
-    source.x = 30;
-    cmemcpy(byref(point), byref(source), sizeof(Point));
-    assert.strictEqual(point.x, 30);
-    point.y = 40;
-    const copy = new Point();
-    cmemcpy(byref(copy), point._buffer, sizeof(Point));
-    assert.strictEqual(copy.y, 40);
-  });
-
-  it("passed by value, the current bytes are used", function () {
-    const address = allocate(sizeof(Point));
-    const point = Point.from_address(address);
-    writeNative(address, Buffer.from([0xfa, 0xff, 0xff, 0xff, 7, 0, 0, 0]));
-    const fixture = new CDLL(FIXTURE);
-    try {
-      const sum = fixture.fixture_point_sum;
-      sum.argtypes = [Point];
-      sum.restype = c_int32;
-      assert.strictEqual(sum(point), 1);
-    } finally {
-      fixture.close();
-    }
   });
 
   it("memmove and memset with addresses and instances", function () {

@@ -5,6 +5,7 @@
 namespace ctypes {
 
 inline void ResetCallbackRefs(CallbackBaseData& data) {
+  data.scopeless_id = 0;
   if (!data.js_function_ref.IsEmpty()) {
     data.js_function_ref.Reset();
   }

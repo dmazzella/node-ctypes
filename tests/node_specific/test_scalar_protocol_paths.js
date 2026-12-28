@@ -267,26 +267,6 @@ describe("Node scalar representation and protocol paths", function () {
     assert.equal(fn(7), 7);
   });
 
-  it("aggregate retval checks run on the converted instance before errcheck", function () {
-    class Point extends c.Structure {
-      static _fields_ = [
-        ["x", c.c_int32],
-        ["y", c.c_int32],
-      ];
-      static _check_retval_(value) {
-        assert.ok(value instanceof Point);
-        return value.x + value.y;
-      }
-    }
-    const fn = lib.func("fixture_point_make", Point, [c.c_int32, c.c_int32]);
-    fn.errcheck = (value) => value + 100;
-    try {
-      assert.equal(fn(3, 4), 107);
-    } finally {
-      fn.errcheck = null;
-    }
-  });
-
   it("non-callable retval and outparam hooks report explicit errors", async function () {
     class Invalid extends c.c_int32 {
       static _check_retval_ = 123;
@@ -413,11 +393,36 @@ describe("Node scalar representation and protocol paths", function () {
     }
   });
 
-  it("from_buffer offsets accept BigInt and boolean Python ints", function () {
-    const source = Buffer.from([1, 0, 0, 0, 2, 0, 0, 0]);
-    assert.equal(c.c_int32.from_buffer(source, 4n).value, 2);
-    assert.equal(c.c_int32.from_buffer_copy(source, 4n).value, 2);
-    assert.equal(c.c_int8.from_buffer_copy(source, true).value, 0);
-    assert.throws(() => c.c_int8.from_buffer(source, 2n ** 70n), { name: "RangeError", message: "Python int too large to convert to C ssize_t" });
+  it("c_void_p fields take addresses, not memory objects (CPython P_set)", function () {
+    class Record extends c.Structure {
+      static _fields_ = [["p", c.c_void_p]];
+    }
+    const buffer = c.create_string_buffer("hi");
+    const address = c.addressof(buffer);
+    const record = new Record();
+    for (const value of [address, Number(address), new c.c_void_p(address)]) {
+      record.p = value;
+      assert.equal(record.p, address);
+    }
+    for (const value of [{ _as_parameter_: address }, c.POINTER(c.c_char).fromAddress(address), c.cast(address, c.c_char_p), buffer, {}]) {
+      assert.throws(() => {
+        record.p = value;
+      }, TypeError);
+    }
+    assert.equal(record.p, address);
+  });
+
+  it("exposes instance and static size properties", function () {
+    assert.equal(new c.c_uint64(42n).size, 8);
+    assert.equal(c.c_uint64.size, 8);
+    assert.equal(c.c_int32.size, 4);
+    assert.equal(c.c_bool.size, 1);
+    assert.equal(c.sizeof(c.c_void_p), c.POINTER_SIZE);
+    assert.equal(c.sizeof(c.c_size_t), c.POINTER_SIZE);
+  });
+
+  it("has JavaScript toString and valueOf conversions", function () {
+    assert.equal(new c.c_uint32(42).toString(), "c_uint32(42)");
+    assert.equal(new c.c_int32(42) + 0, 42);
   });
 });

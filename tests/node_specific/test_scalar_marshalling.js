@@ -5,7 +5,6 @@ import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import v8 from "node:v8";
 import vm from "node:vm";
 import * as c from "node-ctypes";
-import { activeArgumentOwners, activeOwnerStack } from "../../lib/protocol/parameters.js";
 import { FIXTURE, LIBC } from "../cpython_parity/_support.js";
 
 v8.setFlagsFromString("--expose-gc");
@@ -18,8 +17,6 @@ describe("Scalar argument storage", function () {
   });
   afterEach(() => {
     library.close();
-    assert.equal(activeOwnerStack.length, 0);
-    assert.equal(activeArgumentOwners.size, 0);
   });
 
   const types = [c.c_uint64, c.c_uint64, c.c_uint64, c.c_uint64];
@@ -84,7 +81,6 @@ describe("Scalar argument storage", function () {
       () => fn(values[0], adapter, values[2], values[3]),
       (error) => error.cause === sentinel,
     );
-    assert.equal(activeOwnerStack.length, 0);
     fail = false;
     values[0].value = 1n;
     assert.equal(fn(values[0], adapter, values[2], values[3]), 4n);

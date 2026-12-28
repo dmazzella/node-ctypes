@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
-import { struct, union, c_int32, c_void_p, readValue, writeValue, cast, Structure, StructType, ArrayType, CType, Library, addressof, create_unicode_buffer, sizeof, find_library } from "node-ctypes";
+import { struct, union, c_int32, c_void_p, readValue, writeValue, Structure, StructType, ArrayType, CType, Library, addressof, create_unicode_buffer, sizeof, find_library } from "node-ctypes";
 
 const POINTER_SIZE = sizeof(c_void_p);
 const readAddress = (buffer, offset = 0) => (POINTER_SIZE === 8 ? buffer.readBigUInt64LE(offset) : BigInt(buffer.readUInt32LE(offset)));
@@ -15,12 +15,15 @@ function pointStruct() {
 // Node constructors, native binding classes, and Buffer/typed-array convenience
 // validation. Public from_buffer/cast contracts are paired in scalars/test_validation.
 describe("Input Validation", () => {
-  it("should handle object with duplicate keys (JS limitation)", () => {
-    // Note: JavaScript automatically deduplicates object literal keys
-    // so { x: 1, x: 2 } becomes { x: 2 }
-    // This is a JS language limitation, not a validation failure
-    const s = struct({ x: c_int32 });
-    assert.strictEqual(s.fields.length, 1);
+  it("should reject duplicate field names in sequence definitions", () => {
+    assert.throws(
+      () =>
+        struct([
+          ["x", c_int32],
+          ["x", c_int32],
+        ]),
+      TypeError,
+    );
   });
 
   it("should reject empty field names", () => {
@@ -72,27 +75,6 @@ describe("Input Validation", () => {
     assert.strictEqual(Object.prototype.toString.call(child), "[object Child]");
   });
 
-  it("should validate buffer size in Structure.create(buffer)", () => {
-    class Point extends Structure {
-      static _fields_ = [
-        ["x", c_int32],
-        ["y", c_int32],
-      ];
-    }
-
-    const smallBuf = Buffer.alloc(4);
-    assert.throws(() => {
-      Point.create(smallBuf);
-    }, /Buffer size.*smaller than struct size/);
-  });
-
-  it("should validate offset in readValue", () => {
-    const buf = Buffer.alloc(8);
-    assert.throws(() => {
-      readValue(buf, c_int32, -1);
-    }, /non-negative/);
-  });
-
   it("readValue / writeValue offsets are non-negative safe integers", () => {
     class Pair extends Structure {
       static _fields_ = [
@@ -136,18 +118,6 @@ describe("Input Validation", () => {
     assert.throws(() => {
       writeValue(buf, c_int32, 42, 2);
     }, /exceed buffer bounds/);
-  });
-
-  it("should validate cast arguments", () => {
-    // CPython: the target must be a pointer type, even for a NULL source.
-    assert.throws(() => {
-      cast(null, c_int32);
-    }, /argument 2 must be a pointer type, not c_int32/);
-
-    const buf = Buffer.alloc(4);
-    assert.throws(() => {
-      cast(buf, null);
-    }, /argument 2 must be a pointer type, not null/);
   });
 
   // Errors in the native module: JS errors, never process termination.

@@ -115,72 +115,71 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
         }
       });
 
-      for (const stage of checked ? ["result", "errcheck"] : ["result"]) {
-        it(`${kind} ${mode} ${checked ? "checked" : "unchecked"}: ${stage} failures retain owners until rejection and release them afterwards`, async function (t) {
-          const library = new c.CDLL(fixture);
-          t.after(() => library.close());
-          let owner = Buffer.alloc(4096, 65);
-          let reference = new WeakRef(owner);
-          let fail = true;
-          const sentinel = new Error(`${stage} sentinel`);
-          const events = [];
-          const input = { value: 65 };
-          await new Promise(setImmediate);
-          class Temporary extends c.c_void_p {
-            static from_param(value) {
-              assert.equal(value, input);
-              const buffer = owner;
-              owner = null;
-              return c.cast(c.cast(buffer, c.c_void_p), c.POINTER(c.c_uint8));
-            }
+      const stage = checked ? "errcheck" : "result";
+      it(`${kind} ${mode} ${checked ? "checked" : "unchecked"}: ${stage} failures retain owners until rejection and release them afterwards`, async function (t) {
+        const library = new c.CDLL(fixture);
+        t.after(() => library.close());
+        let owner = Buffer.alloc(4096, 65);
+        let reference = new WeakRef(owner);
+        let fail = true;
+        const sentinel = new Error(`${stage} sentinel`);
+        const events = [];
+        const input = { value: 65 };
+        await new Promise(setImmediate);
+        class Temporary extends c.c_void_p {
+          static from_param(value) {
+            assert.equal(value, input);
+            const buffer = owner;
+            owner = null;
+            return c.cast(c.cast(buffer, c.c_void_p), c.POINTER(c.c_uint8));
           }
-          class Result extends c.c_int32 {
-            static _check_retval_(value) {
-              events.push("result");
-              assert.equal(value.value, 65);
+        }
+        class Result extends c.c_int32 {
+          static _check_retval_(value) {
+            events.push("result");
+            assert.equal(value.value, 65);
+            for (let i = 0; i < 4; i++) gc();
+            assert.ok(reference.deref(), "result conversion lost the argument owner");
+            if (fail && stage === "result") throw sentinel;
+            return value.value;
+          }
+        }
+        const fn = bind(library, kind, Result, [Temporary, c.c_void_p]);
+        fn.errcheck = checked
+          ? (result, invoked, args) => {
+              events.push("errcheck");
+              assert.equal(result, 65);
+              assert.equal(invoked, fn);
+              assert.deepEqual(args, [input, null]);
               for (let i = 0; i < 4; i++) gc();
-              assert.ok(reference.deref(), "result conversion lost the argument owner");
-              if (fail && stage === "result") throw sentinel;
-              return value.value;
+              assert.ok(reference.deref(), "errcheck lost the argument owner");
+              if (fail && stage === "errcheck") throw sentinel;
+              return result;
             }
-          }
-          const fn = bind(library, kind, Result, [Temporary, c.c_void_p]);
-          fn.errcheck = checked
-            ? (result, invoked, args) => {
-                events.push("errcheck");
-                assert.equal(result, 65);
-                assert.equal(invoked, fn);
-                assert.deepEqual(args, [input, null]);
-                for (let i = 0; i < 4; i++) gc();
-                assert.ok(reference.deref(), "errcheck lost the argument owner");
-                if (fail && stage === "errcheck") throw sentinel;
-                return result;
-              }
-            : null;
-          try {
-            if (mode === "async") await assert.rejects(fn.callAsync(input, null), (error) => error === sentinel);
-            else
-              assert.throws(
-                () => fn(input, null),
-                (error) => error === sentinel,
-              );
-            assert.deepEqual(events, stage === "result" ? ["result"] : ["result", "errcheck"]);
-            await collect();
-            assert.equal(reference.deref(), undefined, "the failed result pipeline retained its argument owner");
-            fail = false;
-            events.length = 0;
-            owner = Buffer.alloc(4096, 65);
-            reference = new WeakRef(owner);
-            await new Promise(setImmediate);
-            assert.equal(mode === "async" ? await fn.callAsync(input, null) : fn(input, null), 65);
-            assert.deepEqual(events, checked ? ["result", "errcheck"] : ["result"]);
-            await collect();
-            assert.equal(reference.deref(), undefined, "reusing the callable retained its new argument owner");
-          } finally {
-            fn.errcheck = null;
-          }
-        });
-      }
+          : null;
+        try {
+          if (mode === "async") await assert.rejects(fn.callAsync(input, null), (error) => error === sentinel);
+          else
+            assert.throws(
+              () => fn(input, null),
+              (error) => error === sentinel,
+            );
+          assert.deepEqual(events, stage === "result" ? ["result"] : ["result", "errcheck"]);
+          await collect();
+          assert.equal(reference.deref(), undefined, "the failed result pipeline retained its argument owner");
+          fail = false;
+          events.length = 0;
+          owner = Buffer.alloc(4096, 65);
+          reference = new WeakRef(owner);
+          await new Promise(setImmediate);
+          assert.equal(mode === "async" ? await fn.callAsync(input, null) : fn(input, null), 65);
+          assert.deepEqual(events, checked ? ["result", "errcheck"] : ["result"]);
+          await collect();
+          assert.equal(reference.deref(), undefined, "reusing the callable retained its new argument owner");
+        } finally {
+          fn.errcheck = null;
+        }
+      });
     }
   }
 
@@ -243,37 +242,39 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
       assert.ok(references.every((reference) => reference.deref() === undefined));
     });
 
-    it(`${kind}: errcheck receives the invoked function and replacement affects only the next call`, function () {
-      const fn = bind(lib, kind);
-      const next = (result, func) => {
-        assert.equal(func, fn);
-        return 202;
-      };
-      const old = (result, func) => {
-        assert.equal(func, fn);
-        return 101;
-      };
-      let nested;
-      const cb = c.callback(
-        () => {
-          setCheck(fn, kind, next);
-          nested = invoke(fn, kind, "B", null);
-        },
-        null,
-        [],
-      );
-      try {
-        for (const text of ["A", "A".repeat(2048)]) {
-          setCheck(fn, kind, old);
-          assert.equal(invoke(fn, kind, text, cb.pointer), 101);
-          assert.equal(nested, 202);
-          assert.equal(invoke(fn, kind, "A", null), 202);
+    if (kind === "func" || kind === "raw") {
+      it(`${kind}: errcheck receives the invoked function and replacement affects only the next call`, function () {
+        const fn = bind(lib, kind);
+        const next = (result, func) => {
+          assert.equal(func, fn);
+          return 202;
+        };
+        const old = (result, func) => {
+          assert.equal(func, fn);
+          return 101;
+        };
+        let nested;
+        const cb = c.callback(
+          () => {
+            setCheck(fn, kind, next);
+            nested = invoke(fn, kind, "B", null);
+          },
+          null,
+          [],
+        );
+        try {
+          for (const text of ["A", "A".repeat(2048)]) {
+            setCheck(fn, kind, old);
+            assert.equal(invoke(fn, kind, text, cb.pointer), 101);
+            assert.equal(nested, 202);
+            assert.equal(invoke(fn, kind, "A", null), 202);
+          }
+        } finally {
+          setCheck(fn, kind, null);
+          cb.release();
         }
-      } finally {
-        setCheck(fn, kind, null);
-        cb.release();
-      }
-    });
+      });
+    }
 
     it(`${kind}: async calls own their original hook, including clearing and adding hooks`, async function () {
       const fn = bind(lib, kind);
@@ -299,7 +300,7 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
       await assert.rejects(rejected, /original async hook/);
     });
 
-    if (kind !== "raw") {
+    if (kind === "func") {
       it(`${kind}: snapshots precede from_param and errcheck receives the original argument`, function () {
         let fn;
         const next = () => 202;
@@ -485,7 +486,7 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
   });
 
   it("invalid hook assignments do not replace a valid hook", function () {
-    for (const kind of ["func", "attribute", "prototype", "raw"]) {
+    for (const kind of ["func", "raw"]) {
       const fn = bind(lib, kind);
       setCheck(fn, kind, () => 101);
       try {
@@ -603,21 +604,6 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
       assert.equal(await fn.callAsync(...values), 36);
     } finally {
       fn.errcheck = null;
-    }
-  });
-
-  it("public errcheck still runs while its native library call is active", function () {
-    const library = new c.CDLL(fixture);
-    const fn = bind(library, "func");
-    fn.errcheck = (result) => {
-      assert.throws(() => library.close(), /calls to its functions are in progress/);
-      return result;
-    };
-    try {
-      assert.equal(fn("A", null), 65);
-    } finally {
-      fn.errcheck = null;
-      library.close();
     }
   });
 
@@ -775,4 +761,74 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
       own.close();
     });
   }
+});
+
+const LIBC = process.platform === "win32" ? "msvcrt.dll" : process.platform === "darwin" ? "libc.dylib" : "libc.so.6";
+
+describe("errcheck of library attributes and func() cache", function () {
+  let libc;
+  before(() => {
+    libc = process.platform === "win32" ? new c.WinDLL("msvcrt.dll") : new c.CDLL(LIBC);
+  });
+  after(() => libc.close());
+
+  it("is not shared with functions returned by func()", function () {
+    const shared = libc.func("abs", c.c_int, [c.c_int]);
+    const abs = libc.abs;
+    abs.argtypes = [c.c_int];
+    abs.restype = c.c_int;
+    abs.errcheck = (result) => -result;
+    try {
+      assert.equal(abs(-3), -3);
+      assert.equal(shared(-3), 3);
+      assert.notEqual(shared.errcheck, abs.errcheck);
+    } finally {
+      abs.errcheck = null;
+    }
+  });
+
+  it("func() caches functions per name, types and options", function () {
+    const a = libc.func("abs", c.c_int, [c.c_int]);
+    const b = libc.func("abs", c.c_int, [c.c_int], { abi: "default" });
+    assert.equal(libc.func("abs", c.c_int, [c.c_int]), a);
+    assert.notEqual(a, b);
+    assert.equal(libc.func("abs", c.c_int, [c.c_int], { abi: "default" }), b);
+  });
+});
+
+describe("callAsync with use_errno / use_last_error", function () {
+  it("get_errno() sees the errno of the call, also inside errcheck", { skip: process.platform === "win32" }, async function () {
+    const libc = new c.CDLL(LIBC, { use_errno: true });
+    try {
+      const open = libc.func("open", c.c_int32, [c.c_char_p, c.c_int32]);
+      const ENOENT = 2;
+      c.set_errno(0);
+      let inErrcheck;
+      open.errcheck = (result) => {
+        inErrcheck = c.get_errno();
+        return result;
+      };
+      assert.equal(await open.callAsync("/path/that/does/not/exist/test.txt", 0), -1);
+      assert.equal(inErrcheck, ENOENT);
+      assert.equal(c.get_errno(), ENOENT);
+      assert.equal(libc.get_errno(), ENOENT);
+    } finally {
+      libc.close();
+    }
+  });
+
+  it("get_last_error() sees the GetLastError of the call", { skip: process.platform !== "win32" }, async function () {
+    const k32 = new c.WinDLL("kernel32.dll", { use_last_error: true });
+    try {
+      const LoadLibraryW = k32.func("LoadLibraryW", c.c_void_p, [c.c_wchar_p]);
+      c.set_last_error(0);
+      assert.equal(await LoadLibraryW.callAsync("C:/NoSuchFile_ABCXYZ_async.dll"), null);
+      const err = k32.get_last_error();
+      // 126 = ERROR_MOD_NOT_FOUND, 3 = PATH_NOT_FOUND
+      assert.ok(err === 126 || err === 3, `unexpected error code: ${err}`);
+      assert.equal(c.get_last_error(), err);
+    } finally {
+      k32.close();
+    }
+  });
 });

@@ -7,6 +7,38 @@ namespace ctypes {
 
 class CTypesAddon : public Napi::Addon<CTypesAddon> {
  public:
+  // Slot caldi del prologo/epilogo sincrono (RawFastCallGuard) sulla prima cache line:
+  // GetLastError / errno catturati (parità Python ctypes), callback_epoch e budget
+  // ScopelessCallbacks. Essendo instance data di un Napi::Addon sono per-environment
+  // (effetto thread-local naturale senza `thread_local` o variabili globali).
+  uint32_t captured_last_error = 0;  // DWORD-like (unsigned) per parity Win32
+  int captured_errno = 0;            // errno è int in POSIX
+  // GetLastError() di sistema lasciato dall'ultima chiamata esterna su questo
+  // environment, ripristinato prima della successiva: tra le due il codice di
+  // Node (es. il GC di V8) può cambiarlo, l'interprete di CPython no.
+  uint32_t system_last_error = 0;
+  // Callback JS in esecuzione su questo environment (thread JS): un callback
+  // rilasciato mentre è diverso da zero può essere ancora richiamato dal codice
+  // C in corso (es. qsort), quindi la sua closure resta fino al GC.
+  uint32_t running_callbacks = 0;
+  // Callback JS eseguiti su questo environment: una chiamata sincrona che lo vede
+  // cambiare controlla che nessun buffer argomento sia stato staccato nel frattempo.
+  uint64_t callback_epoch = 0;
+
+ private:
+  // Callback JS che possono ancora usare lo scope degli handle della chiamata
+  // nativa sincrona in corso (ScopelessCallbacks).
+  uint32_t scopeless_callbacks_ = 0;
+
+ public:
+  // Cache di handle V8 locali valida solo dentro lo HandleScope attivo di ScopelessCallbacks,
+  // co-locata sulle prime due cache line accanto ai contatori di callback.
+  uint64_t scopeless_cache_epoch = 0;
+  uint64_t next_scopeless_cb_id = 0;
+  uint64_t scopeless_last_cb_id = 0;
+  napi_value scopeless_undef = nullptr;
+  napi_value scopeless_last_fn = nullptr;
+
   // Constructors per le classi wrapper
   std::unique_ptr<Napi::FunctionReference> LibraryConstructor;
   std::unique_ptr<Napi::FunctionReference> FFIFunctionConstructor;
@@ -15,25 +47,6 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   std::unique_ptr<Napi::FunctionReference> StructTypeConstructor;
   std::unique_ptr<Napi::FunctionReference> ArrayTypeConstructor;
   std::unique_ptr<Napi::FunctionReference> ExecutorConstructor;
-
-  // Slot catturati per GetLastError / errno — parity Python ctypes.
-  // Essendo instance data di un Napi::Addon sono per-environment: ogni Worker
-  // thread ha il suo CTypesAddon indipendente (effetto thread-local naturale
-  // senza `thread_local` o variabili globali).
-  uint32_t captured_last_error = 0;  // DWORD-like (unsigned) per parity Win32
-  int captured_errno = 0;            // errno è int in POSIX
-  // GetLastError() di sistema lasciato dall'ultima chiamata esterna su questo
-  // environment, ripristinato prima della successiva: tra le due il codice di
-  // Node (es. il GC di V8) può cambiarlo, l'interprete di CPython no.
-  uint32_t system_last_error = 0;
-
-  // Callback JS eseguiti su questo environment: una chiamata sincrona che lo vede
-  // cambiare controlla che nessun buffer argomento sia stato staccato nel frattempo.
-  uint64_t callback_epoch = 0;
-  // Callback JS in esecuzione su questo environment (thread JS): un callback
-  // rilasciato mentre è diverso da zero può essere ancora richiamato dal codice
-  // C in corso (es. qsort), quindi la sua closure resta fino al GC.
-  uint32_t running_callbacks = 0;
 
   // Classe JS ArgumentError (Python ctypes.ArgumentError), registrata da lib/index.js.
   Napi::FunctionReference argument_error_ctor;
@@ -59,7 +72,7 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   Napi::Reference<Napi::Value> key_buffer;
   // Nome risorsa persistente per napi_create_async_work in CallWorker.
   Napi::Reference<Napi::String> async_resource_name;
-  // Arena per-environment degli ScalarFastBox / PointerFastBox (zero TLS, refcounted sui box vivi).
+  // Arena per-environment degli ScalarFastBox (zero TLS, refcounted sui box vivi).
   std::shared_ptr<napi_fast::ScalarBoxArena> scalar_box_arena = std::make_shared<napi_fast::ScalarBoxArena>();
 
   // Pool di snapshot per argomenti aggregati nei callback (non riusati, allineati a 8 byte).
@@ -98,9 +111,12 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
     // copre cicli C come qsort(200) senza aprire HandleScope per invocazione, limitando loop infiniti.
     static constexpr uint32_t kBudget = 2048;
     explicit ScopelessCallbacks(CTypesAddon* addon) noexcept
-      : addon_(addon), saved_(addon != nullptr ? std::exchange(addon->scopeless_callbacks_, kBudget) : 0) {}
+      : addon_(addon), saved_(addon != nullptr ? addon->EnterScopelessCallbacks() : 0) {}
     ~ScopelessCallbacks() {
       if (addon_ != nullptr) {
+        if (addon_->scopeless_callbacks_ != kBudget || saved_ != 0) [[unlikely]] {
+          addon_->ClearScopelessCache();
+        }
         addon_->scopeless_callbacks_ = saved_;
       }
     }
@@ -112,6 +128,9 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
     [[nodiscard]] static bool Take(CTypesAddon* addon) noexcept {
       if (addon == nullptr || addon->scopeless_callbacks_ == 0) {
         return false;
+      }
+      if (addon->scopeless_callbacks_ == kBudget) [[unlikely]] {
+        addon->ClearScopelessCache();
       }
       addon->scopeless_callbacks_--;
       return true;
@@ -126,12 +145,21 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
     return std::exchange(scopeless_callbacks_, ScopelessCallbacks::kBudget);
   }
   void LeaveScopelessCallbacks(uint32_t saved) noexcept { scopeless_callbacks_ = saved; }
+  void ClearScopelessCache() noexcept {
+    ++scopeless_cache_epoch;
+    scopeless_undef = nullptr;
+    scopeless_last_cb_id = 0;
+    scopeless_last_fn = nullptr;
+  }
+  [[nodiscard]] uint32_t SuspendScopelessCallbacks() noexcept { return std::exchange(scopeless_callbacks_, 0); }
+  void ResumeScopelessCallbacks(uint32_t suspended, uint64_t epoch_before) noexcept {
+    if (scopeless_cache_epoch != epoch_before) [[unlikely]] {
+      ClearScopelessCache();
+    }
+    scopeless_callbacks_ = suspended;
+  }
 
  private:
-  // Callback JS che possono ancora usare lo scope degli handle della chiamata
-  // nativa sincrona in corso (ScopelessCallbacks).
-  uint32_t scopeless_callbacks_ = 0;
-
   // Oggetti da avvisare quando l'environment si chiude (thread JS) e se la
   // chiusura è iniziata.
   std::vector<std::weak_ptr<EnvClosingListener>> closing_listeners_;
@@ -226,8 +254,6 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   Napi::Value SetFuncPtrFallbackResolver(const Napi::CallbackInfo& info);
   Napi::Value AttachScalarBox(const Napi::CallbackInfo& info);
   Napi::Value RebindScalarBox(const Napi::CallbackInfo& info);
-  Napi::Value AttachPointerBox(const Napi::CallbackInfo& info);
-  Napi::Value InvalidatePointerBox(const Napi::CallbackInfo& info);
   // checkArgument(index, type, value): FFIFunction::CheckArgument.
   Napi::Value CheckArgument(const Napi::CallbackInfo& info);
   Napi::Value GetCallbackPoolStats(const Napi::CallbackInfo& info);

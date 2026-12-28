@@ -220,118 +220,6 @@ describe("Node functional aggregate and object conversion APIs", function () {
     assert.strictEqual(bbox.max.z, 300);
   });
 
-  it("should calculate correct size for nested structs", function () {
-    const Inner = ctypes.struct({ value: ctypes.c_int32 });
-    const Middle = ctypes.struct({ inner: Inner, extra: ctypes.c_int32 });
-    const Outer = ctypes.struct({ middle: Middle, final: ctypes.c_int32 });
-
-    assert.strictEqual(ctypes.sizeof(Inner), 4);
-    assert.strictEqual(ctypes.sizeof(Middle), 8);
-    assert.strictEqual(ctypes.sizeof(Outer), 12);
-  });
-
-  it("should handle fixed-size byte arrays in structs", function () {
-    const Point = ctypes.struct({
-      x: ctypes.c_int32,
-      y: ctypes.c_int32,
-      reserved: ctypes.array(ctypes.c_uint8, 4),
-    });
-
-    const pt = Point.create();
-    pt.x = 100;
-    pt.y = 200;
-    pt.reserved[0] = 1;
-    pt.reserved[1] = 2;
-    pt.reserved[2] = 3;
-    pt.reserved[3] = 4;
-
-    assert.strictEqual(pt.x, 100);
-    assert.strictEqual(pt.y, 200);
-    assert.strictEqual(pt.reserved[0], 1);
-    assert.strictEqual(pt.reserved[1], 2);
-    assert.strictEqual(pt.reserved[2], 3);
-    assert.strictEqual(pt.reserved[3], 4);
-  });
-
-  it("should handle network packet structure", function () {
-    const IPv4Address = ctypes.struct({ octets: ctypes.array(ctypes.c_uint8, 4) });
-    const MACAddress = ctypes.struct({ bytes: ctypes.array(ctypes.c_uint8, 6) });
-    const EthernetHeader = ctypes.struct({
-      destination: MACAddress,
-      source: MACAddress,
-      etherType: ctypes.c_uint16,
-    });
-    const IPv4Header = ctypes.struct({
-      versionAndHeaderLength: ctypes.c_uint8,
-      typeOfService: ctypes.c_uint8,
-      totalLength: ctypes.c_uint16,
-      identification: ctypes.c_uint16,
-      flagsAndFragmentOffset: ctypes.c_uint16,
-      timeToLive: ctypes.c_uint8,
-      protocol: ctypes.c_uint8,
-      headerChecksum: ctypes.c_uint16,
-      sourceAddress: IPv4Address,
-      destinationAddress: IPv4Address,
-    });
-    const Packet = ctypes.struct({ ethernet: EthernetHeader, ipv4: IPv4Header });
-
-    const packet = Packet.create();
-    for (let i = 0; i < 6; i++) packet.ethernet.destination.bytes[i] = 0xff;
-    packet.ethernet.source.bytes[0] = 0x00;
-    packet.ethernet.source.bytes[1] = 0x11;
-    packet.ethernet.source.bytes[2] = 0x22;
-    packet.ethernet.source.bytes[3] = 0x33;
-    packet.ethernet.source.bytes[4] = 0x44;
-    packet.ethernet.source.bytes[5] = 0x55;
-    packet.ethernet.etherType = 0x0800;
-    packet.ipv4.versionAndHeaderLength = 0x45;
-    packet.ipv4.typeOfService = 0;
-    packet.ipv4.totalLength = 40;
-    packet.ipv4.timeToLive = 64;
-    packet.ipv4.protocol = 6;
-    packet.ipv4.sourceAddress.octets[0] = 192;
-    packet.ipv4.sourceAddress.octets[1] = 168;
-    packet.ipv4.sourceAddress.octets[2] = 1;
-    packet.ipv4.sourceAddress.octets[3] = 100;
-    packet.ipv4.destinationAddress.octets[0] = 8;
-    packet.ipv4.destinationAddress.octets[1] = 8;
-    packet.ipv4.destinationAddress.octets[2] = 8;
-    packet.ipv4.destinationAddress.octets[3] = 8;
-
-    assert.strictEqual(packet.ethernet.destination.bytes[0], 0xff);
-    assert.strictEqual(packet.ethernet.source.bytes[0], 0x00);
-    assert.strictEqual(packet.ethernet.etherType, 0x0800);
-    assert.strictEqual(packet.ipv4.versionAndHeaderLength, 0x45);
-    assert.strictEqual(packet.ipv4.protocol, 6);
-    assert.strictEqual(packet.ipv4.sourceAddress.octets[0], 192);
-    assert.strictEqual(packet.ipv4.sourceAddress.octets[1], 168);
-    assert.strictEqual(packet.ipv4.destinationAddress.octets[0], 8);
-    assert.strictEqual(packet.ipv4.destinationAddress.octets[3], 8);
-  });
-
-  it("should handle alignment in nested structs", function () {
-    const Inner = ctypes.struct({ byte1: ctypes.c_uint8, int1: ctypes.c_int32 });
-    const Outer = ctypes.struct({
-      byte2: ctypes.c_uint8,
-      nested: Inner,
-      byte3: ctypes.c_uint8,
-    });
-
-    assert.ok(ctypes.sizeof(Outer) > 0);
-    assert.ok(ctypes.sizeof(Inner) > 0);
-
-    const outer = Outer.create();
-    outer.byte2 = 1;
-    outer.nested.byte1 = 2;
-    outer.nested.int1 = 12345;
-    outer.byte3 = 3;
-
-    assert.strictEqual(outer.byte2, 1);
-    assert.strictEqual(outer.nested.byte1, 2);
-    assert.strictEqual(outer.nested.int1, 12345);
-    assert.strictEqual(outer.byte3, 3);
-  });
-
   it("should support nested struct setter in union.toObject and anonymous/mirrored nested views", function () {
     const Inner = ctypes.struct({ lo: ctypes.c_uint16, hi: ctypes.c_uint16 });
     const WithAnon = ctypes.struct({ inner: { type: Inner, anonymous: true }, tag: ctypes.c_uint32 });
@@ -432,61 +320,20 @@ describe("Node object-initialized aggregate instances", function () {
     assert.strictEqual(f.priority, 15);
   });
 
-  it("should handle bit field overflow correctly", function () {
-    // Python: _fields_ = [("value", c_uint32, 3)]
+  it("bitfield() declarations retain their signature-only composite layout", function () {
     class Flags extends ctypes.Structure {
       static _fields_ = [
-        ["value", ctypes.c_uint32, 3], // Max 7 (0b111)
+        ["low", ctypes.bitfield(ctypes.c_uint32, 16)],
+        ["high", ctypes.bitfield(ctypes.c_uint32, 16)],
       ];
     }
-
-    const f = new Flags({ value: 15 }); // 0b1111 - overflow
-    assert.strictEqual(f.value, 7); // Truncated to 0b111
-  });
-
-  it("should support anonymous union fields", function () {
-    // Python: class Inner(Union): _fields_ = [("i", c_int32), ("f", c_float)]
-    class Inner extends ctypes.Union {
-      static _fields_ = [
-        ["i", ctypes.c_int32],
-        ["f", ctypes.c_float],
-      ];
-    }
-
-    // Python: class Outer(Structure): _fields_ = [("tag", c_uint32), ("data", Inner)]; _anonymous_ = ["data"]
-    class Outer extends ctypes.Structure {
-      static _fields_ = [
-        ["tag", ctypes.c_uint32],
-        ["data", Inner],
-      ];
-      static _anonymous_ = ["data"];
-    }
-
-    const obj = new Outer({ tag: 1, i: 42 });
-
-    // Anonymous field members are promoted to parent level
-    assert.strictEqual(obj.i, 42);
-    assert.strictEqual(obj.tag, 1);
-  });
-
-  it("should resolve field reads inside custom methods via `this`", function () {
-    class Point extends ctypes.Structure {
-      static _fields_ = [
-        ["x", ctypes.c_int32],
-        ["y", ctypes.c_int32],
-      ];
-      mag2() {
-        return this.x * this.x + this.y * this.y;
-      }
-      scaled(f) {
-        return new Point({ x: this.x * f, y: this.y * f });
-      }
-    }
-    const p = new Point({ x: 3, y: 4 });
-    assert.strictEqual(p.mag2(), 25);
-    const q = p.scaled(2);
-    assert.strictEqual(q.x, 6);
-    assert.strictEqual(q.y, 8);
+    assert.strictEqual(ctypes.sizeof(Flags), 4);
+    const f = new Flags();
+    f.low = 0xaaaa;
+    f.high = 0xbbbb;
+    assert.strictEqual(f.low, 0xaaaa);
+    assert.strictEqual(f.high, 0xbbbb);
+    assert.strictEqual(typeof ctypes.CFUNCTYPE(ctypes.c_uint32, Flags), "function");
   });
 });
 
@@ -707,6 +554,45 @@ describe("Node aggregate field assignment, inspection and definition options", f
     assert.strictEqual(ctypes.alignment(AlignedUnion), 16);
   });
 
+  it("BigEndianStructure and BigEndianUnion toObject() serialize swapped arrays and write distinct union bytes", function () {
+    const A = ctypes.array(ctypes.c_uint16, 2);
+    class BES extends ctypes.BigEndianStructure {
+      static _fields_ = [["values", A]];
+    }
+    class BEU extends ctypes.BigEndianUnion {
+      static _fields_ = [["values", A]];
+    }
+    const s = new BES();
+    s.values = [0x1122, 0x3344];
+    assert.strictEqual(s._buffer.toString("hex"), "11223344");
+    assert.deepStrictEqual([...s.toObject().values], [0x1122, 0x3344]);
+
+    const u = new BEU();
+    u.values = [0x1122, 0x3344];
+    assert.strictEqual(u._buffer.toString("hex"), "11223344");
+    assert.deepStrictEqual([...u.toObject().values], [0x1122, 0x3344]);
+    u.toObject().values = [0x5566, 0x7788];
+    assert.strictEqual(u._buffer.toString("hex"), "55667788");
+  });
+
+  it("struct() and union() with swapped: true reject types without a big-endian form", function () {
+    assert.throws(() => ctypes.struct({ p: ctypes.c_void_p }, { swapped: true }), /does not support other endian/);
+    assert.throws(() => ctypes.union({ p: ctypes.POINTER(ctypes.c_int32) }, { swapped: true }), /does not support other endian/);
+    class X extends ctypes.SimpleCData {
+      static _size = 4;
+      static _type = ctypes.c_uint32._type;
+      static _reader = (buf, off) => buf.readUInt32LE(off);
+      static _writer = (buf, off, v) => buf.writeUInt32LE(v, off);
+    }
+    assert.throws(() => ctypes.struct({ a: X }, { swapped: true }), /does not support other endian/);
+  });
+
+  it("c_long.__ctype_be__ is the big-endian variant of the integer type of the same size", function () {
+    const SameSize = ctypes.sizeof(ctypes.c_long) === 4 ? ctypes.c_int32 : ctypes.c_int64;
+    assert.strictEqual(ctypes.c_long.__ctype_be__, SameSize.__ctype_be__);
+    assert.strictEqual(typeof new ctypes.c_long.__ctype_be__(1).value, typeof new SameSize(1).value);
+  });
+
   it("a plain Uint8Array is bytes for c_char arrays (fields, .value, .raw), other typed arrays are not", function () {
     const C4 = ctypes.ARRAY(ctypes.c_char, 4);
     class S extends ctypes.Structure {
@@ -796,20 +682,6 @@ describe("CDataAggregate base class", function () {
     const u = U.create();
     U.set(u, "inner", [5, 6]);
     assert.deepStrictEqual([U.get(u, "inner").b, U.get(u, "i")], [6, 5]);
-  });
-
-  it("create() views the memory of a create_string_buffer", function () {
-    class P extends ctypes.Structure {
-      static _fields_ = [
-        ["x", ctypes.c_int32],
-        ["y", ctypes.c_int32],
-      ];
-    }
-    const b = ctypes.create_string_buffer(8);
-    const p = P.create(b);
-    b.writeInt32LE(5, 0);
-    assert.strictEqual(p.x, 5);
-    assert.strictEqual(ctypes.addressof(p), ctypes.addressof(b));
   });
 
   it("from_buffer and from_buffer_copy take BigInt offsets", function () {

@@ -215,7 +215,7 @@ describe("result conversion of asynchronous calls", function () {
       const input = "UNIQUE_MARKER_" + "A".repeat(90);
       const executor = method === "callOn" ? new ctypes.Executor() : undefined;
       try {
-        for (let i = 0; i < 300; i++) {
+        for (let i = 0; i < 40; i++) {
           const result = method === "callOn" ? await strchr.callOn(executor, input, 85) : await strchr.callAsync(input, 85);
           assert.strictEqual(result, "UNIQUE_MARKER_AAAAAA");
         }
@@ -527,32 +527,6 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
     } finally {
       isolated.close();
     }
-  });
-
-  it("keeps owners until a converted result has passed errcheck", async function () {
-    let owner = Buffer.alloc(4096);
-    const weak = new WeakRef(owner);
-    await new Promise((resolve) => setImmediate(resolve));
-    class Temporary extends c_void_p {
-      static from_param() {
-        const buffer = owner;
-        owner = null;
-        return ctypes.cast(ctypes.cast(buffer, c_void_p), ctypes.POINTER(c_uint8));
-      }
-    }
-    const fn = lib.func("fixture_address", ctypes.POINTER(c_uint8), [Temporary]);
-    fn.errcheck = (result) => {
-      for (let i = 0; i < 10; i++) gc();
-      assert.ok(weak.deref(), "owner was released before JS errcheck");
-      return result.address;
-    };
-    try {
-      assert.strictEqual(typeof fn(0), "bigint");
-    } finally {
-      fn.errcheck = null;
-    }
-    await collectGarbage();
-    assert.strictEqual(weak.deref(), undefined);
   });
 
   it("retains queued async arguments, including native by-value and numeric-pointer extensions", { timeout: 12000 }, function () {

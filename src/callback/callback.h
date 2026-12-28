@@ -68,6 +68,8 @@ struct CallbackBaseData {
   FastThreadId thread_id{};
   // Environment del callback: conta le esecuzioni JS (CTypesAddon::callback_epoch).
   CTypesAddon* addon = nullptr;
+  // Identificatore monotono per-environment per la cache di handle di ScopelessCallbacks (0 = rilasciato).
+  uint64_t scopeless_id = 0;
 };
 
 inline void ZeroCallbackReturn(const CallbackBaseData& data, void* ret) noexcept {

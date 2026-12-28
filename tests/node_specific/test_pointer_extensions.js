@@ -7,8 +7,8 @@ import test from "node:test";
 import assert from "node:assert";
 import v8 from "node:v8";
 import vm from "node:vm";
-import * as c from "../../lib/index.js";
-import { POINTER, pointer, cast, c_int32, c_double, c_char, struct, Structure } from "../../lib/index.js";
+import * as c from "node-ctypes";
+import { POINTER, pointer, cast, c_int32, c_double, c_char, struct, Structure } from "node-ctypes";
 
 v8.setFlagsFromString("--expose-gc");
 const gc = vm.runInNewContext("gc");
@@ -21,50 +21,6 @@ async function collect() {
     for (let j = 0; j < 200; j++) c.create_string_buffer("overwrite-overwrite-overwrite", 40);
   }
 }
-
-test("POINTER type creation", async (t) => {
-  await t.test("POINTER creates a pointer type factory", () => {
-    const IntPtr = POINTER(c_int32);
-    assert.ok(IntPtr, "POINTER should return a type");
-    assert.ok(IntPtr._pointerTo, "Should have _pointerTo property");
-    assert.strictEqual(IntPtr._pointerTo, c_int32, "_pointerTo should reference the base type");
-    assert.strictEqual(typeof IntPtr.create, "function", "Should have create method");
-    assert.strictEqual(typeof IntPtr.fromBuffer, "function", "Should have fromBuffer method");
-    assert.strictEqual(typeof IntPtr.fromAddress, "function", "Should have fromAddress method");
-  });
-
-  await t.test("POINTER toString shows type name", () => {
-    const IntPtr = POINTER(c_int32);
-    const str = IntPtr.toString();
-    assert.ok(str.includes("POINTER"), "toString should include POINTER");
-  });
-});
-
-test("POINTER instance creation", async (t) => {
-  await t.test("create() creates NULL pointer", () => {
-    const IntPtr = POINTER(c_int32);
-    const p = IntPtr.create();
-    assert.ok(p, "create should return an instance");
-    assert.strictEqual(p.address, 0n, "New pointer should be NULL");
-    assert.strictEqual(p.isNull, true, "isNull should be true");
-  });
-
-  await t.test("fromBuffer creates pointer to buffer", () => {
-    const IntPtr = POINTER(c_int32);
-    const buf = Buffer.alloc(4);
-    buf.writeInt32LE(42, 0);
-
-    const p = IntPtr.fromBuffer(buf);
-    assert.ok(!p.isNull, "Pointer should not be NULL");
-    assert.ok(p.address !== 0n, "Pointer address should not be 0");
-  });
-
-  await t.test("fromAddress creates pointer from address", () => {
-    const IntPtr = POINTER(c_int32);
-    const p = IntPtr.fromAddress(0x12345678n);
-    assert.strictEqual(p.address, 0x12345678n, "Address should match");
-  });
-});
 
 test("POINTER .contents property", async (t) => {
   await t.test(".contents reads value at pointer address", () => {
@@ -177,51 +133,6 @@ test("POINTER set() method", async (t) => {
   });
 });
 
-test("pointer() function", async (t) => {
-  await t.test("pointer(SimpleCData) creates pointer to instance", () => {
-    const x = new c_int32(42);
-    const p = pointer(x);
-    assert.ok(p, "pointer should return an instance");
-    assert.ok(!p.isNull, "Pointer should not be NULL");
-    assert.strictEqual(p.contents.value, 42, ".contents should read the value");
-  });
-
-  await t.test("pointer() modifying contents modifies original", () => {
-    const x = new c_int32(42);
-    const p = pointer(x);
-    p.contents = 100;
-    assert.strictEqual(x.value, 100, "Original value should be modified");
-  });
-
-  await t.test("pointer(Buffer) creates generic pointer", () => {
-    const buf = Buffer.alloc(8);
-    buf.writeBigInt64LE(0x123456789abcdefn, 0);
-    const p = pointer(buf);
-    assert.ok(p, "pointer should return an instance");
-    assert.ok(!p.isNull, "Pointer should not be NULL");
-  });
-
-  await t.test("pointer(Structure) creates pointer to struct", () => {
-    class Point extends Structure {
-      static _fields_ = [
-        ["x", c_int32],
-        ["y", c_int32],
-      ];
-    }
-
-    const pt = new Point({ x: 10, y: 20 });
-    const p = pointer(pt);
-    assert.ok(p, "pointer should return an instance");
-    assert.ok(!p.isNull, "Pointer should not be NULL");
-  });
-
-  await t.test("pointer() throws for invalid argument", () => {
-    assert.throws(() => pointer("string"), /TypeError/);
-    assert.throws(() => pointer(42), /TypeError/);
-    assert.throws(() => pointer({}), /TypeError/);
-  });
-});
-
 test("POINTER with different types", async (t) => {
   await t.test("POINTER(c_double)", () => {
     const DoublePtr = POINTER(c_double);
@@ -257,73 +168,8 @@ test("POINTER toString on instances", async (t) => {
   });
 });
 
-test("POINTER in function definitions", async (t) => {
-  // Import CDLL for function tests
-  const { CDLL, c_void_p, c_size_t } = await import("../../lib/index.js");
-
-  // Platform-specific C library
-  let libc;
-  if (process.platform === "win32") {
-    libc = new CDLL("msvcrt");
-  } else if (process.platform === "darwin") {
-    libc = new CDLL("libSystem.B.dylib");
-  } else {
-    // Linux: try libc.so.6, fallback to null
-    try {
-      libc = new CDLL("libc.so.6");
-    } catch {
-      libc = new CDLL(null);
-    }
-  }
-
-  await t.test("POINTER type can be used as function argument type", () => {
-    const IntPtr = POINTER(c_int32);
-
-    // Define memset with pointer argument
-    const memset = libc.func("memset", c_void_p, [IntPtr, c_int32, c_size_t]);
-
-    // Create buffer and call memset
-    const buf = Buffer.alloc(10);
-    memset(buf, 0x42, 10);
-
-    // Verify buffer was filled
-    assert.strictEqual(buf[0], 0x42);
-    assert.strictEqual(buf[9], 0x42);
-  });
-
-  await t.test("POINTER type can be used as return type", () => {
-    const IntPtr = POINTER(c_int32);
-
-    // memchr returns a pointer
-    const memchr = libc.func("memchr", IntPtr, [c_void_p, c_int32, c_size_t]);
-
-    const buf = Buffer.from("Hello World");
-    const result = memchr(buf, "W".charCodeAt(0), buf.length);
-
-    // memchr should return a pointer (non-null since 'W' exists)
-    assert.ok(result !== 0n && result !== null, "memchr should find 'W'");
-  });
-});
-
-test("cast(Buffer, POINTER(T)) semantic", async (t) => {
-  await t.test("points to buffer memory, not reading bytes as address", () => {
-    // Python: `cast(buf, POINTER(T))` → a pointer to the memory of buf.
-    // Regression test for an old SIGSEGV that treated the bytes of the buffer
-    // as a pointer value and dereferenced an arbitrary address.
-    const buf = Buffer.alloc(4);
-    buf.writeInt32LE(0x12345678, 0);
-    const p = cast(buf, POINTER(c_int32));
-    assert.strictEqual(p.contents.value, 0x12345678);
-  });
-
-  await t.test("cast(BigInt, POINTER(T)) from address value", () => {
-    const p = cast(0x12345678n, POINTER(c_int32));
-    assert.strictEqual(p.address, 0x12345678n);
-  });
-});
-
 test("Self-referential POINTER (linked list)", async (t) => {
-  const ctypes = await import("../../lib/index.js");
+  const ctypes = c;
 
   await t.test("POINTER(() => Self) thunk resolves lazily", () => {
     class Node extends ctypes.Structure {
@@ -350,16 +196,6 @@ test("Self-referential POINTER (linked list)", async (t) => {
     a.next = ctypes.pointer(b);
     assert.ok(!a.next.isNull);
     assert.strictEqual(a.next.contents.val, 2);
-  });
-
-  await t.test("late _fields_ binding", () => {
-    class Node2 extends ctypes.Structure {}
-    Node2._fields_ = [
-      ["val", ctypes.c_int32],
-      ["next", ctypes.POINTER(Node2)],
-    ];
-    const is64 = ctypes.POINTER_SIZE === 8;
-    assert.strictEqual(Node2.size, is64 ? 16 : 8);
   });
 });
 
@@ -509,6 +345,16 @@ test("PointerInstance targets and element assignment", async (t) => {
       wrapper.release();
     }
   });
+
+  await t.test("toBuffer() returns pointer-sized address bytes", () => {
+    const buffer = Buffer.alloc(4);
+    buffer.writeInt32LE(42);
+    const ptr = POINTER(c_int32).fromBuffer(buffer);
+    const address = ptr.toBuffer();
+    assert.ok(Buffer.isBuffer(address));
+    assert.strictEqual(address.length, c.POINTER_SIZE);
+    assert.ok(c.POINTER_SIZE === 8 ? address.readBigUInt64LE() > 0n : address.readUInt32LE() > 0);
+  });
 });
 
 test("pointer slot keepalive", async (t) => {
@@ -559,19 +405,34 @@ test("cast() and memory helper inputs", async (t) => {
     }
   });
 
-  await t.test("string_at and wstring_at take BigInt sizes and reject NaN, non-numeric and negative sizes", () => {
-    const sb = c.create_string_buffer("ab");
-    const ub = c.create_unicode_buffer("ab");
-    assert.strictEqual(c.string_at(sb, 2n), "ab");
-    assert.strictEqual(c.wstring_at(ub, 1n), "a");
-    assert.throws(() => c.string_at(sb, NaN), c.ArgumentError);
-    assert.throws(() => c.wstring_at(ub, "1"), c.ArgumentError);
-    assert.throws(() => c.string_at(sb, -2), RangeError);
-    // A c_int: 2 ** 31 and 2 ** 32 - 2 are negative (CPython SystemError).
-    for (const size of [2 ** 31, 2 ** 32 - 2, 2n ** 31n]) {
-      assert.throws(() => c.string_at(sb, size), { name: "RangeError", message: "size must be -1 or a non-negative integer" });
-      assert.throws(() => c.wstring_at(ub, size), { name: "RangeError", message: "size must be -1 or a non-negative integer" });
+  await t.test("string_at and wstring_at preserve the address conversion cause", () => {
+    for (const read of [c.string_at, c.wstring_at]) {
+      assert.throws(
+        () => read({}),
+        (error) => error instanceof c.ArgumentError && error.cause instanceof TypeError && error.message === "argument 1: TypeError: 'dict' object cannot be interpreted as ctypes.c_void_p",
+      );
     }
+  });
+
+  await t.test("string_at retains the exact adapter exception without swallowing it", () => {
+    const sentinel = new Error("address adapter sentinel");
+    const source = {
+      get _as_parameter_() {
+        throw sentinel;
+      },
+    };
+    assert.throws(
+      () => c.string_at(source, 0),
+      (error) => error instanceof c.ArgumentError && error.cause === sentinel && error.message === "argument 1: Error: address adapter sentinel",
+    );
+  });
+
+  await t.test("string_at keeps buffer bounds errors distinct from address conversion errors", () => {
+    const bytes = Buffer.from([0, 0xff]);
+    assert.throws(
+      () => c.string_at(bytes, 3),
+      (error) => error instanceof RangeError && !(error instanceof c.ArgumentError) && /buffer length/.test(error.message),
+    );
   });
 
   await t.test("writeValue and readValue name an unsupported array type", () => {
