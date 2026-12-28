@@ -696,12 +696,20 @@ describe("CDLL.func conversion entry-point regressions", function () {
     });
 
     it("passes callbacks via [callbackPointer] on c_void_p arities 1-4, evaluates Proxy once, and defers AOT slot recycling while retained", async function () {
+      const Aligned16Union = ctypes.union({ a: ctypes.c_double, b: ctypes.c_double }, { align: 16 });
       const addr1 = fixture.func("fixture_address", ctypes.c_size_t, [ctypes.c_void_p]);
       const echoPtr = fixture.func("fixture_echo_pointer", ctypes.POINTER(ctypes.c_int32), [ctypes.c_void_p]);
       const invokeScalar = fixture.func("fixture_scalar_callback", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32]);
-      const varPtr4 = fixture.func("fixture_variadic_sum", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]);
+      const loop3 = fixture.func("fixture_callback_result_i32", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32, ctypes.c_uint32]);
+      const call4 = fixture.func("fixture_aligned16_union_double_callback", ctypes.c_int64, [ctypes.c_void_p, ctypes.c_double, ctypes.c_int64, ctypes.c_double]);
+      const varSum = fixture.func("fixture_variadic_sum", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32]);
 
+      let voidCalls = 0;
       const cb = ctypes.callback((v) => v + 5, ctypes.c_int32, [ctypes.c_int32]);
+      const cbVoid = ctypes.callback(() => {
+        voidCalls++;
+      }, ctypes.c_void, []);
+      const cb4 = ctypes.callback((u, gpAfter, fpAfter) => BigInt(Math.trunc(u.a * 10)) + gpAfter * 100n + BigInt(Math.trunc(fpAfter * 1000)), ctypes.c_int64, [Aligned16Union, ctypes.c_int64, ctypes.c_double]);
       const alias = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32)((v) => v + 9);
       try {
         assert.strictEqual(addr1(cb), cb.pointer);
@@ -709,11 +717,18 @@ describe("CDLL.func conversion entry-point regressions", function () {
         assert.strictEqual(echoPtr(alias).address, alias._as_parameter_);
         assert.strictEqual(invokeScalar(cb, 10), 15);
         assert.strictEqual(invokeScalar(alias, 10), 19);
-        assert.strictEqual(varPtr4(cb, 3, 1, 2, 4), 7);
+        assert.strictEqual(loop3(cb, 10, 2), 15);
+        assert.strictEqual(loop3(alias, 10, 2), 19);
+        assert.strictEqual(call4(cb4, 2.5, 7n, 0.239), 964n);
+        assert.strictEqual(varSum(cbVoid, 3, 1, 2, 4), 7);
+        assert.strictEqual(voidCalls, 1);
       } finally {
         cb.release();
+        cbVoid.release();
+        cb4.release();
+        alias.release();
       }
-      for (const call of [() => addr1(cb), () => echoPtr(cb), () => invokeScalar(cb, 10), () => varPtr4(cb, 2, 1, 2)]) {
+      for (const call of [() => addr1(cb), () => echoPtr(cb), () => invokeScalar(cb, 10), () => loop3(cb, 10, 1), () => call4(cb4, 2.5, 7n, 0.239), () => varSum(cbVoid, 2, 1, 2)]) {
         assert.throws(call, (err) => err instanceof ctypes.ArgumentError && /argument 1:.*Callback has been released/.test(err.message));
       }
 
