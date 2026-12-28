@@ -209,14 +209,19 @@ describe("native descriptor finalization", function () {
 
 describe("finalized ABI descriptors in prepared calls", { skip: !existsSync(fixture) && `${fixture} not built` }, function () {
   let lib;
+  let rawLib;
   before(() => {
     lib = new c.CDLL(fixture);
+    rawLib = c.load(fixture);
   });
-  after(() => lib.close());
+  after(() => {
+    rawLib.close();
+    lib.close();
+  });
 
   it("function arguments keep a stable call plan after rejected mutations", async function () {
     const type = point();
-    const fn = lib._lib.func("fixture_point_sum", c.CType.INT32, [type]);
+    const fn = rawLib.func("fixture_point_sum", c.CType.INT32, [type]);
     cannotGrow(type);
     for (let i = 0; i < 32; i++) assert.equal(fn.call({ x: i, y: i + 1 }), 2 * i + 1);
     assert.equal(await fn.callAsync({ x: 7, y: 8 }), 15);
@@ -224,7 +229,7 @@ describe("finalized ABI descriptors in prepared calls", { skip: !existsSync(fixt
 
   it("function return layouts remain stable, including while async results are pending", async function () {
     const type = point();
-    const fn = lib._lib.func("fixture_point_make", type, [c.CType.INT32, c.CType.INT32]);
+    const fn = rawLib.func("fixture_point_make", type, [c.CType.INT32, c.CType.INT32]);
     cannotGrow(type);
     const pending = fn.callAsync(3, 4);
     cannotGrow(type);
@@ -273,7 +278,7 @@ describe("finalized ABI descriptors in prepared calls", { skip: !existsSync(fixt
 
   it("variadic call plan cache entries retain immutable aggregate descriptors", function () {
     const type = point();
-    const fn = lib._lib.func("fixture_point_sum_extra", c.CType.INT32, [type, c.CType.INT32]);
+    const fn = rawLib.func("fixture_point_sum_extra", c.CType.INT32, [type, c.CType.INT32]);
     cannotGrow(type);
     for (let count = 0; count < 20; count++) {
       assert.equal(fn.call({ x: 1, y: 2 }, count, ...Array(count).fill(2)), 3 + 2 * count);
@@ -284,7 +289,7 @@ describe("finalized ABI descriptors in prepared calls", { skip: !existsSync(fixt
     const element = point();
     const array = new c.ArrayType(element, 2);
     const type = new c.StructType().addField("count", c.CType.INT32).addField("points", array);
-    const fn = lib._lib.func("fixture_polyline_last_y", c.CType.INT32, [type]);
+    const fn = rawLib.func("fixture_polyline_last_y", c.CType.INT32, [type]);
     cannotGrow(element);
     cannotGrow(type);
     assert.equal(type.getSize(), 20);
@@ -303,8 +308,8 @@ describe("finalized ABI descriptors in prepared calls", { skip: !existsSync(fixt
 
   it("native union arguments and returns keep their merged ABI class", function () {
     const type = new c.StructType({ union: true }).addField("d", c.CType.DOUBLE).addField("i", c.CType.INT64);
-    const make = lib._lib.func("fixture_number_from_bits", type, [c.CType.INT64]);
-    const bits = lib._lib.func("fixture_number_bits", c.CType.INT64, [type]);
+    const make = rawLib.func("fixture_number_from_bits", type, [c.CType.INT64]);
+    const bits = rawLib.func("fixture_number_bits", c.CType.INT64, [type]);
     cannotGrow(type);
     const value = make.call(0x102030405060708n);
     assert.equal(value.i, 0x102030405060708n);
@@ -313,7 +318,7 @@ describe("finalized ABI descriptors in prepared calls", { skip: !existsSync(fixt
 
   it("minimum alignment and memory-class markers remain valid after finalization", function () {
     const aligned = new c.StructType({ alignment: 16 }).addField("a", c.CType.UINT8).addField("b", c.CType.UINT32);
-    const fn = lib._lib.func("fixture_aligned_sum", c.CType.UINT32, [aligned]);
+    const fn = rawLib.func("fixture_aligned_sum", c.CType.UINT32, [aligned]);
     cannotGrow(aligned);
     assert.equal(aligned.getSize(), 16);
     assert.equal(aligned.getAlignment(), 16);

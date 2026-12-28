@@ -686,6 +686,40 @@ describe("CDLL.func conversion entry-point regressions", function () {
       resizable.value = 73;
       assert.strictEqual(echoI32(resizable), 73);
 
+      // from_buffer_copy and byref().buffer.transfer() transition unexposed fixed_data box cleanly; CDLL exposes no internal keys
+      assert.deepStrictEqual(Object.keys(fixture), []);
+      const srcCopy = Buffer.alloc(4);
+      srcCopy.writeInt32LE(51, 0);
+      const copiedBox = ctypes.c_int32.from_buffer_copy(srcCopy);
+      for (let i = 0; i < 3; i++) assert.strictEqual(echoI32(copiedBox), 51);
+      copiedBox.value = 88;
+      assert.strictEqual(echoI32(copiedBox), 88);
+      ctypes.byref(copiedBox).buffer.transfer();
+      assert.throws(() => echoI32(copiedBox), RangeError);
+
+      // Shadowing own constructor._reader and HRESULT tampering cannot leak unexposed fixed_data
+      const shadowed = new ctypes.c_int32(42);
+      for (let i = 0; i < 3; i++) assert.strictEqual(echoI32(shadowed), 42);
+      let stolenBuf;
+      shadowed.constructor = {
+        _reader(buf) {
+          stolenBuf = buf;
+          return 0;
+        },
+      };
+      void shadowed.value;
+      delete shadowed.constructor;
+      if (stolenBuf !== undefined) {
+        stolenBuf.buffer.transfer();
+        assert.throws(() => echoI32(shadowed), RangeError);
+      }
+
+      assert.throws(() => {
+        ctypes.HRESULT._reader = () => 0;
+      }, TypeError);
+      const hr = new ctypes.HRESULT(7);
+      for (let i = 0; i < 3; i++) assert.strictEqual(echoI32(hr), 7);
+
       assert.throws(() => ctypes.sizeof(ctypes.SimpleCData), TypeError);
       assert.throws(() => ctypes.sizeof(ctypes.c_int32.prototype), TypeError);
       assert.throws(() => ctypes.sizeof(Object.create(ctypes.c_int32.prototype)), TypeError);

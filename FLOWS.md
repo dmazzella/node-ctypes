@@ -3,8 +3,14 @@
 Diagrammi Mermaid dei percorsi nel livello JavaScript e nell'addon C++.
 L'addon usa esclusivamente `aotffi`. I diagrammi descrivono i registri,
 `DirectCallFrame` e gli stub statici. Vedi la [guida di build](./guides/getting-started.md#building-from-source).
-Riferimento: versione 2.20.1 (`2026-12-27`, sezione
-[2.20.1](./CHANGELOG.md#2201---2026-12-27) del CHANGELOG: fast-path diretto
+Riferimento: versione 2.20.2 (`2026-12-28`, sezione
+[2.20.2](./CHANGELOG.md#2202---2026-12-28) del CHANGELOG: unboxing rapido a
+singola `napi_unwrap` tramite `ScalarFastBox.fixed_data` per istanze
+`SimpleCData` possedute con `#buffer` non esposto, incapsulamento di `#callback`
+sui wrapper callback e dello stato interno di `CDLL` dietro `Symbol`, rimozione
+degli export interni orfani e guardrail AST in
+[check_modules.mjs](./tests/check_modules.mjs); oltre a
+[2.20.1](./CHANGELOG.md#2201---2026-12-27): fast-path diretto
 `[callbackPointer]` nei binder JS `c_void_p` per arità 1–4 e ritorni puntatore,
 cache handle locale `scopeless_undef`/`scopeless_last_fn` in
 `ScopelessCallbacks` per loop sincroni di callback C con layout cache-line caldo
@@ -21,9 +27,9 @@ arena per-environment `ScalarBoxArena` per unboxing nativo diretto di
 `SimpleCData` senza rimbalzo C++ → JS su chiamate fisse,
 inferred e variadiche, invoker diretti in registri `NumericCodecInvokeUnary<ArgPod, R>`,
 radicamento GC trailing nello stack C++ `argv` per `UnaryPointerCall`/`DirectPointerCall`,
-preload single-call in `InferredEntry`/`VariadicCachedEntry`, freelist da 16
-`PreparedCall` in `callAsync`, accessor `Structure`/`Union` senza guardie
-ridondanti, `ByrefBuffer` a singola allocazione, `FastArrayView` senza `Proxy`
+preload single-call in `InferredEntry`/`VariadicCachedEntry`, `PreparedCall` incorporata
+per valore in `CallWorker` in `callAsync`, accessor `Structure`/`Union` senza guardie
+ridondanti, `ByrefBuffer` a singola allocazione, `FastArrayView` con accessor indicizzati
 e deduplicazione codegen in [codegen-utils.js](./lib/call/plan/codegen-utils.js);
 oltre a [2.19.0](./CHANGELOG.md#2190---2026-12-22): riorganizzazione
 architetturale interna C++20 ed ESM senza modifiche all'API pubblica con DAG
@@ -193,7 +199,7 @@ lo slot AOT. Conversione JS, owner, consegna dei callback ed Executor restano ne
   [function_async.cc](./src/call/function_async.cc) separano strutture valore, ciclo di vita/chiamata generale,
   marshalling e conversioni, ingressi caldi Node-API (inclusi i trampolini standalone per puntatori a funzione e la guardia `RawFastCallGuard` banalmente distruttibile per compatibilità SEH su MSVC) e chiamate asincrone (`PreparedCall`
   con SBO inline fino a 8 argomenti e ritorni fino a 64 byte, incorporata per valore in
-  `CallWorker` o riciclata dalla freelist `prepared_call_pool_` da 16 blocchi su `CTypesAddon` con stringa risorsa persistente `async_resource_name`).
+  `CallWorker` con stringa risorsa persistente `async_resource_name`).
   [foreign_fault.h](./src/runtime/foreign_fault.h) fornisce `InvokeForeign` e `FilterForeignFault` per eseguire la
   funzione esterna (anche tramite SEH `__try` / `__except` inline negli ingressi `noexcept` AOT) e, nelle build Windows MSVC, ne converte le
   eccezioni strutturate in errori JavaScript (§9).
@@ -207,7 +213,7 @@ lo slot AOT. Conversione JS, owner, consegna dei callback ed Executor restano ne
   i layout finalizzati forniti dall'addon, senza dipendere da `StructInfo`.
 - [addon.h](./src/runtime/addon.h), [addon.cc](./src/runtime/addon.cc), [memory_ops.cc](./src/runtime/memory_ops.cc), [library.cc](./src/runtime/library.cc) e [module.cc](./src/runtime/module.cc) separano nel layer `src/runtime/` il ciclo di vita dell'addon e gli hook per environment dalle operazioni pure di memoria/stringhe e dal caricamento dei moduli dinamici. `CTypesAddon` mantiene per environment: `callback_epoch`, il budget di
   `CTypesAddon::ScopelessCallbacks` (2048 callback, gestito da `ScopelessCallbacks` e da `EnterScopelessCallbacks`/`LeaveScopelessCallbacks` con cache locale `scopeless_undef`/`scopeless_last_fn` azzerata al primo consumo del budget o all'uscita dallo scope `ScopelessCallbacks`), l'arena per-environment `scalar_box_arena` (`ScalarBoxArena` refcounted sui box vivi per unboxing `O(1)` di `SimpleCData` senza TLS), il pool nativo di snapshot da 8192 byte (`callback_snapshot_pool`,
-  `callback_snapshot_data`, `callback_snapshot_offset`), la chiave internalizzata `"_buffer"` (`key_buffer`), il nome risorsa persistente `"ctypes:callAsync"` (`async_resource_name`) e la freelist `prepared_call_pool_` (fino a 16 `PreparedCall`), i costruttori/metodi globali catturati all'avvio (`object_create`, `object_define_properties`, `shared_array_buffer_ctor`, `buffer_from`), il convertitore e il
+  `callback_snapshot_data`, `callback_snapshot_offset`), la chiave internalizzata `"_buffer"` (`key_buffer`), il nome risorsa persistente `"ctypes:callAsync"` (`async_resource_name`), i costruttori/metodi globali catturati all'avvio (`object_create`, `object_define_properties`, `shared_array_buffer_ctor`, `buffer_from`), il convertitore e il
   buffer scratch condiviso da 80 byte per gli extra `SimpleCData` in `FastEntry`
   (`entry_extras_converter`, `entry_extras_scratch`), i puntatori temporanei di clonazione sincrona `_cloneAtAddress` (`cloning_ffi_source`, `cloning_ffi_name`), il resolver pigro dei fallback `FastFuncPtr` (`funcptr_fallback_resolver`), i listener di chiusura
   dell'environment (`closing_listeners_` con potatura O(N) ammortizzata) e i
@@ -1118,7 +1124,11 @@ rientrante. Nessun worker consulta lo slot.
   e prende la via rapida `SimpleCall`, con il piano AOT in cache.
 - **Percorso rapido per istanze `SimpleCData` extra**: `scalarInstanceInfo()`
   conserva in cache `primaryScalarAccessor` al primo `registerScalarAccessor`
-  evitando di scorrere `scalarAccessors` nel caso comune; il wrapper JS e
+  evitando di scorrere `scalarAccessors` nel caso comune; le istanze `SimpleCData`
+  built-in con `#buffer` posseduto e non ancora esposto (`!#bufferExposed`) agganciano
+  `ScalarFastBox.fixed_data` per l'unboxing nativo a 1 chiamata `napi_unwrap`,
+  passando automaticamente a `view_ref` tramite `rebindScalarFastBox` alla prima
+  lettura di `_buffer` o a `resize()`; il wrapper JS e
   `FastEntry` (`convertEntryExtras()` + `ConvertEntryExtras` con snapshot sullo
   stack per singola chiamata dal buffer condiviso `entry_extras_scratch`, oppure
   `_setTypedExtras`) memorizzano `info.entryRead` per tipo in `scalarTypeInfo`,
@@ -1129,7 +1139,7 @@ rientrante. Nessun worker consulta lo slot.
 Questo meccanismo non sostituisce una firma esplicita corretta, soprattutto per
 chiamate variadiche e aggregati.
 
-Fonti: [convert.js](./lib/call/arguments/convert.js), `coerceVariadic`;
+Fonti: [variadic.js](./lib/call/arguments/variadic.js), `coerceVariadic`;
 [scalar-protocol.js](./lib/cdata/scalars/scalar-protocol.js), `scalarArgumentSnapshot`;
 [function_marshal.cc](./src/call/function_marshal.cc), [fast_dispatch.cc](./src/call/fast/fast_dispatch.cc) e [fast_pointers.cc](./src/call/fast/fast_pointers.cc) (`InferVariadic`, `TryExtraFrameCall`, `ConvertEntryExtras`);
 [function.cc](./src/call/function.cc) (`AcquireExtraCall`) e [function_async.cc](./src/call/function_async.cc) (`CallAsyncArguments`);
@@ -1906,8 +1916,8 @@ flowchart TD
 Un callback ordinario non entra in V8 da un thread diverso: registra il problema
 e restituisce zero. In quel ramo non viene eseguito l'error handler JavaScript
 dal thread esterno. Sia i wrapper di `callback()` sia quelli di `threadSafeCallback()`
-espongono direttamente `getLastError()` e `setErrorHandler()` (oltre all'accesso
-a `_callback`). Il controllo `released` nel dispatch non protegge l'ingresso in
+espongono direttamente `getLastError()` e `setErrorHandler()`, mantenendo l'istanza
+nativa incapsulata nel campo privato `#callback`. Il controllo `released` nel dispatch non protegge l'ingresso in
 un trampoline già liberato. Per questo `release()` libera subito la closure solo
 se nessun callback JavaScript è in esecuzione sull'environment
 (`running_callbacks`) e nessun altro thread l'ha mai invocata (`foreign_calls`):
@@ -2043,8 +2053,8 @@ usa [buildCallbackStructView](./lib/cdata/aggregates/wrap.js) invece di un
   sugli stessi byte (isolato con `SlabBytes`) solo quando richiesto;
 - per i campi array numerici nativi fino a 64 elementi (non char, non puntatori, non swapped, non
   sottoclassi scalari e senza sottoclasse `ctypes.Array` custom) usa `arrType._wrapFast` / `_wrapFastAt` in
-  [array.js](./lib/cdata/aggregates/array.js) (`FastArrayView(slab.u8, base + fieldOffset)`, classe senza
-  `Proxy` sulla catena prototipale con accessor `0..count-1` che leggono direttamente dallo slab
+  [array.js](./lib/cdata/aggregates/array.js) (`FastArrayView(slab.u8, base + fieldOffset)`, classe con
+  accessor `0..count-1` sul prototipo e guardia `Proxy` in sola scrittura per gli indici fuori intervallo, che legge direttamente dallo slab
   senza creare `subarray()` e scrivono tramite `elemWriter` mantenendo l'intera validazione CPython e degli indici canonici,
   `_buffer` lazy, `_arrayType`, `length` e `byteLength` dinamico read-only,
   `Symbol.iterator` e `elementMethods`, memorizzata pigramente sulla vista struct quando `def.get` è quello originale). Gli array di caratteri
@@ -2155,7 +2165,7 @@ L'estensione aggiunge un contesto nativo opzionale al callback thread-safe:
 type NativeCallbackHook =
   | bigint
   | (({ readonly _as_parameter_: bigint } | { readonly address: bigint }) & {
-      readonly _callback?: never;
+      readonly release?: never;
     });
 
 interface NativeCallbackContext {
@@ -2182,9 +2192,9 @@ Gli hook possono essere funzioni ctypes ottenute da `.func()`, attributi della
 libreria o `CFUNCTYPE` costruiti da indirizzi nativi; sono accettati anche gli
 handle nativi con `address` e i precedenti `BigInt`. Il wrapper risolve una sola
 volta per ciascun hook `_as_parameter_` e, solo se è `undefined`, `address`.
-La presenza di `_callback` esclude il wrapper anche se la chiave è ereditata. Il risultato
+La presenza del simbolo `[callbackPointer]` (o di un'istanza `Callback`/`ThreadSafeCallback`) esclude il wrapper anche se ereditato. Il risultato
 deve essere un `BigInt`: non applica le conversioni generali di buffer o memoria.
-Funzioni JavaScript senza un target nativo e wrapper noti con `_callback`
+Funzioni JavaScript senza un target nativo e wrapper callback noti
 vengono rifiutati. Un indirizzo grezzo non permette di verificare la provenienza.
 
 Oggetti e funzioni forniti come hook restano in `_objects` di una nuova funzione
@@ -2380,8 +2390,8 @@ Un semplice `throw` JavaScript continua invece a seguire il protocollo
 preesistente: messaggio registrato, error handler oppure tentativo di warning e ritorno
 azzerato. Non diventa automaticamente un payload nativo e non attiva
 `onError` se nessuno ha chiamato `setNativeError`.
-I metodi nativi `setErrorHandler` e `getLastError`, raggiungibili tramite
-`_callback`, restano distinti dal nuovo trasporto opaco.
+I metodi `setErrorHandler` e `getLastError` del wrapper
+restano distinti dal nuovo trasporto opaco.
 
 ### 14.5. Ownership, rilascio e limiti
 
@@ -2504,7 +2514,7 @@ Il distruttore nativo pulisce anche callback raccolti dal GC, ma non puo sapere
 se C ne conserva ancora il puntatore. Il tracker opzionale
 `NODE_CTYPES_DEBUG_CALLBACKS` può avvertire alla finalizzazione, che non è
 garantita. Osserva il `.release()` pubblico strumentato, non `Symbol.dispose`
-o `_callback.release()` diretti; rimuove la registrazione **prima** del
+sul wrapper sottostante; rimuove la registrazione **prima** del
 rilascio, perciò anche un tentativo rifiutato può sopprimere l'avviso.
 Il tracker non trattiene né rilascia la closure.
 

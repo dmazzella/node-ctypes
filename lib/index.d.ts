@@ -882,7 +882,6 @@ export const oledll: LibraryNamespace<OleDLL> | undefined;
  * @category Callbacks
  */
 export interface CallbackWrapper {
-  readonly _callback: Callback;
   /** The callback function pointer, passable to native functions. Throws after `release()`. */
   readonly pointer: bigint;
 
@@ -914,7 +913,6 @@ export interface CallbackWrapper {
  * @category Callbacks
  */
 export interface ThreadSafeCallbackWrapper extends CallbackWrapper {
-  readonly _callback: ThreadSafeCallback;
   /** Keep the Node.js event loop alive until released (the default). */
   ref(): this;
 
@@ -944,7 +942,7 @@ export interface ThreadSafeCallbackWrapper extends CallbackWrapper {
  * by the native dispatcher until release and queued delivery cleanup.
  * @category Callbacks
  */
-export type NativeCallbackHook = bigint | (({ readonly _as_parameter_: bigint } | { readonly address: bigint }) & { readonly _callback?: never });
+export type NativeCallbackHook = bigint | (({ readonly _as_parameter_: bigint } | { readonly address: bigint }) & { readonly release?: never });
 
 /**
  * Opt-in native runtime hooks. Addresses are resolved once at construction.

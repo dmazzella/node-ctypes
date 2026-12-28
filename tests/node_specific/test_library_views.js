@@ -34,14 +34,19 @@ describe("Node library memory leases", { skip: !existsSync(fixture) && "native f
           await new Promise(setImmediate);
         }
         async function open(kind) {
-          const lib = new c.CDLL(${JSON.stringify(fixture)});
-          assert.equal(lib.func("fixture_set_unload_marker", c.c_int32, [c.c_char_p])(marker), 1);
-          lib.func("fixture_reset_global_pointer", null, [])();
-          const fn = lib.func("fixture_address", c.c_size_t, [c.c_void_p]);
+          const lib = kind === "record" ? c.load(${JSON.stringify(fixture)}) : new c.CDLL(${JSON.stringify(fixture)});
+          if (kind === "record") {
+            assert.equal(lib.func("fixture_set_unload_marker", c.CType.INT32, [c.CType.STRING]).call(marker), 1);
+            lib.func("fixture_reset_global_pointer", c.CType.VOID, []).call();
+          } else {
+            assert.equal(lib.func("fixture_set_unload_marker", c.c_int32, [c.c_char_p])(marker), 1);
+            lib.func("fixture_reset_global_pointer", null, [])();
+          }
+          const fn = kind === "record" ? lib.func("fixture_address", c.CType.SIZE_T, [c.CType.POINTER]) : lib.func("fixture_address", c.c_size_t, [c.c_void_p]);
           const scalar = c.c_int32.in_dll(lib, "fixture_global_value");
           let value, oldOwner;
           if (kind === "scalar") value = scalar;
-          else if (kind === "record") value = Record.in_dll(lib._lib, "fixture_global_record");
+          else if (kind === "record") value = Record.in_dll(lib, "fixture_global_record");
           else if (kind === "union") value = Value.in_dll(lib, "fixture_global_value");
           else if (kind === "pointer") value = Record.in_dll(lib, "fixture_global_record").pointer;
           else if (kind === "C-updated pointer" || kind === "C-updated typed copy") {
@@ -75,13 +80,13 @@ describe("Node library memory leases", { skip: !existsSync(fixture) && "native f
           if (${explicitClose}) {
             lib.close();
             assert.equal(lib.loaded, false);
-            assert.throws(() => fn(null), /Library is closed/);
-            await assert.rejects(fn.callAsync(null), /Library is closed/);
+            assert.throws(() => (kind === "record" ? fn.call(null) : fn(null)), /Library is closed/);
+            await assert.rejects(async () => fn.callAsync(null), /Library is closed/);
             assert.throws(() => lib.symbol("fixture_global_value"), /Library is not loaded/);
             assert.throws(() => c.c_int32.in_dll(lib, "fixture_global_value"), /Library is not loaded/);
             lib.close();
           }
-          return { value, oldOwner, library: new WeakRef(lib._lib) };
+          return { value, oldOwner, library: new WeakRef(lib) };
         }
         try {
           // Probe the OS directly so a Library.close() leak cannot disable its own checks.
@@ -160,7 +165,7 @@ describe("Node library memory leases", { skip: !existsSync(fixture) && "native f
       import * as c from "node-ctypes";
       function open() {
         const lib = new c.CDLL(${JSON.stringify(fixture)});
-        return { addr: lib.symbol("fixture_busy_wait_us"), libRef: new WeakRef(lib._lib) };
+        return { addr: lib.symbol("fixture_busy_wait_us"), libRef: new WeakRef(lib) };
       }
       const { addr, libRef } = open();
       for (let i = 0; i < 15; i++) {

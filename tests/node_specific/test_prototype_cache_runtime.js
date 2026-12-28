@@ -66,7 +66,7 @@ describe("prototype signature interning", function () {
       const callback = c.CFUNCTYPE(c.c_int32, c.c_int32)((value) => value + 1);
       return {
         owner: c.cast(c.cast(callback, c.c_void_p), c.CFUNCTYPE(c.c_int32, c.c_int32)),
-        references: [new WeakRef(callback), new WeakRef(callback._callback), new WeakRef(callback._objects)],
+        references: [new WeakRef(callback)],
       };
     }
     const state = escape();
@@ -137,7 +137,7 @@ describe("interned prototype bindings", { skip: !existsSync(fixture) && `${fixtu
       source.restype = c.c_int32;
       return {
         caller: c.cast(source, c.CFUNCTYPE(c.c_int32, c.c_int32)),
-        references: [new WeakRef(source), new WeakRef(library._lib)],
+        references: [new WeakRef(source)],
       };
     }
     const state = escape();

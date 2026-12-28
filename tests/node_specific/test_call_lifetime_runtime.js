@@ -112,7 +112,7 @@ describe("threadSafeCallback called concurrently by native threads", function ()
       return value * 10;
     });
     const errors = [];
-    cb._callback.setErrorHandler((message) => errors.push(message));
+    cb.setErrorHandler((message) => errors.push(message));
     try {
       assert.deepStrictEqual(await runner.run(cb, [1, 2, 3, 4]), [10, 20, 0, 40]);
       assert.deepStrictEqual(errors, ["expected callback error"]);
@@ -125,26 +125,34 @@ describe("threadSafeCallback called concurrently by native threads", function ()
 
 describe("library lifetime", function () {
   it("a function keeps its library loaded", async function () {
-    let lib = new CDLL(LIBC);
-    const library = new WeakRef(lib._lib);
-    const abs = lib.func("abs", c_int32, [c_int32]);
-    let unused = new CDLL(LIBC);
-    const unusedLibrary = new WeakRef(unused._lib);
-    lib = null;
+    let raw = ctypes.load(LIBC);
+    const library = new WeakRef(raw);
+    const rawAbs = raw.func("abs", ctypes.CType.INT32, [ctypes.CType.INT32]);
+    let cdll = new CDLL(LIBC);
+    const abs = cdll.func("abs", c_int32, [c_int32]);
+    let unused = ctypes.load(LIBC);
+    const unusedLibrary = new WeakRef(unused);
+    raw = null;
+    cdll = null;
     unused = null;
     await collectGarbage();
     assert.strictEqual(unusedLibrary.deref(), undefined, "a library without functions is collected");
     assert.ok(library.deref(), "the library of a live function is not collected");
+    assert.strictEqual(rawAbs.call(-3), 3);
     assert.strictEqual(abs(-3), 3);
   });
 
   it("CFUNCTYPE([name, library]) keeps the library loaded", async function () {
+    let raw = ctypes.load(LIBC);
+    const library = new WeakRef(raw);
+    const rawAbs = CFUNCTYPE(c_int32, c_int32)(["abs", raw]);
     let lib = new CDLL(LIBC);
-    const library = new WeakRef(lib._lib);
     const abs = CFUNCTYPE(c_int32, c_int32)(["abs", lib]);
+    raw = null;
     lib = null;
     await collectGarbage();
     assert.ok(library.deref());
+    assert.strictEqual(rawAbs(-4), 4);
     assert.strictEqual(abs(-4), 4);
   });
 
@@ -261,20 +269,24 @@ describe("reentrant calls", function () {
   });
 
   it("a reentrant call from an InferVariadic getter does not overwrite SimpleCall string buffers", { skip: !existsSync(FIXTURE) && "native fixture not built" }, function () {
-    using lib = new CDLL(FIXTURE);
-    // Declare only the first argument so the second goes through SimpleCall's InferVariadic path.
-    // The callee must be variadic: on Apple ARM64 extras after a declared prefix go on the stack.
-    const fn = lib._lib.func("fixture_first_char_variadic", ctypes.CType.INT32, [ctypes.CType.STRING]);
-    let innerResult = -1;
-    class ReenteringPtr extends c_void_p {
-      get value() {
-        innerResult = fn.call("inner", null);
-        return null;
+    const rawLib = ctypes.load(FIXTURE);
+    try {
+      // Declare only the first argument so the second goes through SimpleCall's InferVariadic path.
+      // The callee must be variadic: on Apple ARM64 extras after a declared prefix go on the stack.
+      const fn = rawLib.func("fixture_first_char_variadic", ctypes.CType.INT32, [ctypes.CType.STRING]);
+      let innerResult = -1;
+      class ReenteringPtr extends c_void_p {
+        get value() {
+          innerResult = fn.call("inner", null);
+          return null;
+        }
       }
+      const outerResult = fn.call("outer", new ReenteringPtr());
+      assert.strictEqual(innerResult, "i".charCodeAt(0));
+      assert.strictEqual(outerResult, "o".charCodeAt(0));
+    } finally {
+      rawLib.close();
     }
-    const outerResult = fn.call("outer", new ReenteringPtr());
-    assert.strictEqual(innerResult, "i".charCodeAt(0));
-    assert.strictEqual(outerResult, "o".charCodeAt(0));
   });
 });
 
@@ -493,7 +505,7 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
           c_int32,
           [],
         );
-        cb._callback.setErrorHandler((message) => errors.push(message));
+        cb.setErrorHandler((message) => errors.push(message));
         try {
           assert.strictEqual(mode === "async" ? await fn.callAsync(0, cb.pointer) : fn(0, cb.pointer), 67);
           assert.deepStrictEqual(errors, []);
@@ -511,10 +523,10 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
   }
 
   it("prevents close() while native getters materialize async arguments", async function () {
-    const isolated = new CDLL(FIXTURE);
+    const isolated = ctypes.load(FIXTURE);
     const type = new ctypes.StructType();
     type.addField("value", ctypes.CType.POINTER);
-    const fn = isolated._lib.func("fixture_pointer_value", ctypes.CType.SIZE_T, [type]);
+    const fn = isolated.func("fixture_pointer_value", ctypes.CType.SIZE_T, [type]);
     const owner = Buffer.alloc(32);
     try {
       const result = await fn.callAsync({
@@ -574,14 +586,15 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
           const converted = lib.func("fixture_address", c.c_size_t, [Converted]);
           const convertedPromise = converted.callAsync(0);
           cases.push({ name: "from_param result", weak: convertedWeak, promise: convertedPromise });
-          const numeric = lib._lib.func("fixture_echo_size_t", c.CType.SIZE_T, [c.CType.SIZE_T]);
+          const rawLib = c.load(${JSON.stringify(FIXTURE)});
+          const numeric = rawLib.func("fixture_echo_size_t", c.CType.SIZE_T, [c.CType.SIZE_T]);
           function queueNumeric(kind) {
             const owner = kind === "Buffer" ? Buffer.alloc(4096) : new ArrayBuffer(4096);
             cases.push({ name: kind + " as integer address", weak: new WeakRef(owner), promise: numeric.callAsync(owner) });
           }
           queueNumeric("Buffer");
           queueNumeric("ArrayBuffer");
-          const inferred = lib._lib.func("fixture_echo_size_t", c.CType.SIZE_T, []);
+          const inferred = rawLib.func("fixture_echo_size_t", c.CType.SIZE_T, []);
           function queueInferred() {
             const owner = Buffer.alloc(4096);
             const value = new c.c_size_t(c.addressof(owner));
@@ -591,7 +604,7 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
           queueInferred();
           const PointerValue = new c.StructType();
           PointerValue.addField("value", c.CType.POINTER);
-          const byValue = lib._lib.func("fixture_pointer_value", c.CType.SIZE_T, [PointerValue]);
+          const byValue = rawLib.func("fixture_pointer_value", c.CType.SIZE_T, [PointerValue]);
           function queueStruct() {
             const owner = Buffer.alloc(4096);
             cases.push({ name: "native object by value", weak: new WeakRef(owner), promise: byValue.callAsync({ value: owner }) });
@@ -610,7 +623,7 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
           cases.push({ name: "materialized struct buffer", weak: bufferWeak, promise: bufferPromise });
           const PointerArray = new c.StructType();
           PointerArray.addField("values", new c.ArrayType(c.CType.POINTER, 1));
-          const arrayValue = lib._lib.func("fixture_pointer_array_value", c.CType.SIZE_T, [PointerArray]);
+          const arrayValue = rawLib.func("fixture_pointer_array_value", c.CType.SIZE_T, [PointerArray]);
           let elementWeak;
           const elements = [];
           Object.defineProperty(elements, "0", { get() {
@@ -636,7 +649,7 @@ describe("converted argument ownership", { skip: !existsSync(FIXTURE) && "native
           checked.errcheck = null;
           for (let i = 0; i < 10; i++) { await new Promise(setImmediate); globalThis.gc(); }
           for (const item of cases) assert.equal(item.weak.deref(), undefined, item.name + " leaked after completion");
-          lib.close(); system.close();
+          rawLib.close(); lib.close(); system.close();
         `;
     const child = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], {
       cwd: import.meta.dirname,

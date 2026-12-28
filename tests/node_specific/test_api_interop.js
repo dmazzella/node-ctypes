@@ -86,7 +86,7 @@ describe("Node binding, buffer and function-pointer interoperability", { skip: !
     const invalid = c.callback(() => () => 1, c.c_void_p, []);
     try {
       assert.equal(c.CFUNCTYPE(c.c_void_p)(invalid.pointer)(), null);
-      assert.match(invalid._callback.getLastError(), /cannot be converted to pointer/);
+      assert.match(invalid.getLastError(), /cannot be converted to pointer/);
     } finally {
       invalid.release();
     }

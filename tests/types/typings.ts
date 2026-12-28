@@ -208,7 +208,7 @@ contextCallback.setNativeError(4);
 threadSafeCallback(() => 0, c_int32, [], { nativeContext: { suspend: 1n, resume: 2n } });
 // @ts-expect-error invalid calling convention.
 threadSafeCallback(() => 0, c_int32, [], { abi: "invalid" });
-check(expectType<bigint>()(pointerThreadCallback._callback.getPointer()));
+check(expectType<bigint>()(pointerThreadCallback.pointer));
 pointerThreadCallback.release();
 const callbackFactory = CFUNCTYPE(c_int32, POINTER(c_int32));
 const factoryCallback = callbackFactory((value) => (value === null ? 0 : value[0]));

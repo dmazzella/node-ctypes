@@ -140,12 +140,12 @@ describe("Native callback ABI", { skip: !existsSync(fixture) && "native fixture 
           for (const result of await results("u64")) assert.equal(result, u64, `u64 ${value}`);
           for (const result of await results("i32")) assert.equal(result, i32, `i32 ${value}`);
         }
-        for (const callback of Object.values(integer)) assert.equal(callback._callback.getLastError(), null);
+        for (const callback of Object.values(integer)) assert.equal(callback.getLastError(), null);
         for (const value of [NaN, Infinity, -Infinity]) {
           next = value;
           for (const name of ["i64", "u64", "i32"]) {
             for (const result of await results(name)) assert.equal(result, name === "i32" ? 0 : 0n, `${name} ${value}`);
-            assert.match(integer[name]._callback.getLastError(), /cannot be interpreted as an integer/);
+            assert.match(integer[name].getLastError(), /cannot be interpreted as an integer/);
           }
         }
       });
@@ -640,11 +640,11 @@ describe("Native callback ABI", { skip: !existsSync(fixture) && "native fixture 
       );
       const fn = lib.func("fixture_callback_i8", c.c_int8, [c.c_void_p, c.c_int8]);
       const errors = [];
-      callback._callback.setErrorHandler((message) => errors.push(message));
+      callback.setErrorHandler((message) => errors.push(message));
       const expected = mode === "ordinary" ? "Unknown error in callback" : mode === "worker" ? "Unknown error in thread-safe callback (external thread)" : "Unknown error in thread-safe callback";
       try {
         assert.equal(mode === "worker" ? await fn.callAsync(callback, 7) : fn(callback, 7), 0);
-        assert.equal(callback._callback.getLastError(), expected);
+        assert.equal(callback.getLastError(), expected);
         assert.deepEqual(errors, [expected]);
       } finally {
         callback.release();
@@ -655,10 +655,10 @@ describe("Native callback ABI", { skip: !existsSync(fixture) && "native fixture 
       const make = mode === "ordinary" ? c.callback : c.threadSafeCallback;
       const callback = make(() => function invalidCallbackResult() {}, c.c_uint16, [c.c_uint16]);
       const fn = lib.func("fixture_callback_u16", c.c_uint16, [c.c_void_p, c.c_uint16]);
-      callback._callback.setErrorHandler(() => {});
+      callback.setErrorHandler(() => {});
       try {
         assert.equal(mode === "worker" ? await fn.callAsync(callback, 65535) : fn(callback, 65535), 0);
-        assert.match(callback._callback.getLastError(), /function.*cannot be interpreted/);
+        assert.match(callback.getLastError(), /function.*cannot be interpreted/);
       } finally {
         callback.release();
       }
@@ -672,12 +672,20 @@ describe("Native callback ABI", { skip: !existsSync(fixture) && "native fixture 
   });
 
   it("repeated release remains idempotent for both callback resource owners", () => {
-    for (const make of [c.callback, c.threadSafeCallback]) {
+    for (const [make, Raw] of [
+      [c.callback, c.Callback],
+      [c.threadSafeCallback, c.ThreadSafeCallback],
+    ]) {
       const callback = make((value) => value, c.c_int32, [c.c_int32]);
-      assert.equal(callback._callback.getPointer(), callback.pointer);
+      assert.equal(typeof callback.pointer, "bigint");
       callback.release();
       callback.release();
-      assert.throws(() => callback._callback.getPointer(), /has been released/);
+      assert.throws(() => callback.pointer, /has been released/);
+      const raw = new Raw((value) => value, c.CType.INT32, [c.CType.INT32]);
+      assert.equal(raw.getPointer(), raw.pointer);
+      raw.release();
+      raw.release();
+      assert.throws(() => raw.getPointer(), /has been released/);
     }
   });
 

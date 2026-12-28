@@ -21,14 +21,19 @@ async function collect() {
 
 describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixture) && "native fixture not built" }, function () {
   let lib;
+  let rawLib;
   before(() => {
     lib = new c.CDLL(fixture);
+    rawLib = c.load(fixture);
   });
-  after(() => lib.close());
+  after(() => {
+    rawLib.close();
+    lib.close();
+  });
 
   function bind(library, kind, restype = c.c_int32, argtypes = [c.c_char_p, c.c_void_p], symbol = "fixture_first_char_after") {
     if (kind === "raw")
-      return library._lib.func(
+      return (library instanceof c.Library ? library : rawLib).func(
         symbol,
         restype._type,
         argtypes.map((type) => type._type),
@@ -226,7 +231,7 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
 
     it(`${kind}: an abandoned self-referencing hook does not retain the function or library`, async function () {
       function abandon() {
-        const library = new c.CDLL(fixture);
+        const library = kind === "raw" ? c.load(fixture) : new c.CDLL(fixture);
         const fn = bind(library, kind);
         const check = (result) => {
           assert.ok(fn);
@@ -235,7 +240,7 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
         };
         setCheck(fn, kind, check);
         assert.equal(invoke(fn, kind, "A", null), 65);
-        return [new WeakRef(fn), new WeakRef(fn._ffi ?? fn), new WeakRef(library._lib), new WeakRef(check)];
+        return [new WeakRef(fn), new WeakRef(fn._ffi ?? fn), new WeakRef(library), new WeakRef(check)];
       }
       const references = abandon();
       await collect();
@@ -417,7 +422,7 @@ describe("errcheck ownership and per-call snapshots", { skip: !existsSync(fixtur
   });
 
   it("a raw slow-path fallback uses the entry snapshot even when an inferred value changes it", function () {
-    const fn = lib._lib.func("fixture_first_char_after", c.CType.INT32, []);
+    const fn = rawLib.func("fixture_first_char_after", c.CType.INT32, []);
     class Text extends c.c_char_p {
       get value() {
         fn.setErrcheck(() => 202);

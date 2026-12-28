@@ -1078,7 +1078,7 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
         // callAsync runs the C function on a worker thread, which calls cb there.
         assert.strictEqual(await first.callAsync("xyz", cb), "x".charCodeAt(0));
         assert.strictEqual(called, false);
-        assert.match(cb._callback.getLastError(), /thread other than the one that created it/);
+        assert.match(cb.getLastError(), /thread other than the one that created it/);
         assert.strictEqual(first("abc", cb), "a".charCodeAt(0));
         assert.strictEqual(called, true);
       } finally {
@@ -1446,7 +1446,7 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
             expectedCloseErr,
           );
           if (process.env.NODE_CTYPES_NO_EXTERNAL_BUFFERS !== "1") {
-            assert.strictEqual(tempLib._lib.loaded, true);
+            assert.strictEqual(tempLib.loaded, true);
             assert.strictEqual(tempSum({ x: 10, y: 20 }), 30);
           }
         }

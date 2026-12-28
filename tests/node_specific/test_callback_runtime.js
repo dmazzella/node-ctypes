@@ -141,11 +141,10 @@ describe("Callbacks", function () {
       const callback = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32)((value) => value * 2);
       try {
         assert.strictEqual(typeof callback, "function");
-        assert.strictEqual(callback.pointer, callback._callback.pointer);
         assert.strictEqual(callback.pointer, callback.address);
         assert.strictEqual(callback._as_parameter_, callback.pointer);
         assert.strictEqual(callback._objects, callback._ffi._objects);
-        assert.deepStrictEqual(Object.keys(callback), ["pointer", "release", "_callback"]);
+        assert.deepStrictEqual(Object.keys(callback), ["pointer", "release"]);
         const input = new ctypes.c_int32(7);
         callback.errcheck = (result, invoked, args) => {
           assert.strictEqual(invoked, callback);
@@ -527,7 +526,7 @@ describe("Callbacks", function () {
       try {
         strictEqual(invoke(cb), 34n);
         strictEqual(invoke(cb), 34n);
-        strictEqual(cb._callback.getLastError(), null);
+        strictEqual(cb.getLastError(), null);
       } finally {
         cb.release();
       }
@@ -568,7 +567,7 @@ describe("Callbacks", function () {
       );
       try {
         strictEqual(invokePoint(offsetCb, 7, 0x44332211), 7 + 0x99);
-        strictEqual(offsetCb._callback.getLastError(), null);
+        strictEqual(offsetCb.getLastError(), null);
       } finally {
         offsetCb.release();
       }
@@ -649,9 +648,9 @@ describe("Callbacks", function () {
       );
       try {
         strictEqual(invoke33(scalarCbA), 1n);
-        strictEqual(scalarCbA._callback.getLastError(), null);
+        strictEqual(scalarCbA.getLastError(), null);
         strictEqual(invoke33(scalarCbB), 2n);
-        strictEqual(scalarCbB._callback.getLastError(), null);
+        strictEqual(scalarCbB.getLastError(), null);
       } finally {
         scalarCbA.release();
         scalarCbB.release();
@@ -687,11 +686,11 @@ describe("Callbacks", function () {
       const i32ReturnValues = [1.5, Number.NaN, Number.POSITIVE_INFINITY, -0.0, -2147483648, 2147483648];
       let idx = 0;
       const i32Cb = ctypes.callback(() => i32ReturnValues[idx++], ctypes.c_int32, []);
-      i32Cb._callback.setErrorHandler((msg) => errors.push(msg));
+      i32Cb.setErrorHandler((msg) => errors.push(msg));
       const u32ReturnValues = [1.5, -1, 0, 0xffffffff];
       let uIdx = 0;
       const u32Cb = ctypes.callback(() => u32ReturnValues[uIdx++], ctypes.c_uint32, []);
-      u32Cb._callback.setErrorHandler((msg) => errors.push(msg));
+      u32Cb.setErrorHandler((msg) => errors.push(msg));
       try {
         const callI32 = ctypes.CFUNCTYPE(ctypes.c_int32)(i32Cb.pointer);
         const callU32 = ctypes.CFUNCTYPE(ctypes.c_uint32)(u32Cb.pointer);
@@ -823,7 +822,8 @@ describe("Callback error reporting", function () {
       [ctypes.c_int32],
     );
     try {
-      assert.deepStrictEqual(Object.keys(cb), ["pointer", "release", "_callback"]);
+      assert.deepStrictEqual(Object.keys(cb), ["pointer", "release"]);
+      strictEqual("_callback" in cb, false);
       strictEqual(cb.getLastError(), null);
       const errors = [];
       cb.setErrorHandler((message) => errors.push(message));

@@ -96,14 +96,20 @@ describe("callback release while in use", function () {
     const threadSafe = c.threadSafeCallback(() => 0, c.c_int, []);
     assert.equal(typeof threadSafe.pointer, "bigint");
     threadSafe.release();
+    const rawSync = new c.Callback(() => 0, c.CType.INT32, []);
+    const rawThreadSafe = new c.ThreadSafeCallback(() => 0, c.CType.INT32, []);
+    rawSync.release();
+    rawThreadSafe.release();
     assert.throws(() => sync.pointer, { message: "Callback has been released" });
-    assert.throws(() => sync._callback.pointer, { message: "Callback has been released" });
+    assert.throws(() => rawSync.pointer, { message: "Callback has been released" });
     assert.throws(() => sync._as_parameter_, { message: "Callback has been released" });
     assert.throws(() => threadSafe.pointer, { message: "ThreadSafeCallback has been released" });
-    assert.throws(() => threadSafe._callback.pointer, { message: "ThreadSafeCallback has been released" });
+    assert.throws(() => rawThreadSafe.pointer, { message: "ThreadSafeCallback has been released" });
     // A second release() is a no-op.
     sync.release();
     threadSafe.release();
+    rawSync.release();
+    rawThreadSafe.release();
   });
 
   it("passing a released wrapper as an argument throws", async function () {

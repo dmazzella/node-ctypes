@@ -5,6 +5,58 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.20.2] - 2026-12-28
+
+Single-call `ScalarFastBox.fixed_data` unboxing for unexposed owned
+`SimpleCData` instances, encapsulation of internal `CallbackWrapper` /
+`ThreadSafeCallbackWrapper` (`#callback`) and `CDLL` (`Symbol`) handles, and
+orphan internal export pruning with AST module-boundary guardrails.
+
+### Performance
+
+- **Unexposed `SimpleCData` `ScalarFastBox.fixed_data` fast path**
+  ([`lib/cdata/scalars/SimpleCData.js`](./lib/cdata/scalars/SimpleCData.js),
+  [`lib/cdata/scalars/scalar-protocol.js`](./lib/cdata/scalars/scalar-protocol.js),
+  [`lib/cdata/scalars/primitives.js`](./lib/cdata/scalars/primitives.js),
+  [`lib/platform/win-types.js`](./lib/platform/win-types.js),
+  [`lib/bootstrap.js`](./lib/bootstrap.js)):
+  bind built-in owned `SimpleCData` instances (`new T(...)` and
+  `T.from_buffer_copy(...)`, sealed uniformly via shared `sealScalarClass`
+  including `VARIANT_BOOL` and `HRESULT`) to `ScalarFastBox.fixed_data` while
+  private `#buffer` has never been exposed (`!#bufferExposed`), cutting native
+  unboxing from 3 Node-API calls to a single `napi_unwrap` and lazily
+  transitioning to `view_ref` via `rebindScalarFastBox` on first `_buffer`
+  exposure or `resize()` (**−14%** on boxed `SimpleCData` and `inferred mixed`
+  calls on native ARM64, with zero C++ changes).
+
+### Changed
+
+- **Internal handle encapsulation on callback wrappers and `CDLL` instances**
+  ([`lib/call/callback/callback.js`](./lib/call/callback/callback.js),
+  [`lib/call/library.js`](./lib/call/library.js),
+  [`lib/call/funcptr.js`](./lib/call/funcptr.js),
+  [`lib/memory/ownership.js`](./lib/memory/ownership.js),
+  [`lib/protocol/brands.js`](./lib/protocol/brands.js),
+  [`lib/protocol/type-names.js`](./lib/protocol/type-names.js),
+  [`lib/call/paramflags.js`](./lib/call/paramflags.js),
+  [`lib/call/arguments/pointer.js`](./lib/call/arguments/pointer.js),
+  [`lib/index.d.ts`](./lib/index.d.ts)):
+  move `CallbackWrapper` / `ThreadSafeCallbackWrapper` native handles into
+  private `#callback` (removing `._callback` from wrappers and TypeScript
+  declarations, using `callbackPointer in value` probes so type checks on
+  released callbacks never fire the retired getter) and move `CDLL` internal
+  state (`_lib`, `_cache`, `_use_last_error`, `_use_errno`) behind Symbols so
+  `Object.keys(cdll)` is `[]` and exported C symbols with those names are no
+  longer shadowed.
+- **Orphaned internal export removal and AST module-boundary guardrails**
+  ([`lib/`](./lib/), [`tests/check_modules.mjs`](./tests/check_modules.mjs),
+  [`tests/node_specific/`](./tests/node_specific/), [`FLOWS.md`](./FLOWS.md)):
+  remove 17 unused internal module exports/re-exports across 11 `lib/` modules,
+  migrate `tests/node_specific/` off `._callback` and `._lib` to public APIs,
+  and extend `check_modules.mjs` to reject orphaned internal `lib/` exports,
+  forbidden internal `lib/` submodule imports/URLs in `tests/`, and out-of-scope
+  `#private` identifiers at AST check time.
+
 ## [2.20.1] - 2026-12-27
 
 Direct `[callbackPointer]` JS `c_void_p` fast binders, `ScopelessCallbacks`
@@ -4199,7 +4251,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.20.1...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.20.2...HEAD
+[2.20.2]: https://github.com/dmazzella/node-ctypes/compare/v2.20.1...v2.20.2
 [2.20.1]: https://github.com/dmazzella/node-ctypes/compare/v2.20.0...v2.20.1
 [2.20.0]: https://github.com/dmazzella/node-ctypes/compare/v2.19.0...v2.20.0
 [2.19.0]: https://github.com/dmazzella/node-ctypes/compare/v2.18.4...v2.19.0
