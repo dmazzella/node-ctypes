@@ -460,6 +460,368 @@ std::unique_ptr<FFIFunction::NumericGroup> FFIFunction::MakeNumericGroup(Napi::E
   return group;
 }
 
+void FFIFunction::PreparePrebakedNumericCall(NumericCall& nc) {
+  static constexpr auto copy_done = +[](const PrebakedCopyOp*) noexcept {};
+  static constexpr auto store_fp4 = [](uint8_t* dst, const uint8_t* src) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, src, 4);
+    alignas(16) const uint64_t q[2] = {v, 0};
+    std::memcpy(dst, q, 16);
+  };
+  static constexpr auto store_fp8 = [](uint8_t* dst, const uint8_t* src) noexcept {
+    uint64_t v = 0;
+    std::memcpy(&v, src, 8);
+    alignas(16) const uint64_t q[2] = {v, 0};
+    std::memcpy(dst, q, 16);
+  };
+  static constexpr auto copy_1 = +[](const PrebakedCopyOp* op) noexcept {
+    std::memcpy(op->dst, op->src, 1);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_2 = +[](const PrebakedCopyOp* op) noexcept {
+    std::memcpy(op->dst, op->src, 2);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_4 = +[](const PrebakedCopyOp* op) noexcept {
+    std::memcpy(op->dst, op->src, 4);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_8 = +[](const PrebakedCopyOp* op) noexcept {
+    std::memcpy(op->dst, op->src, 8);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_12 = +[](const PrebakedCopyOp* op) noexcept {
+    const uint8_t* const s = op->src;
+    uint8_t* const d = op->dst;
+    std::memcpy(d, s, 12);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_16 = +[](const PrebakedCopyOp* op) noexcept {
+    std::memcpy(op->dst, op->src, 16);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_24 = +[](const PrebakedCopyOp* op) noexcept {
+    const uint8_t* const s = op->src;
+    uint8_t* const d = op->dst;
+    std::memcpy(d, s, 24);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_32 = +[](const PrebakedCopyOp* op) noexcept {
+    const uint8_t* const s = op->src;
+    uint8_t* const d = op->dst;
+    std::memcpy(d, s, 32);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_n = +[](const PrebakedCopyOp* op) noexcept {
+    std::memcpy(op->dst, op->src, op->size);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_fp4 = +[](const PrebakedCopyOp* op) noexcept {
+    store_fp4(op->dst, op->src);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_fp8 = +[](const PrebakedCopyOp* op) noexcept {
+    store_fp8(op->dst, op->src);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_hfa_f2 = +[](const PrebakedCopyOp* op) noexcept {
+    const uint8_t* const s = op->src;
+    uint8_t* const d = op->dst;
+    uint32_t v0 = 0, v1 = 0;
+    std::memcpy(&v0, s, 4);
+    std::memcpy(&v1, s + 4, 4);
+    alignas(16) const uint64_t q0[2] = {v0, 0};
+    alignas(16) const uint64_t q1[2] = {v1, 0};
+    std::memcpy(d, q0, 16);
+    std::memcpy(d + 16, q1, 16);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_hfa_f3 = +[](const PrebakedCopyOp* op) noexcept {
+    const uint8_t* const s = op->src;
+    uint8_t* const d = op->dst;
+    uint32_t v0 = 0, v1 = 0, v2 = 0;
+    std::memcpy(&v0, s, 4);
+    std::memcpy(&v1, s + 4, 4);
+    std::memcpy(&v2, s + 8, 4);
+    alignas(16) const uint64_t q0[2] = {v0, 0};
+    alignas(16) const uint64_t q1[2] = {v1, 0};
+    alignas(16) const uint64_t q2[2] = {v2, 0};
+    std::memcpy(d, q0, 16);
+    std::memcpy(d + 16, q1, 16);
+    std::memcpy(d + 32, q2, 16);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_hfa_f4 = +[](const PrebakedCopyOp* op) noexcept {
+    const uint8_t* const s = op->src;
+    uint8_t* const d = op->dst;
+    uint32_t v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+    std::memcpy(&v0, s, 4);
+    std::memcpy(&v1, s + 4, 4);
+    std::memcpy(&v2, s + 8, 4);
+    std::memcpy(&v3, s + 12, 4);
+    alignas(16) const uint64_t q0[2] = {v0, 0};
+    alignas(16) const uint64_t q1[2] = {v1, 0};
+    alignas(16) const uint64_t q2[2] = {v2, 0};
+    alignas(16) const uint64_t q3[2] = {v3, 0};
+    std::memcpy(d, q0, 16);
+    std::memcpy(d + 16, q1, 16);
+    std::memcpy(d + 32, q2, 16);
+    std::memcpy(d + 48, q3, 16);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_hfa_d2 = +[](const PrebakedCopyOp* op) noexcept {
+    const uint8_t* const s = op->src;
+    uint8_t* const d = op->dst;
+    uint64_t v0 = 0, v1 = 0;
+    std::memcpy(&v0, s, 8);
+    std::memcpy(&v1, s + 8, 8);
+    alignas(16) const uint64_t q0[2] = {v0, 0};
+    alignas(16) const uint64_t q1[2] = {v1, 0};
+    std::memcpy(d, q0, 16);
+    std::memcpy(d + 16, q1, 16);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_hfa_d3 = +[](const PrebakedCopyOp* op) noexcept {
+    const uint8_t* const s = op->src;
+    uint8_t* const d = op->dst;
+    uint64_t v0 = 0, v1 = 0, v2 = 0;
+    std::memcpy(&v0, s, 8);
+    std::memcpy(&v1, s + 8, 8);
+    std::memcpy(&v2, s + 16, 8);
+    alignas(16) const uint64_t q0[2] = {v0, 0};
+    alignas(16) const uint64_t q1[2] = {v1, 0};
+    alignas(16) const uint64_t q2[2] = {v2, 0};
+    std::memcpy(d, q0, 16);
+    std::memcpy(d + 16, q1, 16);
+    std::memcpy(d + 32, q2, 16);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_hfa_d4 = +[](const PrebakedCopyOp* op) noexcept {
+    const uint8_t* const s = op->src;
+    uint8_t* const d = op->dst;
+    uint64_t v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+    std::memcpy(&v0, s, 8);
+    std::memcpy(&v1, s + 8, 8);
+    std::memcpy(&v2, s + 16, 8);
+    std::memcpy(&v3, s + 24, 8);
+    alignas(16) const uint64_t q0[2] = {v0, 0};
+    alignas(16) const uint64_t q1[2] = {v1, 0};
+    alignas(16) const uint64_t q2[2] = {v2, 0};
+    alignas(16) const uint64_t q3[2] = {v3, 0};
+    std::memcpy(d, q0, 16);
+    std::memcpy(d + 16, q1, 16);
+    std::memcpy(d + 32, q2, 16);
+    std::memcpy(d + 48, q3, 16);
+    (op + 1)->fn(op + 1);
+  };
+
+  if (native_plan_.plan.fixed != nullptr) {
+    return;
+  }
+  const aotffi::CallSignature& sig = native_plan_.plan.signature;
+  if (!sig.IsHostExecutable() || (sig.frame_flags & aotffi::kFlagRetX87) != 0 || sig.args.size() != arg_types_.size()) {
+    return;
+  }
+
+  nc.frame = aotffi::CallFrame{};
+  nc.frame.stack_align = sig.stack_align;
+  nc.frame.flags = sig.frame_flags;
+  nc.frame.sse_count = sig.sse_count;
+  if (sig.ret.kind == aotffi::ReturnKind::kSretGp0) {
+    nc.frame.gp[0] = reinterpret_cast<uint64_t>(nc.return_ptr);
+  } else if (sig.ret.kind == aotffi::ReturnKind::kSretX8) {
+    nc.frame.indirect_ret = reinterpret_cast<uint64_t>(nc.return_ptr);
+  }
+
+  const aotffi::CallScratchRequirement req = aotffi::GetCallScratchRequirement(sig, nc.return_ptr);
+  uint8_t* stack_buf = nullptr;
+  void* indirect_cursor = nullptr;
+  size_t indirect_rem = sig.indirect_copy_bytes;
+  if (req.bytes > 0) {
+    nc.scratch_storage.assign(req.bytes + req.alignment, uint8_t{0});
+    void* p = nc.scratch_storage.data();
+    size_t space = nc.scratch_storage.size();
+    auto* const aligned_base = static_cast<uint8_t*>(std::align(req.alignment, req.bytes, p, space));
+    if (aligned_base == nullptr) {
+      nc.scratch_storage.clear();
+      return;
+    }
+    if (sig.stack_size > 0) {
+      stack_buf = aligned_base;
+      nc.frame.stack_data = stack_buf;
+      nc.frame.stack_size = sig.stack_size;
+    }
+    indirect_cursor = aligned_base + sig.stack_size;
+  }
+
+  const auto select_copy_fn = [](size_t size) noexcept -> PrebakedCopyOp::Fn {
+    switch (size) {
+      case 1:
+        return copy_1;
+      case 2:
+        return copy_2;
+      case 4:
+        return copy_4;
+      case 8:
+        return copy_8;
+      case 12:
+        return copy_12;
+      case 16:
+        return copy_16;
+      case 24:
+        return copy_24;
+      case 32:
+        return copy_32;
+      default:
+        return copy_n;
+    }
+  };
+
+  const auto select_fp_slot_fn = [&](size_t size) noexcept -> PrebakedCopyOp::Fn {
+    return size == 4 ? copy_fp4 : size == 8 ? copy_fp8 : select_copy_fn(size);
+  };
+
+  const auto add_copy = [&](const uint8_t* src, uint8_t* dst, size_t size,
+                            PrebakedCopyOp::Fn explicit_fn = nullptr) noexcept -> bool {
+    if (size == 0) {
+      return true;
+    }
+    if (nc.copy_count >= NumericCall::kMaxPrebakedCopies) {
+      return false;
+    }
+    nc.copies[nc.copy_count++] = PrebakedCopyOp{
+      .fn = explicit_fn != nullptr ? explicit_fn : select_copy_fn(size),
+      .src = src,
+      .dst = dst,
+      .size = size,
+    };
+    return true;
+  };
+
+  const auto fail = [&]() noexcept {
+    nc.copy_count = 0;
+    nc.prebaked = false;
+    nc.scratch_storage.clear();
+  };
+
+  for (size_t i = 0; i < sig.args.size(); ++i) {
+    const aotffi::ArgPlacement& op = sig.args[i];
+    const auto* const src = static_cast<const uint8_t*>(nc.arg_ptrs[i]);
+    switch (op.kind) {
+      case aotffi::ArgKind::kIgnore:
+        break;
+      case aotffi::ArgKind::kScalarGp:
+        if (!add_copy(src, reinterpret_cast<uint8_t*>(&nc.frame.gp[op.reg0]), sizeof(uint64_t))) {
+          return fail();
+        }
+        break;
+      case aotffi::ArgKind::kScalarFp:
+        if (!add_copy(src, nc.frame.fp[op.reg0], op.size, select_fp_slot_fn(op.size))) {
+          return fail();
+        }
+        if (op.dual_win64_gp != 0 &&
+            !add_copy(src, reinterpret_cast<uint8_t*>(&nc.frame.gp[op.reg0]), sizeof(uint64_t))) {
+          return fail();
+        }
+        break;
+      case aotffi::ArgKind::kStackScalarExt:
+        if (!add_copy(src, stack_buf + op.stack_offset, sizeof(uint64_t))) {
+          return fail();
+        }
+        break;
+      case aotffi::ArgKind::kStackBytes:
+        if (!add_copy(src, stack_buf + op.stack_offset, op.size)) {
+          return fail();
+        }
+        break;
+      case aotffi::ArgKind::kIndirectReg:
+      case aotffi::ArgKind::kIndirectStack: {
+        const size_t copy_align = std::max<size_t>(op.align, 16);
+        void* const aligned_dst = std::align(copy_align, op.size, indirect_cursor, indirect_rem);
+        if (aligned_dst == nullptr) {
+          return fail();
+        }
+        indirect_cursor = static_cast<uint8_t*>(aligned_dst) + op.size;
+        indirect_rem -= op.size;
+        const auto ptr_val = reinterpret_cast<uint64_t>(aligned_dst);
+        if (op.kind == aotffi::ArgKind::kIndirectReg) {
+          nc.frame.gp[op.reg0] = ptr_val;
+        } else {
+          std::memcpy(stack_buf + op.stack_offset, &ptr_val, sizeof(ptr_val));
+        }
+        if (!add_copy(src, static_cast<uint8_t*>(aligned_dst), op.size)) {
+          return fail();
+        }
+        break;
+      }
+      case aotffi::ArgKind::kSmallStructGp:
+        if (!add_copy(src, reinterpret_cast<uint8_t*>(&nc.frame.gp[op.reg0]), op.size)) {
+          return fail();
+        }
+        break;
+      case aotffi::ArgKind::kSplitGpStack:
+        if (!add_copy(src, reinterpret_cast<uint8_t*>(&nc.frame.gp[op.reg0]), sizeof(aotffi::AbiWord)) ||
+            !add_copy(src + sizeof(aotffi::AbiWord), stack_buf + op.stack_offset, op.size - sizeof(aotffi::AbiWord))) {
+          return fail();
+        }
+        break;
+      case aotffi::ArgKind::kSysvMixedReg: {
+        const size_t len0 = std::min<size_t>(op.size, 8);
+        if (op.eb0 == aotffi::EightbyteMode::kSse) {
+          if (!add_copy(src, nc.frame.fp[op.reg0], len0, select_fp_slot_fn(len0))) {
+            return fail();
+          }
+        } else if (op.eb0 == aotffi::EightbyteMode::kGp) {
+          if (!add_copy(src, reinterpret_cast<uint8_t*>(&nc.frame.gp[op.reg0]), len0)) {
+            return fail();
+          }
+        }
+        if (op.size > 8 && op.eb1 != aotffi::EightbyteMode::kNone) {
+          const size_t len1 = op.size - 8;
+          if (op.eb1 == aotffi::EightbyteMode::kSse) {
+            if (!add_copy(src + 8, nc.frame.fp[op.reg1], len1, select_fp_slot_fn(len1))) {
+              return fail();
+            }
+          } else if (op.eb1 == aotffi::EightbyteMode::kGp) {
+            if (!add_copy(src + 8, reinterpret_cast<uint8_t*>(&nc.frame.gp[op.reg1]), len1)) {
+              return fail();
+            }
+          }
+        }
+        break;
+      }
+      case aotffi::ArgKind::kHfaReg:
+        if (op.hfa_in_gp == 0 && op.hfa_elem_size == 4 && op.hfa_count >= 2 && op.hfa_count <= 4) {
+          const PrebakedCopyOp::Fn hfa_fn = op.hfa_count == 2   ? copy_hfa_f2
+                                            : op.hfa_count == 3 ? copy_hfa_f3
+                                                                : copy_hfa_f4;
+          if (!add_copy(src, nc.frame.fp[op.reg0], static_cast<size_t>(op.hfa_count) * 4, hfa_fn)) {
+            return fail();
+          }
+        } else if (op.hfa_in_gp == 0 && op.hfa_elem_size == 8 && op.hfa_count >= 2 && op.hfa_count <= 4) {
+          const PrebakedCopyOp::Fn hfa_fn = op.hfa_count == 2   ? copy_hfa_d2
+                                            : op.hfa_count == 3 ? copy_hfa_d3
+                                                                : copy_hfa_d4;
+          if (!add_copy(src, nc.frame.fp[op.reg0], static_cast<size_t>(op.hfa_count) * 8, hfa_fn)) {
+            return fail();
+          }
+        } else {
+          for (uint8_t e = 0; e < op.hfa_count; ++e) {
+            uint8_t* const dst =
+              op.hfa_in_gp != 0 ? reinterpret_cast<uint8_t*>(&nc.frame.gp[op.reg0 + e]) : nc.frame.fp[op.reg0 + e];
+            const PrebakedCopyOp::Fn fn = op.hfa_in_gp != 0 ? nullptr : select_fp_slot_fn(op.hfa_elem_size);
+            if (!add_copy(src + static_cast<size_t>(e) * op.hfa_elem_size, dst, op.hfa_elem_size, fn)) {
+              return fail();
+            }
+          }
+        }
+        break;
+    }
+  }
+  nc.copies[nc.copy_count].fn = copy_done;
+  nc.prebaked = true;
+}
+
 std::unique_ptr<FFIFunction::NumericCall> FFIFunction::PrepareNumericCallStorage(Napi::Env env,
                                                                                  bool allow_empty_return_struct,
                                                                                  Napi::ArrayBuffer& out_storage,
@@ -532,6 +894,7 @@ std::unique_ptr<FFIFunction::NumericCall> FFIFunction::PrepareNumericCallStorage
     flags |= NumericCall::kHasPendingExtras;
   }
   *nc->ctrl = flags;
+  PreparePrebakedNumericCall(*nc);
   return nc;
 }
 
@@ -592,7 +955,7 @@ Napi::Function FFIFunction::MakeNumericCall(Napi::Env env, Napi::Function raw_ca
   spec.DefineProperty(Napi::PropertyDescriptor::Value("args", args_shapes));
   spec.DefineProperty(Napi::PropertyDescriptor::Value("ret", ret_shape));
 
-  const Napi::Function invoke = napi_fast::NewFunction(env, "invoke", SelectNumericCodecInvoker(), this);
+  const Napi::Function invoke = napi_fast::NewFunction(env, "invoke", SelectNumericCodecInvoker(*nc), this);
   const Napi::Function slow_arg = Napi::Function::New<&FFIFunction::NumericCodecSlowArg>(env, "slowArg", this);
   const Napi::Function slow_field = Napi::Function::New(env, UnusualNumericField);
   const Napi::Function wrap_error = Napi::Function::New<&FFIFunction::NumericCodecWrapError>(env, "wrapError", this);
@@ -645,7 +1008,7 @@ Napi::Value FFIFunction::InitNumericCall(const Napi::CallbackInfo& info) {
   const Napi::Object self = Value();
   const napi_property_descriptor owner_prop = {"_ffiFunction", nullptr, nullptr,      nullptr,
                                                nullptr,        self,    napi_default, nullptr};
-  const Napi::Function invoke = napi_fast::NewFunction(env, "invoke", SelectNumericCodecInvoker(), this);
+  const Napi::Function invoke = napi_fast::NewFunction(env, "invoke", SelectNumericCodecInvoker(*nc), this);
   napi_fast::DefineProperties(env, invoke, std::span(&owner_prop, 1));
   const Napi::Function slow_arg = Napi::Function::New<&FFIFunction::NumericCodecSlowArg>(env, "slowArg", this);
   napi_fast::DefineProperties(env, slow_arg, std::span(&owner_prop, 1));

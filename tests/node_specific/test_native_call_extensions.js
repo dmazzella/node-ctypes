@@ -459,6 +459,81 @@ describe("native fixture", { skip: !existsSync(FIXTURE) && `${FIXTURE} not built
           hookCb.release();
         }
 
+        // Prebaked NumericCall: multi-arg sret + HFA + narrow scalars, callee in-place mutation isolation, reentrancy, and register/stack spill
+        const float3 = new StructType().addField("x", CType.FLOAT).addField("y", CType.FLOAT).addField("z", CType.FLOAT);
+        const sretMutate = raw.func("fixture_prebaked_sret_mutate", record, [record, float3, CType.FLOAT, CType.INT8, CType.UINT16]);
+        const callerRecInst = record.create({ weight: 10, position: { first: 20, second: 30 } });
+        assert.deepStrictEqual(sretMutate.call(callerRecInst._buffer, { x: 1, y: 2, z: 3 }, 0.5, -5, 60000), {
+          weight: 24.5,
+          position: { first: 15, second: 60030 },
+        });
+        // Caller's backing buffer and subsequent calls must never observe callee's -999 in-place mutation
+        assert.deepStrictEqual(record.read(callerRecInst._buffer), { weight: 10, position: { first: 20, second: 30 } });
+        assert.deepStrictEqual(sretMutate.call(callerRecInst._buffer, { x: 2, y: 0, z: 1 }, 1.5, -3, 100), {
+          weight: 16.5,
+          position: { first: 17, second: 130 },
+        });
+        let prebakedReentered = false;
+        const prebakedHook = new ctypes.Callback(
+          () => {
+            prebakedReentered = true;
+            const inner = sretMutate.call({ weight: 1, position: { first: 2, second: 3 } }, { x: 4, y: 5, z: 6 }, 2, -1, 10);
+            assert.deepStrictEqual(inner, { weight: 35, position: { first: 1, second: 13 } });
+          },
+          CType.VOID,
+          [],
+        );
+        try {
+          setHook.call(prebakedHook.pointer);
+          const outerPrebaked = sretMutate.call({ weight: 10, position: { first: 20, second: 30 } }, { x: 1, y: 2, z: 3 }, 0.5, -5, 500);
+          assert.strictEqual(prebakedReentered, true);
+          assert.deepStrictEqual(outerPrebaked, { weight: 24.5, position: { first: 15, second: 530 } });
+        } finally {
+          setHook.call(null);
+          prebakedHook.release();
+        }
+
+        const hfaSpill = raw.func("fixture_prebaked_hfa_spill", float3, [
+          CType.INT32,
+          CType.INT32,
+          CType.INT32,
+          CType.INT32,
+          CType.INT32,
+          CType.INT32,
+          CType.INT8,
+          CType.UINT16,
+          record,
+          float3,
+          float3,
+          float3,
+          CType.FLOAT,
+        ]);
+        const spilledOut = hfaSpill.call(
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          -10,
+          1000,
+          { weight: 5, position: { first: 100, second: 200 } },
+          { x: 1, y: 2, z: 3 },
+          { x: 10, y: 20, z: 30 },
+          { x: 0.5, y: 1.5, z: 2.5 },
+          4.25,
+        );
+        assert.deepStrictEqual(spilledOut, { x: 1022.5, y: 123.5, z: 239.75 });
+
+        const float3Dot = raw.func("fixture_float3_dot", CType.FLOAT, [float3, float3]);
+        const float3Nonzero = raw.func("fixture_float3_nonzero_byte", CType.BOOL, [float3]);
+        const float3Equal = raw.func("fixture_float3_equal_byte", CType.BOOL, [float3, float3]);
+        assert.strictEqual(float3Dot.call({ x: 1.5, y: -2, z: 4 }, { x: 2, y: 3.5, z: 0.5 }), -2);
+        assert.strictEqual(float3Nonzero.call({ x: 0, y: 0, z: 0 }), false);
+        assert.strictEqual(float3Nonzero.call({ x: 0, y: 0.25, z: 0 }), true);
+        assert.strictEqual(float3Equal.call({ x: 1, y: 2, z: 3 }, { x: 1, y: 2, z: 3 }), true);
+        assert.strictEqual(float3Equal.call({ x: 1, y: 2, z: 3 }, { x: 1, y: 2, z: 4 }), false);
+
         // use_errno swap-in and capture through NumericCodecInvoke
         const errBox = new StructType().addField("code", CType.INT32);
         const errnoSetStruct = raw.func("fixture_errno_struct_set", CType.VOID, [errBox], { use_errno: true });

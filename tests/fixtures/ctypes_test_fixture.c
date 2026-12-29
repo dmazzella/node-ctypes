@@ -1195,6 +1195,70 @@ FIXTURE_API double fixture_record_blend(double bias,
          scale * (right.first + 2 * right.second);
 }
 
+struct FixtureFloat3 {
+  float x;
+  float y;
+  float z;
+};
+
+FIXTURE_API float fixture_float3_dot(struct FixtureFloat3 a, struct FixtureFloat3 b) {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+FIXTURE_API uint8_t fixture_float3_nonzero_byte(struct FixtureFloat3 a) {
+  return (a.x != 0.0f || a.y != 0.0f || a.z != 0.0f) ? 2u : 0u;
+}
+
+FIXTURE_API uint8_t fixture_float3_equal_byte(struct FixtureFloat3 a, struct FixtureFloat3 b) {
+  return (a.x == b.x && a.y == b.y && a.z == b.z) ? 3u : 0u;
+}
+
+FIXTURE_API struct FixtureNumericRecord fixture_prebaked_sret_mutate(struct FixtureNumericRecord rec,
+                                                                     struct FixtureFloat3 vec,
+                                                                     float radius,
+                                                                     int8_t narrow_s,
+                                                                     uint16_t narrow_u) {
+  const float orig_weight = rec.weight;
+  const double orig_first = rec.position.first;
+  const double orig_second = rec.position.second;
+  // Mutate the callee's by-value copy in place to verify indirect scratch isolation.
+  rec.weight = -999.0f;
+  rec.position.first = -999.0;
+  rec.position.second = -999.0;
+  void (*hook)(void) = fixture_numeric_record_hook;
+  fixture_numeric_record_hook = NULL;
+  if (hook != NULL) {
+    hook();
+  }
+  struct FixtureNumericRecord out;
+  out.weight = orig_weight + vec.x + 2.0f * vec.y + 3.0f * vec.z + radius;
+  out.position.first = orig_first + (double)narrow_s;
+  out.position.second = orig_second + (double)narrow_u;
+  return out;
+}
+
+FIXTURE_API struct FixtureFloat3 fixture_prebaked_hfa_spill(int32_t g0,
+                                                            int32_t g1,
+                                                            int32_t g2,
+                                                            int32_t g3,
+                                                            int32_t g4,
+                                                            int32_t g5,
+                                                            int8_t g6,
+                                                            uint16_t g7,
+                                                            struct FixtureNumericRecord rec_spill,
+                                                            struct FixtureFloat3 hfa0,
+                                                            struct FixtureFloat3 hfa1,
+                                                            struct FixtureFloat3 hfa_spill,
+                                                            float tail_f) {
+  const float gp_sum = (float)(g0 + g1 + g2 + g3 + g4 + g5 + (int32_t)g6 + (int32_t)g7);
+  rec_spill.weight = -777.0f;
+  struct FixtureFloat3 out;
+  out.x = gp_sum + hfa0.x + hfa1.x + hfa_spill.x;
+  out.y = rec_spill.position.first + hfa0.y + hfa1.y + hfa_spill.y;
+  out.z = rec_spill.position.second + hfa0.z + hfa1.z + hfa_spill.z + tail_f;
+  return out;
+}
+
 struct FixtureNestedHFA {
   struct FixtureHFAPair pairs[2];
 };

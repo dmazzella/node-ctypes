@@ -87,6 +87,49 @@ napi_value FFIFunction::NumericCodecInvokeFixed(napi_env env, napi_callback_info
   }
 }
 
+template <typename R, bool NeedsExtract>
+napi_value FFIFunction::NumericCodecInvokePrebaked(napi_env env, napi_callback_info info) noexcept {
+  void* data = nullptr;
+  if (!napi_fast::TryGetData(env, info, data)) [[unlikely]] {
+    return napi_fast::RaiseNapiStatusError(env, napi_generic_failure);
+  }
+  auto* const self = static_cast<FFIFunction*>(data);
+  Library* const lib = self->library_;
+  if (lib != nullptr && !lib->IsLoaded()) [[unlikely]] {
+    return NumericCodecInvoke(env, info);
+  }
+  auto* const nc = self->numeric_call_.get();
+  nc->copies[0].fn(nc->copies.data());
+  RawFastCallGuard guard;
+  guard.Enter(lib, self->addon_, self->call_depth_);
+#if defined(_WIN32) && defined(_MSC_VER)
+  ForeignFault fault;
+  __try {
+    aotffi_call(&nc->frame, self->fn_ptr_);
+  } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+    if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+      _resetstkoflw();
+    }
+    guard.Leave();
+    return RaiseForeignFault(env, fault);
+  }
+#else
+  aotffi_call(&nc->frame, self->fn_ptr_);
+#endif
+  guard.Leave();
+  if constexpr (NeedsExtract) {
+    const aotffi::CallSignature& sig = self->native_plan_.plan.signature;
+    aotffi::ExtractReturnValue(sig.ret, nc->frame, nc->return_ptr, sig.abi);
+  }
+  if constexpr (std::same_as<R, StructReturn> || std::is_void_v<R>) {
+    return napi_fast::RawUndefined(env);
+  } else if constexpr (std::same_as<R, AnyScalarReturn>) {
+    return RawReturnScalar(env, self->return_type_, nc->return_ptr);
+  } else {
+    return RawArithmeticToJS<R>(env, LoadReturnValue<R>(nc->return_ptr));
+  }
+}
+
 #if (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)) && !defined(__ILP32__)
 
 template <typename Pod, typename R>
@@ -140,11 +183,12 @@ napi_value FFIFunction::NumericCodecUnaryPod(napi_env env, napi_callback_info in
     guard.Leave();
     return napi_fast::RawUndefined(env);
   } else {
-    R out{};
+    using CallR = std::conditional_t<std::same_as<R, bool>, uint8_t, R>;
+    CallR out{};
 #if defined(_WIN32) && defined(_MSC_VER)
     ForeignFault fault;
     __try {
-      out = abi::direct::CallDirectValue<R, Pod>(self->fn_ptr_, arg0);
+      out = abi::direct::CallDirectValue<CallR, Pod>(self->fn_ptr_, arg0);
     } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
       if (fault.code == EXCEPTION_STACK_OVERFLOW) {
         _resetstkoflw();
@@ -153,7 +197,7 @@ napi_value FFIFunction::NumericCodecUnaryPod(napi_env env, napi_callback_info in
       return RaiseForeignFault(env, fault);
     }
 #else
-    out = abi::direct::CallDirectValue<R, Pod>(self->fn_ptr_, arg0);
+    out = abi::direct::CallDirectValue<CallR, Pod>(self->fn_ptr_, arg0);
 #endif
     guard.Leave();
     return RawArithmeticToJS<R>(env, out);
@@ -244,7 +288,24 @@ napi_value FFIFunction::NumericCodecBinaryPod(napi_env env, napi_callback_info i
   const Pod arg1 = LoadAs<Pod>(self->numeric_fast_args_[1]);
   RawFastCallGuard guard;
   guard.Enter(lib, self->addon_, self->call_depth_);
-  if constexpr (std::same_as<R, Pod>) {
+  if constexpr (std::is_void_v<R>) {
+#if defined(_WIN32) && defined(_MSC_VER)
+    ForeignFault fault;
+    __try {
+      abi::direct::CallDirectValue<void, Pod, Pod>(self->fn_ptr_, arg0, arg1);
+    } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+      if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+        _resetstkoflw();
+      }
+      guard.Leave();
+      return RaiseForeignFault(env, fault);
+    }
+#else
+    abi::direct::CallDirectValue<void, Pod, Pod>(self->fn_ptr_, arg0, arg1);
+#endif
+    guard.Leave();
+    return napi_fast::RawUndefined(env);
+  } else if constexpr (std::same_as<R, Pod>) {
 #if defined(_WIN32) && defined(_MSC_VER)
     ForeignFault fault;
     __try {
@@ -264,11 +325,12 @@ napi_value FFIFunction::NumericCodecBinaryPod(napi_env env, napi_callback_info i
     guard.Leave();
     return napi_fast::RawUndefined(env);
   } else {
-    R out{};
+    using CallR = std::conditional_t<std::same_as<R, bool>, uint8_t, R>;
+    CallR out{};
 #if defined(_WIN32) && defined(_MSC_VER)
     ForeignFault fault;
     __try {
-      out = abi::direct::CallDirectValue<R, Pod, Pod>(self->fn_ptr_, arg0, arg1);
+      out = abi::direct::CallDirectValue<CallR, Pod, Pod>(self->fn_ptr_, arg0, arg1);
     } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
       if (fault.code == EXCEPTION_STACK_OVERFLOW) {
         _resetstkoflw();
@@ -277,7 +339,7 @@ napi_value FFIFunction::NumericCodecBinaryPod(napi_env env, napi_callback_info i
       return RaiseForeignFault(env, fault);
     }
 #else
-    out = abi::direct::CallDirectValue<R, Pod, Pod>(self->fn_ptr_, arg0, arg1);
+    out = abi::direct::CallDirectValue<CallR, Pod, Pod>(self->fn_ptr_, arg0, arg1);
 #endif
     guard.Leave();
     return RawArithmeticToJS<R>(env, out);
@@ -295,6 +357,8 @@ template <typename Factory>
       return make.template operator()<abi::direct::Bytes4>();
     case AggregateShape::kBytes8:
       return make.template operator()<abi::direct::Bytes8>();
+    case AggregateShape::kBytes12:
+      return make.template operator()<abi::direct::Bytes12>();
     case AggregateShape::kBytes16:
       return make.template operator()<abi::direct::Bytes16>();
     case AggregateShape::kBytes32:
@@ -302,6 +366,12 @@ template <typename Factory>
     case AggregateShape::kHfaF2:
       if constexpr (abi::direct::kAbi == Abi::AArch64) {
         return make.template operator()<abi::direct::HfaF2>();
+      } else {
+        return nullptr;
+      }
+    case AggregateShape::kHfaF3:
+      if constexpr (abi::direct::kAbi == Abi::AArch64) {
+        return make.template operator()<abi::direct::HfaF3>();
       } else {
         return nullptr;
       }
@@ -323,6 +393,12 @@ template <typename Factory>
       } else {
         return nullptr;
       }
+    case AggregateShape::kHfaD3:
+      if constexpr (abi::direct::kAbi == Abi::AArch64) {
+        return make.template operator()<abi::direct::HfaD3>();
+      } else {
+        return nullptr;
+      }
     case AggregateShape::kHfaD4:
       if constexpr (abi::direct::kAbi == Abi::AArch64) {
         return make.template operator()<abi::direct::HfaD4>();
@@ -341,6 +417,24 @@ template <typename Factory>
       } else {
         return nullptr;
       }
+    case AggregateShape::kSysvSse12:
+      if constexpr (abi::direct::kAbi == Abi::SysV) {
+        return make.template operator()<abi::direct::SysvSse12>();
+      } else {
+        return nullptr;
+      }
+    case AggregateShape::kSysvGS12:
+      if constexpr (abi::direct::kAbi == Abi::SysV) {
+        return make.template operator()<abi::direct::SysvGS12>();
+      } else {
+        return nullptr;
+      }
+    case AggregateShape::kSysvSG12:
+      if constexpr (abi::direct::kAbi == Abi::SysV) {
+        return make.template operator()<abi::direct::SysvSG12>();
+      } else {
+        return nullptr;
+      }
     default:
       return nullptr;
   }
@@ -350,9 +444,32 @@ template <typename Factory>
 
 #endif
 
-napi_callback FFIFunction::SelectNumericCodecInvoker() const noexcept {
-  if (!native_plan_.plan.fixed || capture_last_error_ || capture_errno_) {
+napi_callback FFIFunction::SelectNumericCodecInvoker(const NumericCall& nc) const noexcept {
+  if (capture_last_error_ || capture_errno_) {
     return &FFIFunction::NumericCodecInvoke;
+  }
+  if (!native_plan_.plan.fixed) {
+    if (!nc.prebaked) {
+      return &FFIFunction::NumericCodecInvoke;
+    }
+    const aotffi::ReturnPlacement& ret = native_plan_.plan.signature.ret;
+    if (ret.kind == aotffi::ReturnKind::kVoid || ret.IsIndirect()) {
+      return &FFIFunction::NumericCodecInvokePrebaked<void, false>;
+    }
+    switch (return_type_) {
+      case CType::CTYPES_STRUCT:
+        return &FFIFunction::NumericCodecInvokePrebaked<StructReturn, true>;
+      case CType::CTYPES_INT32:
+        return &FFIFunction::NumericCodecInvokePrebaked<int32_t, true>;
+      case CType::CTYPES_UINT32:
+        return &FFIFunction::NumericCodecInvokePrebaked<uint32_t, true>;
+      case CType::CTYPES_FLOAT:
+        return &FFIFunction::NumericCodecInvokePrebaked<float, true>;
+      case CType::CTYPES_DOUBLE:
+        return &FFIFunction::NumericCodecInvokePrebaked<double, true>;
+      default:
+        return &FFIFunction::NumericCodecInvokePrebaked<AnyScalarReturn, true>;
+    }
   }
 #if (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)) && !defined(__ILP32__)
   if (arg_types_.size() == 1) {
@@ -364,6 +481,8 @@ napi_callback FFIFunction::SelectNumericCodecInvoker() const noexcept {
                                  switch (return_type_) {
                                    case CType::CTYPES_VOID:
                                      return &FFIFunction::NumericCodecUnaryPod<Pod, void>;
+                                   case CType::CTYPES_BOOL:
+                                     return &FFIFunction::NumericCodecUnaryPod<Pod, bool>;
                                    case CType::CTYPES_INT32:
                                      return &FFIFunction::NumericCodecUnaryPod<Pod, int32_t>;
                                    case CType::CTYPES_DOUBLE:
@@ -411,8 +530,14 @@ napi_callback FFIFunction::SelectNumericCodecInvoker() const noexcept {
               VisitHotNumericPod(s0,
                                  [&]<typename Pod>() -> napi_callback {
                                    switch (return_type_) {
+                                     case CType::CTYPES_VOID:
+                                       return &FFIFunction::NumericCodecBinaryPod<Pod, void>;
+                                     case CType::CTYPES_BOOL:
+                                       return &FFIFunction::NumericCodecBinaryPod<Pod, bool>;
                                      case CType::CTYPES_INT32:
                                        return &FFIFunction::NumericCodecBinaryPod<Pod, int32_t>;
+                                     case CType::CTYPES_FLOAT:
+                                       return &FFIFunction::NumericCodecBinaryPod<Pod, float>;
                                      case CType::CTYPES_DOUBLE:
                                        return &FFIFunction::NumericCodecBinaryPod<Pod, double>;
                                      case CType::CTYPES_STRUCT:

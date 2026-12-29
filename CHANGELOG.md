@@ -5,6 +5,46 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.20.3] - 2026-12-29
+
+Prebaked `aotffi::CallFrame` and sentinel-terminated threaded 128-bit FP/HFA
+copy chains for general `NumericCall` signatures (`NumericCodecInvokePrebaked`
+with `RawFastCallGuard`), plus 12-byte HFA/POD (`HfaF3`, `HfaD3`, `Bytes12`,
+`SysvSse12`/`SysvGS12`/`SysvSG12`) and `float`/`bool`/`void` return
+specializations in `VisitHotNumericPod`.
+
+### Performance
+
+- **Prebaked `CallFrame` and threaded 128-bit-STLF-clean copy chains in
+  `FFIFunction::NumericCall`**
+  ([`src/call/function.h`](./src/call/function.h),
+  [`src/call/function_marshal.cc`](./src/call/function_marshal.cc),
+  [`src/call/fast/fast_dispatch.cc`](./src/call/fast/fast_dispatch.cc)):
+  pre-initialize `aotffi::CallFrame` metadata (`flags`, `sse_count`,
+  `stack_align`, `stack_data`, `stack_size`, `kSretGp0` / `kSretX8` return
+  pointers, and fixed aligned `kIndirectReg` / `kIndirectStack` argument scratch
+  buffers) once per `NumericCall` binding in `PreparePrebakedNumericCall`,
+  compile per-argument copies into a sentinel-terminated threaded function
+  pointer chain (`PrebakedCopyOp::Fn`) with full 16-byte stores into
+  `CallFrame::fp` slots to avoid narrow-store → 128-bit-load forwarding stalls
+  against `aotffi_call`, and dispatch through
+  `NumericCodecInvokePrebaked<R, NeedsExtract>` with `RawFastCallGuard`
+  (**−43.7%** on C++ `NumericCall` `invoke()`, **−28%** on 3-argument `sret`
+  calls, **−50%** on 2- and 4-argument HFA calls, and **−19.6%** end-to-end
+  frame time on the 960×540 raytracer workload on native ARM64, matching Koffi
+  3.6.0 at **1.00×** without touching private V8/Node callback structures).
+- **12-byte HFA/POD shapes and `float`/`bool`/`void` returns in
+  `VisitHotNumericPod`**
+  ([`src/call/fast/fast_dispatch.cc`](./src/call/fast/fast_dispatch.cc),
+  [`tests/fixtures/ctypes_test_fixture.c`](./tests/fixtures/ctypes_test_fixture.c),
+  [`tests/node_specific/test_native_call_extensions.js`](./tests/node_specific/test_native_call_extensions.js)):
+  extend `VisitHotNumericPod` to `kBytes12`, `kHfaF3`, `kHfaD3`, `kSysvSse12`,
+  `kSysvGS12`, and `kSysvSG12`, and add `float`, `void`, and `bool` (invoked as
+  `uint8_t` to preserve CPython `c_bool` truthiness on non-`0/1` bytes) returns
+  to `NumericCodecUnaryPod` and `NumericCodecBinaryPod` (**−12% to −15%** on
+  unary/binary `Vector3` -> `float` calls on native ARM64, **6%–7% faster than
+  Koffi 3.6.0** on `Vector3DotProduct`).
+
 ## [2.20.2] - 2026-12-28
 
 Single-call `ScalarFastBox.fixed_data` unboxing for unexposed owned
@@ -4251,7 +4291,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.20.2...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.20.3...HEAD
+[2.20.3]: https://github.com/dmazzella/node-ctypes/compare/v2.20.2...v2.20.3
 [2.20.2]: https://github.com/dmazzella/node-ctypes/compare/v2.20.1...v2.20.2
 [2.20.1]: https://github.com/dmazzella/node-ctypes/compare/v2.20.0...v2.20.1
 [2.20.0]: https://github.com/dmazzella/node-ctypes/compare/v2.19.0...v2.20.0

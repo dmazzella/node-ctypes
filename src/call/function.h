@@ -738,6 +738,14 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   std::unique_ptr<NumericGroup> MakeNumericGroup(Napi::Env env) const;
   [[nodiscard]] bool MarshalNumericGroup(CallContext& ctx, size_t& index);
 
+  struct PrebakedCopyOp {
+    using Fn = void (*)(const PrebakedCopyOp*) noexcept;
+    Fn fn = nullptr;
+    const uint8_t* src = nullptr;
+    uint8_t* dst = nullptr;
+    size_t size = 0;
+  };
+
   // Wrapper JS compilato per `fn.call` su firme native con StructType numerici:
   // serializza gli argomenti e legge la struct di ritorno in JS su un unico
   // ArrayBuffer privato, attraversando N-API una sola volta (NumericCodecInvoke).
@@ -745,25 +753,40 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
     static constexpr uint32_t kInUse = 1u << 0;
     static constexpr uint32_t kHasErrcheck = 1u << 1;
     static constexpr uint32_t kHasPendingExtras = 1u << 2;
+    static constexpr size_t kMaxPrebakedCopies = 32;
 
+    NumericCall() = default;
+    NumericCall(const NumericCall&) = delete;
+    NumericCall& operator=(const NumericCall&) = delete;
+    NumericCall(NumericCall&&) = delete;
+    NumericCall& operator=(NumericCall&&) = delete;
+
+    alignas(16) aotffi::CallFrame frame{};
     Napi::Reference<Napi::ArrayBuffer> storage;
     uint32_t* ctrl = nullptr;
     void* return_ptr = nullptr;
     std::array<void*, MAX_INLINE_ARGS> arg_ptrs{};
     std::array<size_t, MAX_INLINE_ARGS> arg_capacities{};
+    std::array<PrebakedCopyOp, kMaxPrebakedCopies + 1> copies{};
+    std::vector<uint8_t> scratch_storage;
+    uint8_t copy_count = 0;
+    bool prebaked = false;
     Napi::FunctionReference bind_scope;
   };
   std::unique_ptr<NumericCall> numeric_call_;
+  void PreparePrebakedNumericCall(NumericCall& nc);
   [[nodiscard]] std::unique_ptr<NumericCall> PrepareNumericCallStorage(Napi::Env env,
                                                                        bool allow_empty_return_struct,
                                                                        Napi::ArrayBuffer& out_storage,
                                                                        size_t& out_base);
   void CommitNumericCall(std::unique_ptr<NumericCall> nc) noexcept;
   [[nodiscard]] Napi::Function MakeNumericCall(Napi::Env env, Napi::Function raw_call);
-  [[nodiscard]] napi_callback SelectNumericCodecInvoker() const noexcept;
+  [[nodiscard]] napi_callback SelectNumericCodecInvoker(const NumericCall& nc) const noexcept;
   static napi_value NumericCodecInvoke(napi_env env, napi_callback_info info) noexcept;
   template <typename R>
   static napi_value NumericCodecInvokeFixed(napi_env env, napi_callback_info info) noexcept;
+  template <typename R, bool NeedsExtract>
+  static napi_value NumericCodecInvokePrebaked(napi_env env, napi_callback_info info) noexcept;
   template <typename Pod, typename R>
   static napi_value NumericCodecUnaryPod(napi_env env, napi_callback_info info) noexcept;
   template <typename A0, typename Pod>
