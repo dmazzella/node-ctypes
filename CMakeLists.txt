@@ -197,7 +197,7 @@ else()
             endif()
         endif()
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-            target_link_options(${PROJECT_NAME} PRIVATE "-Wl,-z,relro,-z,now")
+            target_link_options(${PROJECT_NAME} PRIVATE "-Wl,-z,relro,-z,now,-z,nodelete")
         endif()
     endif()
 endif()
@@ -249,6 +249,9 @@ set_target_properties(
 if(MSVC)
     # cmake-js passa /DELAYLOAD:NODE.EXE a tutte le librerie condivise: la fixture non importa nulla da node.exe (LNK4199).
     target_link_options(ctypes_test_fixture PRIVATE /IGNORE:4199)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(ctypes_test_fixture PRIVATE Threads::Threads)
 endif()
 # Lo stesso errno di ucrtbase dell'addon e di CPython (test_use_errno).
 ctypes_use_shared_ucrt(ctypes_test_fixture)

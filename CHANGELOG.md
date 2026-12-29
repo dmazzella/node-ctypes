@@ -5,6 +5,52 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.20.4] - 2026-12-29
+
+Worker-only callback addon image pinning (`PinAddonImageOnce` and Linux
+`-Wl,-z,nodelete`), LIFO `Napi::Env::CleanupHook` teardown and RAII constructor
+rollback on `Callback` / `ThreadSafeCallback`, and sandbox-safe `isMusl()`
+fallback (`EPERM` / `ERR_ACCESS_DENIED`) in `lib/native/loader.js`.
+
+### Fixed
+
+- **Keep `ctypes.node` mapped when the last `Worker` loading `node-ctypes`
+  exits while C background threads hold callback trampolines**
+  ([`src/callback/closure_binding.cc`](./src/callback/closure_binding.cc),
+  [`CMakeLists.txt`](./CMakeLists.txt),
+  [`tests/fixtures/ctypes_test_fixture.c`](./tests/fixtures/ctypes_test_fixture.c),
+  [`tests/node_specific/test_callback_release.js`](./tests/node_specific/test_callback_release.js)):
+  pin the loaded `ctypes.node` image once per process on the first activated
+  callback slot via `GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+  | GET_MODULE_HANDLE_EX_FLAG_PIN, ...)` on Windows and `dladdr` +
+  `dlopen(..., RTLD_NOLOAD | RTLD_NODELETE)` on POSIX (preserving
+  `GetLastError()`, `errno`, and `dlerror()`), and link Linux ELF builds with
+  `-Wl,-z,nodelete`, preventing `SIGSEGV` / `0xC0000005` jumps into unmapped
+  `aotffi_cb_table` pages after `DLib::Close` when the main thread never
+  imported `node-ctypes`.
+- **LIFO `Napi::Env::CleanupHook` teardown and `noexcept` constructor rollback
+  on `ThreadSafeCallback` and `Callback`**
+  ([`src/callback/callback.h`](./src/callback/callback.h),
+  [`src/callback/callback_threadsafe.cc`](./src/callback/callback_threadsafe.cc),
+  [`src/callback/callback.cc`](./src/callback/callback.cc),
+  [`src/runtime/addon.h`](./src/runtime/addon.h),
+  [`tests/node_specific/test_callback_release.js`](./tests/node_specific/test_callback_release.js)):
+  register an `Env::CleanupHook` after `ThreadSafeCallbackFunction::New` so
+  `worker.terminate()` (where JS `process.on('exit')` does not run) unblocks
+  waiting native threads with zero return values before TSFN and addon
+  teardown, mark `CTypesAddon::NotifyEnvClosing()` `noexcept`, and guard
+  `Callback` / `ThreadSafeCallback` construction against throwing or reentrant
+  `this.release()` `pointer` setters without dangling cleanup hooks, TSFN
+  event-loop hangs, or `aotffi` slot leaks.
+- **Fallback to `process.report` in `isMusl()` under OS sandboxes (`EPERM`)
+  and Node Permission Model (`ERR_ACCESS_DENIED`)**
+  ([`lib/native/loader.js`](./lib/native/loader.js),
+  [`tests/node_specific/test_native_module_resolution.js`](./tests/node_specific/test_native_module_resolution.js)):
+  handle `EPERM`, `ERR_ACCESS_DENIED`, and nullish error codes when probing
+  `/usr/bin/ldd` on Linux so prebuilt binary resolution succeeds inside
+  seccomp/Landlock containers and `--permission` runs without `/usr/bin/ldd`
+  read access.
+
 ## [2.20.3] - 2026-12-29
 
 Prebaked `aotffi::CallFrame` and sentinel-terminated threaded 128-bit FP/HFA
@@ -4291,7 +4337,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.20.3...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.20.4...HEAD
+[2.20.4]: https://github.com/dmazzella/node-ctypes/compare/v2.20.3...v2.20.4
 [2.20.3]: https://github.com/dmazzella/node-ctypes/compare/v2.20.2...v2.20.3
 [2.20.2]: https://github.com/dmazzella/node-ctypes/compare/v2.20.1...v2.20.2
 [2.20.1]: https://github.com/dmazzella/node-ctypes/compare/v2.20.0...v2.20.1

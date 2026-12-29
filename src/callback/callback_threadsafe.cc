@@ -296,6 +296,23 @@ ThreadSafeCallback::ThreadSafeCallback(const Napi::CallbackInfo& info) : Napi::O
     return;
   }
 
+  bool committed = false;
+  struct Rollback {
+    ThreadSafeCallback* self;
+    bool& committed;
+    ~Rollback() noexcept {
+      if (!committed) {
+        if (self->closure_slot_) {
+          self->closure_slot_->reset();
+        }
+        try {
+          self->ReleaseResources();
+        } catch (...) {
+        }
+      }
+    }
+  } rollback{this, committed};
+
   // Crea ThreadSafeFunction: il finalizzatore tiene vivi sia lo stato sia lo slot
   // closure finché la coda non è svuotata, anche se il wrapper è già stato raccolto dal GC.
   struct TsfnOwner {
@@ -320,8 +337,6 @@ ThreadSafeCallback::ThreadSafeCallback(const Napi::CallbackInfo& info) : Napi::O
   data_->tsfn_open = true;
 
   if (!data_->ActivateClosureSlot(*closure_slot_, ThreadSafeClosureHandler, data_.get(), data_)) {
-    closure_slot_->reset();
-    ReleaseResources();
     Napi::Error::New(env, "Failed to prepare FFI closure").ThrowAsJavaScriptException();
     return;
   }
@@ -329,14 +344,39 @@ ThreadSafeCallback::ThreadSafeCallback(const Napi::CallbackInfo& info) : Napi::O
   if (data_->addon != nullptr) {
     data_->addon->AddClosingListener(data_);
   }
+
   InstallCallbackPointerProperty(info, data_->code_ptr);
+
+  // Registrato per ultimo prima del commit (solo se un setter rientrante non ha già
+  // chiamato release()): Napi::Env::CleanupHook non è RAII e i cleanup hook girano in
+  // ordine inverso, quindi su worker.terminate() sblocca subito i thread nativi in
+  // attesa prima che l'environment chiuda la TSFN.
+  if (!data_->released.load(std::memory_order_acquire)) {
+    cleanup_hook_ = env.AddCleanupHook(&ThreadSafeCallback::EnvCleanup, this);
+    cleanup_hook_active_ = !cleanup_hook_.IsEmpty();
+  }
+  committed = true;
 }
 
 ThreadSafeCallback::~ThreadSafeCallback() {
   ReleaseResources();
 }
 
+void ThreadSafeCallback::EnvCleanup(ThreadSafeCallback* callback) {
+  callback->cleanup_hook_active_ = false;
+  if (callback->data_) {
+    if (callback->data_->addon != nullptr) {
+      callback->data_->addon->NotifyEnvClosing();
+    } else {
+      callback->data_->OnEnvClosing();
+    }
+  }
+}
+
 void ThreadSafeCallback::ReleaseResources() {
+  if (std::exchange(cleanup_hook_active_, false)) {
+    cleanup_hook_.Remove(Env());
+  }
   if (data_ && !data_->released.exchange(true)) {
     // Le invocazioni successive trovano il callback rilasciato e restituiscono
     // zero; la closure resta valida finché lo stato non viene distrutto.

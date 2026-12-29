@@ -266,4 +266,153 @@ describe("callback release while in use", function () {
       }
     }
   });
+
+  it("keeps callback trampolines mapped after the only Worker loading node-ctypes exits", { skip: !existsSync(FIXTURE) && "native fixture not built" }, function () {
+    const entryUrl = new URL("../../lib/index.js", import.meta.url).href;
+    const childScript = `
+      import assert from "node:assert/strict";
+      import { once } from "node:events";
+      import { Worker } from "node:worker_threads";
+
+      const entryUrl = ${JSON.stringify(entryUrl)};
+      const fixturePath = ${JSON.stringify(FIXTURE)};
+
+      for (const mode of ["natural", "terminate"]) {
+        const startSrc = \`
+          import assert from "node:assert/strict";
+          import { parentPort } from "node:worker_threads";
+          const c = await import(\${JSON.stringify(entryUrl)});
+          const lib = new c.CDLL(\${JSON.stringify(fixturePath)});
+          const start = lib.func("fixture_bg_callback_start", c.c_int32, [c.c_void_p]);
+          const calls = lib.func("fixture_bg_callback_calls", c.c_int64, []);
+          let jsCalls = 0;
+          const cb = c.threadSafeCallback((v) => {
+            jsCalls++;
+            return v + 1;
+          }, c.c_int32, [c.c_int32]);
+          if (\${JSON.stringify(mode)} === "natural") cb.unref();
+          assert.equal(start(cb), 0);
+          while (calls() < 4n || jsCalls < 2) {
+            await new Promise((r) => setTimeout(r, 2));
+          }
+          parentPort.postMessage({ beforeExit: calls() });
+          if (\${JSON.stringify(mode)} === "terminate") {
+            setInterval(() => {}, 1000);
+          }
+        \`;
+        const worker = new Worker(new URL(\`data:text/javascript,\${encodeURIComponent(startSrc)}\`), { execArgv: [] });
+        const workerExited = once(worker, "exit");
+        const [{ beforeExit }] = await once(worker, "message");
+        if (mode === "terminate") {
+          await worker.terminate();
+          await workerExited;
+        } else {
+          const [code] = await workerExited;
+          assert.equal(code, 0);
+        }
+
+        // Zero Node environments now hold node-ctypes while the C thread keeps invoking the trampoline.
+        await new Promise((r) => setTimeout(r, 60));
+
+        const stopSrc = \`
+          import { parentPort } from "node:worker_threads";
+          const c = await import(\${JSON.stringify(entryUrl)});
+          const lib = new c.CDLL(\${JSON.stringify(fixturePath)});
+          const calls = lib.func("fixture_bg_callback_calls", c.c_int64, []);
+          const stop = lib.func("fixture_bg_callback_stop", c.c_int64, []);
+          const deadline = Date.now() + 2000;
+          while (calls() <= \${beforeExit}n && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 2));
+          }
+          parentPort.postMessage({ totalCalls: stop() });
+        \`;
+        const cleaner = new Worker(new URL(\`data:text/javascript,\${encodeURIComponent(stopSrc)}\`), { execArgv: [] });
+        const cleanerExited = once(cleaner, "exit");
+        const [{ totalCalls }] = await once(cleaner, "message");
+        const [cleanCode] = await cleanerExited;
+        assert.equal(cleanCode, 0);
+        assert.ok(totalCalls > beforeExit, \`expected post-exit trampoline calls in \${mode} mode (\${totalCalls} <= \${beforeExit})\`);
+      }
+    `;
+    execFileSync(process.execPath, ["--input-type=module", "-e", childScript], { stdio: "pipe" });
+  });
+
+  it("rolls back or releases slot, TSFN, and cleanup hook cleanly on throwing or reentrant pointer setters", async function () {
+    const beforeStats = c.getCallbackPoolStats();
+    class BadCallback extends c.Callback {
+      set pointer(_) {
+        throw new Error("boom-sync");
+      }
+    }
+    class BadThreadSafeCallback extends c.ThreadSafeCallback {
+      set pointer(_) {
+        throw new Error("boom-tsfn");
+      }
+    }
+    class ReleasingCallback extends c.Callback {
+      get pointer() {
+        return super.pointer;
+      }
+      set pointer(_) {
+        this.release();
+      }
+    }
+    class ReleasingThreadSafeCallback extends c.ThreadSafeCallback {
+      get pointer() {
+        return super.pointer;
+      }
+      set pointer(_) {
+        this.release();
+      }
+    }
+    assert.throws(() => new BadCallback(() => 0, c.CType.INT32, []), { message: "boom-sync" });
+    assert.throws(() => new BadThreadSafeCallback(() => 0, c.CType.INT32, []), { message: "boom-tsfn" });
+    (() => {
+      const relSync = new ReleasingCallback(() => 0, c.CType.INT32, []);
+      const relTs = new ReleasingThreadSafeCallback(() => 0, c.CType.INT32, []);
+      assert.throws(() => relSync.pointer, { message: "Callback has been released" });
+      assert.throws(() => relTs.pointer, { message: "ThreadSafeCallback has been released" });
+    })();
+    await collectReleasedCallbacks(gc);
+    const afterStats = c.getCallbackPoolStats();
+    assert.equal(afterStats.active, beforeStats.active);
+    assert.equal(afterStats.reserved, beforeStats.reserved);
+    assert.equal(afterStats.free, beforeStats.free);
+
+    // Verify in a Worker exiting naturally and via terminate() that no dangling CleanupHook or TSFN remains.
+    const entryUrl = new URL("../../lib/index.js", import.meta.url).href;
+    for (const mode of ["natural", "terminate"]) {
+      const src = `
+        import assert from "node:assert/strict";
+        import { parentPort } from "node:worker_threads";
+        const c = await import(${JSON.stringify(entryUrl)});
+        class BadTs extends c.ThreadSafeCallback {
+          set pointer(_) {
+            throw new Error("worker-boom");
+          }
+        }
+        class ReleasingTs extends c.ThreadSafeCallback {
+          set pointer(_) {
+            this.release();
+          }
+        }
+        for (let i = 0; i < 4; i++) {
+          assert.throws(() => new BadTs(() => 0, c.CType.INT32, []), { message: "worker-boom" });
+        }
+        const r = new ReleasingTs(() => 0, c.CType.INT32, []);
+        assert.throws(() => r.getPointer(), { message: "ThreadSafeCallback has been released" });
+        parentPort.postMessage("ok");
+        if (${JSON.stringify(mode)} === "terminate") setInterval(() => {}, 1000);
+      `;
+      const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(src)}`), { execArgv: [] });
+      const exited = once(worker, "exit");
+      assert.deepEqual(await once(worker, "message"), ["ok"]);
+      if (mode === "terminate") {
+        await worker.terminate();
+        await exited;
+      } else {
+        assert.deepEqual(await exited, [0]);
+      }
+    }
+  });
 });

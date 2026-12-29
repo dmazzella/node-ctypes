@@ -211,7 +211,7 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   // non può più essere eseguito (worker.terminate() con una callAsync nel
   // pool): i thread nativi che aspettano o aspetterebbero questo thread JS
   // vengono sbloccati con un risultato zero.
-  void NotifyEnvClosing() {
+  void NotifyEnvClosing() noexcept {
     if (env_closing_) {
       return;
     }

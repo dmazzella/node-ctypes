@@ -241,6 +241,7 @@ class ThreadSafeCallback : public Napi::ObjectWrap<ThreadSafeCallback> {
   Napi::Value Drain(const Napi::CallbackInfo& info);
 
  private:
+  static void EnvCleanup(ThreadSafeCallback* callback);
   // Rilascia riferimenti e TSFN: release() o GC del wrapper. La closure resta
   // allo stato condiviso: un thread esterno può trovarsi nel trampolino in
   // qualunque momento, quindi la liberano il GC del wrapper e il finalizzatore
@@ -252,6 +253,8 @@ class ThreadSafeCallback : public Napi::ObjectWrap<ThreadSafeCallback> {
   // quando sia il wrapper JS sia la TSFN hanno terminato (senza ciclo shared_ptr).
   std::shared_ptr<ThreadSafeCallbackState> data_;
   std::shared_ptr<aotffi::SlotHandle> closure_slot_;
+  Napi::Env::CleanupHook<void (*)(ThreadSafeCallback*), ThreadSafeCallback> cleanup_hook_;
+  bool cleanup_hook_active_ = false;
 };
 
 }  // namespace ctypes

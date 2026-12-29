@@ -2902,4 +2902,110 @@ FIXTURE_API double fixture_callback_f64_loop(double (*cb)(int32_t), int32_t coun
   return sum;
 }
 
+typedef int32_t (*fixture_bg_cb_fn)(int32_t);
+static fixture_bg_cb_fn g_bg_cb = NULL;
+static int g_bg_running = 0;
+
+#ifdef _WIN32
+static volatile LONG g_bg_stop = 0;
+static volatile LONG64 g_bg_calls = 0;
+static HANDLE g_bg_thread = NULL;
+
+static DWORD WINAPI fixture_bg_thread_proc(LPVOID unused) {
+  (void)unused;
+  fixture_bg_cb_fn cb = g_bg_cb;
+  for (int32_t i = 1; InterlockedCompareExchange(&g_bg_stop, 0, 0) == 0; ++i) {
+    (void)cb(i);
+    InterlockedIncrement64(&g_bg_calls);
+    if ((i & 63) == 0) {
+      Sleep(1);
+    } else {
+      SwitchToThread();
+    }
+  }
+  return 0;
+}
+
+FIXTURE_API int64_t fixture_bg_callback_calls(void) {
+  return (int64_t)InterlockedCompareExchange64(&g_bg_calls, 0, 0);
+}
+
+FIXTURE_API int64_t fixture_bg_callback_stop(void) {
+  if (g_bg_running && g_bg_thread != NULL) {
+    InterlockedExchange(&g_bg_stop, 1);
+    WaitForSingleObject(g_bg_thread, INFINITE);
+    CloseHandle(g_bg_thread);
+    g_bg_thread = NULL;
+    g_bg_running = 0;
+    g_bg_cb = NULL;
+  }
+  return fixture_bg_callback_calls();
+}
+
+FIXTURE_API int32_t fixture_bg_callback_start(fixture_bg_cb_fn cb) {
+  if (cb == NULL) {
+    return -1;
+  }
+  (void)fixture_bg_callback_stop();
+  g_bg_cb = cb;
+  InterlockedExchange(&g_bg_stop, 0);
+  InterlockedExchange64(&g_bg_calls, 0);
+  g_bg_thread = CreateThread(NULL, 0, fixture_bg_thread_proc, NULL, 0, NULL);
+  if (g_bg_thread == NULL) {
+    g_bg_cb = NULL;
+    return -1;
+  }
+  g_bg_running = 1;
+  return 0;
+}
+#else
+static int g_bg_stop = 0;
+static int64_t g_bg_calls = 0;
+static pthread_t g_bg_thread;
+
+static void* fixture_bg_thread_proc(void* unused) {
+  (void)unused;
+  fixture_bg_cb_fn cb = g_bg_cb;
+  struct timespec pause;
+  pause.tv_sec = 0;
+  pause.tv_nsec = 500000;
+  for (int32_t i = 1; __atomic_load_n(&g_bg_stop, __ATOMIC_ACQUIRE) == 0; ++i) {
+    (void)cb(i);
+    __atomic_add_fetch(&g_bg_calls, 1, __ATOMIC_ACQ_REL);
+    nanosleep(&pause, NULL);
+  }
+  return NULL;
+}
+
+FIXTURE_API int64_t fixture_bg_callback_calls(void) {
+  return __atomic_load_n(&g_bg_calls, __ATOMIC_ACQUIRE);
+}
+
+FIXTURE_API int64_t fixture_bg_callback_stop(void) {
+  if (g_bg_running) {
+    __atomic_store_n(&g_bg_stop, 1, __ATOMIC_RELEASE);
+    pthread_join(g_bg_thread, NULL);
+    g_bg_running = 0;
+    g_bg_cb = NULL;
+  }
+  return fixture_bg_callback_calls();
+}
+
+FIXTURE_API int32_t fixture_bg_callback_start(fixture_bg_cb_fn cb) {
+  if (cb == NULL) {
+    return -1;
+  }
+  (void)fixture_bg_callback_stop();
+  g_bg_cb = cb;
+  __atomic_store_n(&g_bg_stop, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_bg_calls, 0, __ATOMIC_RELEASE);
+  if (pthread_create(&g_bg_thread, NULL, fixture_bg_thread_proc, NULL) != 0) {
+    g_bg_cb = NULL;
+    return -1;
+  }
+  g_bg_running = 1;
+  return 0;
+}
+#endif
+
 #include "ctypes_test_generated.h"

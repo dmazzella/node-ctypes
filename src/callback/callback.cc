@@ -1045,16 +1045,30 @@ Callback::Callback(const Napi::CallbackInfo& info) : Napi::ObjectWrap<Callback>(
     return;
   }
 
+  bool committed = false;
+  struct Rollback {
+    Callback* self;
+    bool& committed;
+    ~Rollback() noexcept {
+      if (!committed) {
+        try {
+          self->ReleaseResources(false);
+        } catch (...) {
+        }
+        if (self->data_) {
+          self->data_->ReleaseClosure();
+        }
+      }
+    }
+  } rollback{this, committed};
+
   if (!data_->ActivateClosure(OrdinaryClosureHandler, data_.get(), data_)) {
-    data_->ReleaseClosure();
     Napi::Error::New(env, "Failed to prepare FFI closure").ThrowAsJavaScriptException();
     return;
   }
 
-  // Il cleanup del FunctionReference verrà fatto in Release() o nel distruttore
-  // N-API gestisce automaticamente il GC in modo thread-safe
-
   InstallCallbackPointerProperty(info, data_->code_ptr);
+  committed = true;
 }
 
 Callback::~Callback() {
