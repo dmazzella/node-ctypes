@@ -78,6 +78,22 @@ class CountScope {
   uint32_t* counter_;
 };
 
+// Marca NumericCall::kInUse nel word di controllo SharedArrayBuffer durante la
+// chiamata C (compatibile con __try/__except su MSVC), preservando gli altri flag.
+struct RawNumericInUseGuard {
+  uint32_t* ctrl = nullptr;
+  uint32_t prev = 0;
+
+  CTYPES_ALWAYS_INLINE void Enter(uint32_t* ctrl_ptr) noexcept {
+    ctrl = ctrl_ptr;
+    prev = *ctrl_ptr & 1u;
+    *ctrl_ptr |= 1u;
+  }
+
+  CTYPES_ALWAYS_INLINE void Leave() noexcept { *ctrl = (*ctrl & ~1u) | prev; }
+};
+static_assert(std::is_trivially_destructible_v<RawNumericInUseGuard>);
+
 // Nome Python del tipo argomento nei messaggi: "... cannot be interpreted as ctypes.c_void_p".
 constexpr std::string_view PointerTypeName(CType type) {
   switch (type) {

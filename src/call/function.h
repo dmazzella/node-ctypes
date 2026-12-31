@@ -63,7 +63,8 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   // FastEntry); _setEntryDefer(bool): tutte le chiamate al fallback (errcheck).
   Napi::Value MakeEntry(const Napi::CallbackInfo& info);
   Napi::Value SetEntryDefer(const Napi::CallbackInfo& info);
-  Napi::Value InitNumericCall(const Napi::CallbackInfo& info);
+  Napi::Value InitNumericCall(Napi::Env env);
+  Napi::Value CompileExtraPic(Napi::Env env, const Napi::Array& extra_types_arr, uint32_t word_pair_mask);
   Napi::Value CloneAtAddress(const Napi::CallbackInfo& info);
   Napi::Value MakeFastFuncPtr(const Napi::CallbackInfo& info);
   Napi::Value UpdateFastFuncPtr(const Napi::CallbackInfo& info);
@@ -280,10 +281,6 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   // fuori linea, così le altre restano invariate.
   CTYPES_NOINLINE napi_value
   StructExtrasCall(napi_env env, napi_callback_info info, std::span<napi_value> args, size_t argc, TypedExtras typed);
-  template <size_t Count>
-  static napi_value MixedEntry(napi_env env, napi_callback_info info) noexcept;
-  template <size_t Count>
-  CTYPES_NOINLINE static napi_value MixedEntrySlow(napi_env env, napi_callback_info info) noexcept;
   napi_value CallEntryFallback(napi_env env, napi_callback_info info);
   [[nodiscard]] bool NeedsEntryFallback(const Napi::CallbackInfo& info) const;
   Napi::Value CallFromInfo(const Napi::CallbackInfo& info, TypedExtras typed = {});
@@ -377,6 +374,9 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
     if (numeric_call_ != nullptr) {
       *numeric_call_->ctrl &= ~NumericCall::kHasPendingExtras;
     }
+    if (extra_pic_ != nullptr) {
+      *extra_pic_->ctrl &= ~NumericCall::kHasPendingExtras;
+    }
     structs = std::move(pending_struct_extras_);
     const StructExtras* const registered = std::exchange(pending_struct_set_, nullptr);
     const uint64_t code = std::exchange(pending_typed_extras_, 0);
@@ -392,6 +392,9 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   void TagPendingExtras(size_t argc) noexcept {
     if (numeric_call_ != nullptr) {
       *numeric_call_->ctrl |= NumericCall::kHasPendingExtras;
+    }
+    if (extra_pic_ != nullptr) {
+      *extra_pic_->ctrl |= NumericCall::kHasPendingExtras;
     }
     if (pending_extras_argc_ != argc) {
       pending_typed_extras_ = 0;
@@ -746,14 +749,15 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
     size_t size = 0;
   };
 
-  // Wrapper JS compilato per `fn.call` su firme native con StructType numerici:
-  // serializza gli argomenti e legge la struct di ritorno in JS su un unico
-  // ArrayBuffer privato, attraversando N-API una sola volta (NumericCodecInvoke).
+  // Wrapper JS compilato per `fn.call` su firme native con StructType / struct() numerici:
+  // serializza gli argomenti e legge la struct di ritorno in JS su uno SharedArrayBuffer
+  // privato non staccabile, attraversando N-API una sola volta.
   struct NumericCall {
     static constexpr uint32_t kInUse = 1u << 0;
     static constexpr uint32_t kHasErrcheck = 1u << 1;
     static constexpr uint32_t kHasPendingExtras = 1u << 2;
-    static constexpr size_t kMaxPrebakedCopies = 32;
+    static constexpr size_t kMaxArgs = kMaxSimpleArgs;
+    static constexpr size_t kMaxPrebakedCopies = 48;
 
     NumericCall() = default;
     NumericCall(const NumericCall&) = delete;
@@ -762,22 +766,34 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
     NumericCall& operator=(NumericCall&&) = delete;
 
     alignas(16) aotffi::CallFrame frame{};
-    Napi::Reference<Napi::ArrayBuffer> storage;
+    Napi::ObjectReference storage;
+    uint8_t* storage_data = nullptr;
+    size_t storage_size = 0;
     uint32_t* ctrl = nullptr;
     void* return_ptr = nullptr;
-    std::array<void*, MAX_INLINE_ARGS> arg_ptrs{};
-    std::array<size_t, MAX_INLINE_ARGS> arg_capacities{};
+    std::array<void*, kMaxArgs> arg_ptrs{};
+    std::array<size_t, kMaxArgs> arg_capacities{};
     std::array<PrebakedCopyOp, kMaxPrebakedCopies + 1> copies{};
     std::vector<uint8_t> scratch_storage;
     uint8_t copy_count = 0;
     bool prebaked = false;
-    Napi::FunctionReference bind_scope;
   };
   std::unique_ptr<NumericCall> numeric_call_;
+  static void PreparePrebakedFrame(const aotffi::CallSignature& sig,
+                                   std::span<const CType> all_types,
+                                   uint32_t word_pair_mask,
+                                   void* return_ptr,
+                                   std::span<void* const> arg_ptrs,
+                                   aotffi::CallFrame& frame,
+                                   std::span<PrebakedCopyOp, NumericCall::kMaxPrebakedCopies + 1> copies,
+                                   std::vector<uint8_t>& scratch_storage,
+                                   uint8_t& copy_count,
+                                   bool& prebaked);
   void PreparePrebakedNumericCall(NumericCall& nc);
   [[nodiscard]] std::unique_ptr<NumericCall> PrepareNumericCallStorage(Napi::Env env,
                                                                        bool allow_empty_return_struct,
-                                                                       Napi::ArrayBuffer& out_storage,
+                                                                       bool allow_pure_scalar,
+                                                                       Napi::Object& out_storage,
                                                                        size_t& out_base);
   void CommitNumericCall(std::unique_ptr<NumericCall> nc) noexcept;
   [[nodiscard]] Napi::Function MakeNumericCall(Napi::Env env, Napi::Function raw_call);
@@ -798,6 +814,44 @@ class FFIFunction : public Napi::ObjectWrap<FFIFunction> {
   static Napi::Value NumericCodecSlowArg(const Napi::CallbackInfo& info);
   static Napi::Value NumericCodecWrapError(const Napi::CallbackInfo& info);
   static Napi::Value NumericCodecReadReturn(const Napi::CallbackInfo& info);
+
+  struct ExtraPicVariant {
+    ExtraPicVariant() = default;
+    ExtraPicVariant(const ExtraPicVariant&) = delete;
+    ExtraPicVariant& operator=(const ExtraPicVariant&) = delete;
+
+    FFIFunction* owner = nullptr;
+    abi::CallPlan plan{};
+    alignas(16) aotffi::CallFrame frame{};
+    std::array<PrebakedCopyOp, NumericCall::kMaxPrebakedCopies + 1> copies{};
+    std::vector<uint8_t> scratch_storage;
+    uint8_t copy_count = 0;
+    bool prebaked = false;
+  };
+  struct ExtraPic {
+    static constexpr size_t kMaxVariants = 4;
+
+    ExtraPic() = default;
+    ExtraPic(const ExtraPic&) = delete;
+    ExtraPic& operator=(const ExtraPic&) = delete;
+
+    Napi::ObjectReference storage;
+    uint8_t* storage_data = nullptr;
+    size_t storage_size = 0;
+    size_t base_offset = 0;
+    uint32_t* ctrl = nullptr;
+    void* return_ptr = nullptr;
+    std::array<void*, kMaxSimpleArgs> arg_ptrs{};
+    std::array<ExtraPicVariant, kMaxVariants> variants{};
+    uint8_t variant_count = 0;
+  };
+  std::unique_ptr<ExtraPic> extra_pic_;
+  [[nodiscard]] napi_callback SelectExtraPicInvoker(const ExtraPicVariant& var) const noexcept;
+  static napi_value ExtraPicInvoke(napi_env env, napi_callback_info info) noexcept;
+  template <typename R>
+  static napi_value ExtraPicInvokeFixed(napi_env env, napi_callback_info info) noexcept;
+  template <typename R, bool NeedsExtract>
+  static napi_value ExtraPicInvokePrebaked(napi_env env, napi_callback_info info) noexcept;
 
  public:
   Napi::Value GetLastErrorCaptured(const Napi::CallbackInfo& info);

@@ -114,7 +114,6 @@ Napi::Function FFIFunction::GetClass(Napi::Env env) {
                        InstanceMethod("_makeCheckedCall", &FFIFunction::MakeCheckedCall),
                        InstanceMethod("_makeEntry", &FFIFunction::MakeEntry),
                        InstanceMethod("_setEntryDefer", &FFIFunction::SetEntryDefer),
-                       InstanceMethod("_initNumericCall", &FFIFunction::InitNumericCall),
                        InstanceMethod("_cloneAtAddress", &FFIFunction::CloneAtAddress),
                        InstanceMethod("_makeFastFuncPtr", &FFIFunction::MakeFastFuncPtr),
                        InstanceMethod("_updateFastFuncPtr", &FFIFunction::UpdateFastFuncPtr),
@@ -167,6 +166,8 @@ Napi::Value FFIFunction::CloneAtAddress(const Napi::CallbackInfo& info) {
 FFIFunction::FFIFunction(const Napi::CallbackInfo& info) : Napi::ObjectWrap<FFIFunction>(info) {
   Napi::Env env = info.Env();
   addon_ = env.GetInstanceData<CTypesAddon>();
+  const napi_value creating_library =
+    addon_ != nullptr ? std::exchange(addon_->creating_ffi_library, nullptr) : nullptr;
 
   if (addon_ != nullptr && addon_->cloning_ffi_source != nullptr && info.Length() == 1 && info[0].IsBigInt()) {
     const auto& src = *static_cast<const FFIFunction*>(std::exchange(addon_->cloning_ffi_source, nullptr));
@@ -270,6 +271,10 @@ FFIFunction::FFIFunction(const Napi::CallbackInfo& info) : Napi::ObjectWrap<FFIF
     }
   }
 
+  if (creating_library != nullptr) {
+    AttachLibrary(Napi::Object(env, creating_library));
+  }
+
   // 5. Options
   if (info.Length() > 4 && info[4].IsObject()) {
     Napi::Object opts = info[4].As<Napi::Object>();
@@ -334,11 +339,6 @@ FFIFunction::FFIFunction(const Napi::CallbackInfo& info) : Napi::ObjectWrap<FFIF
 void FFIFunction::AttachLibrary(Napi::Object library) {
   library_ = Napi::ObjectWrap<Library>::Unwrap(library);
   library_ref_ = Napi::Persistent(library);
-  if (numeric_call_ != nullptr && !numeric_call_->bind_scope.IsEmpty() && library_ != nullptr) {
-    const Napi::Env env = library.Env();
-    numeric_call_->bind_scope.Call({library_->ResultScope(env)});
-    numeric_call_->bind_scope.Reset();
-  }
 }
 
 FFIFunction::~FFIFunction() {
@@ -1040,6 +1040,13 @@ Napi::Value FFIFunction::SetErrcheck(const Napi::CallbackInfo& info) {
       *numeric_call_->ctrl &= ~NumericCall::kHasErrcheck;
     } else {
       *numeric_call_->ctrl |= NumericCall::kHasErrcheck;
+    }
+  }
+  if (extra_pic_ != nullptr) {
+    if (errcheck_callback_.IsEmpty()) {
+      *extra_pic_->ctrl &= ~NumericCall::kHasErrcheck;
+    } else {
+      *extra_pic_->ctrl |= NumericCall::kHasErrcheck;
     }
   }
 

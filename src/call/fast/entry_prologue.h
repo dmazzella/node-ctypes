@@ -503,23 +503,6 @@ inline void MarshalDirectFrameIntegerBits(uint64_t bits,
   MarshalIntegerBits(bits, type, slot);
 }
 
-template <size_t Count>
-[[nodiscard]] CTYPES_ALWAYS_INLINE uint8_t* MixedDirectSlot(const aotffi::CallSignature& sig,
-                                                            aotffi::DirectCallFrame& df,
-                                                            size_t index) noexcept {
-  if constexpr (Count != 0 && aotffi::kHostAbi != aotffi::AbiKind::kAppleArm64) {
-    constexpr size_t kGpRegs = aotffi::kHostAbi == aotffi::AbiKind::kWin64  ? 4
-                               : aotffi::kHostAbi == aotffi::AbiKind::kSysV ? 6
-                                                                            : 8;
-    if (index < kGpRegs) {
-      return reinterpret_cast<uint8_t*>(&df.frame.gp[index]);
-    }
-    return df.stack + (index - kGpRegs) * sizeof(uint64_t);
-  } else {
-    return sig.DirectAt(df, index);
-  }
-}
-
 [[nodiscard]] CTYPES_NOINLINE inline bool CheckDetachedRawArguments(napi_env env,
                                                                     const napi_value* argv,
                                                                     size_t argc,

@@ -409,9 +409,15 @@ Napi::Value Library::GetFunction(const Napi::CallbackInfo& info) {
     Napi::Error::New(env, "FFIFunction constructor not available").ThrowAsJavaScriptException();
     return env.Undefined();
   }
-  Napi::Object function = addon->FFIFunctionConstructor->New(args);
-  Napi::ObjectWrap<FFIFunction>::Unwrap(function)->AttachLibrary(Value());
-  return function;
+  addon->creating_ffi_library = Value();
+  try {
+    Napi::Object function = addon->FFIFunctionConstructor->New(args);
+    addon->creating_ffi_library = nullptr;
+    return function;
+  } catch (...) {
+    addon->creating_ffi_library = nullptr;
+    throw;
+  }
 }
 
 Napi::Value Library::GetSymbol(const Napi::CallbackInfo& info) {

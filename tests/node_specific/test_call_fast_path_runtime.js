@@ -5,6 +5,8 @@ import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, before, after } from "node:test";
+import v8 from "node:v8";
+import vm from "node:vm";
 import { Worker } from "node:worker_threads";
 import * as ctypes from "node-ctypes";
 import { SKIP_WINDOWS_ARM64_VARIADIC_FP } from "../cpython_parity/_support.js";
@@ -779,7 +781,7 @@ describe("CDLL.func conversion entry-point regressions", function () {
       assert.throws(() => addr1(onceThrowingProxy), { name: "ArgumentError", message: /argument 1:.*fail once/ });
       assert.strictEqual(proxyHits, 1);
 
-      // Releasing a callback during subsequent argument conversion or while callAsync owns it defers AOT slot recycling
+      // Releasing a callback during subsequent argument conversion or view/pointer probing defers AOT slot recycling
       const BigRet = ctypes.struct({ a: ctypes.c_uint64, b: ctypes.c_uint64, c: ctypes.c_uint64, d: ctypes.c_uint64 });
       const cb1 = ctypes.callback((v) => v + 1, ctypes.c_int32, [ctypes.c_int32]);
       const cb1Addr = cb1.pointer;
@@ -796,6 +798,61 @@ describe("CDLL.func conversion entry-point regressions", function () {
         assert.notStrictEqual(cb2.pointer, cb1Addr);
       } finally {
         cb2?.release();
+      }
+
+      const PtrCb = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32));
+      const invokePtrVoid = fixture.func("fixture_callback_pointer", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_void_p]);
+      const invokePtrTyped = fixture.func("fixture_callback_pointer", ctypes.c_void_p, [PtrCb, ctypes.POINTER(ctypes.c_int32)]);
+      for (const [caller, makeCb, makeReleasingArg] of [
+        [
+          invokePtrVoid,
+          () => ctypes.callback((p) => p, ctypes.c_void_p, [ctypes.c_void_p]),
+          (onProbe) => {
+            const view = new Uint8Array(4);
+            Object.defineProperty(view, "byteLength", {
+              get() {
+                onProbe();
+                return 4;
+              },
+            });
+            return view;
+          },
+        ],
+        [
+          invokePtrTyped,
+          () => PtrCb((p) => (p === null ? null : p.address)),
+          (onProbe) => {
+            const cell = new ctypes.c_int32(7);
+            return new Proxy(ctypes.pointer(cell), {
+              get(target, prop, receiver) {
+                onProbe();
+                return Reflect.get(target, prop, receiver);
+              },
+            });
+          },
+        ],
+      ]) {
+        const victim = makeCb();
+        const victimAddr = victim._as_parameter_;
+        let replacement;
+        let probed = false;
+        try {
+          const out = caller(
+            victim,
+            makeReleasingArg(() => {
+              if (!probed) {
+                probed = true;
+                victim.release();
+                replacement = ctypes.callback(() => ({ a: 1n, b: 2n, c: 3n, d: 4n }), BigRet, []);
+              }
+            }),
+          );
+          assert.strictEqual(probed, true);
+          assert.strictEqual(out, null);
+          assert.notStrictEqual(replacement.pointer, victimAddr);
+        } finally {
+          replacement?.release();
+        }
       }
 
       const cbAsync1 = ctypes.callback((v) => v + 5, ctypes.c_int32, [ctypes.c_int32]);
@@ -967,6 +1024,593 @@ describe("CDLL.func conversion entry-point regressions", function () {
         assert.strictEqual(fn(payload), 42);
       } finally {
         largeTarget.release();
+      }
+    });
+
+    it("hardens numeric struct-call storage, tail-padded chunks, spoofed views, and __proto__ returns", { skip: !fixtureAvailable && "native fixture not built" }, function () {
+      assert.strictEqual(ctypes.FFIFunction.prototype._initNumericCall, undefined);
+
+      // 1. Monkey-patching ArrayBuffer/SharedArrayBuffer byteLength getters must not leak or detach NumericCall storage.
+      const abDesc = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength");
+      const sabDesc = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength");
+      const seenBuffers = [];
+      Object.defineProperty(ArrayBuffer.prototype, "byteLength", {
+        configurable: true,
+        get() {
+          seenBuffers.push(this);
+          return abDesc.get.call(this);
+        },
+      });
+      Object.defineProperty(SharedArrayBuffer.prototype, "byteLength", {
+        configurable: true,
+        get() {
+          seenBuffers.push(this);
+          return sabDesc.get.call(this);
+        },
+      });
+
+      const Pair = ctypes.struct({ x: ctypes.c_int32, y: ctypes.c_int32 });
+      const rawLib = new ctypes.Library(fixturePath);
+      const rawPair = new ctypes.StructType().addField("x", ctypes.CType.INT32).addField("y", ctypes.CType.INT32);
+      try {
+        const sumCdll = fixture.func("fixture_point_sum", ctypes.c_int32, [Pair]);
+        const sumRaw = rawLib.func("fixture_point_sum", ctypes.CType.INT32, [rawPair]);
+        const makeCdll = fixture.func("fixture_point_make", Pair, [ctypes.c_int32, ctypes.c_int32]);
+        const makeRaw = rawLib.func("fixture_point_make", rawPair, [ctypes.CType.INT32, ctypes.CType.INT32]);
+        const tryDetachAll = () => {
+          for (const buf of seenBuffers) {
+            if (typeof buf?.transfer === "function") {
+              try {
+                buf.transfer();
+              } catch {}
+            }
+          }
+        };
+        const out1 = sumCdll({
+          get x() {
+            tryDetachAll();
+            return 10;
+          },
+          y: 20,
+        });
+        assert.strictEqual(out1, 30);
+        const made1 = makeCdll(13, 24);
+        assert.deepStrictEqual({ x: made1.x, y: made1.y }, { x: 13, y: 24 });
+
+        const out2 = sumRaw.call({
+          get x() {
+            tryDetachAll();
+            return 30;
+          },
+          y: 40,
+        });
+        assert.strictEqual(out2, 70);
+        assert.deepStrictEqual(makeRaw.call(35, 46), { x: 35, y: 46 });
+
+        // 2. Spoofed Uint8Array prototype objects and TypedArrays with shadowed own byteLength must match C++ semantics.
+        const fakeProtoView = Object.create(Uint8Array.prototype, {
+          byteLength: { value: 8 },
+          length: { value: 8 },
+          0: { value: 99 },
+        });
+        assert.strictEqual(sumRaw.call({ _buffer: fakeProtoView, x: 11, y: 22 }), 33);
+
+        const shortView = new Uint8Array(2);
+        Object.defineProperty(shortView, "byteLength", { value: 8 });
+        assert.throws(() => sumRaw.call(shortView), /Buffer too small/);
+
+        const detachedBacking = new ArrayBuffer(8);
+        const detachedView = new Uint8Array(detachedBacking);
+        detachedBacking.transfer();
+        Object.defineProperty(detachedView, "byteLength", { value: 8 });
+        assert.throws(() => sumRaw.call(detachedView), ctypes.ArgumentError);
+
+        const badInst = Pair.create({ x: 1, y: 2 });
+        const spoofedInst = Object.create(Object.getPrototypeOf(badInst));
+        for (const sym of Object.getOwnPropertySymbols(badInst)) {
+          spoofedInst[sym] = badInst[sym];
+        }
+        spoofedInst._buffer = shortView;
+        assert.throws(() => sumCdll(spoofedInst), ctypes.ArgumentError);
+      } finally {
+        Object.defineProperty(ArrayBuffer.prototype, "byteLength", abDesc);
+        Object.defineProperty(SharedArrayBuffer.prototype, "byteLength", sabDesc);
+        rawLib.close();
+      }
+
+      // 3. 16-byte over-aligned struct with 12-byte tail padding (SysV x64 NO_CLASS second eightbyte) passed as instance.
+      const Aligned16Int = ctypes.struct({ x: ctypes.c_int32 }, { align: 16 });
+      const alignedInst = Aligned16Int.create({ x: 19 });
+      alignedInst._buffer.fill(0x7f, 4, 16);
+      const afterIntI = fixture.func("fixture_aligned16_int_after_int", ctypes.c_int64, [ctypes.c_int32, Aligned16Int]);
+      assert.strictEqual(afterIntI(41, alignedInst), 41019n);
+
+      const cbAligned = ctypes.callback((s, a, b) => s.x + a * 100 + b * 10000, ctypes.c_int32, [Aligned16Int, ctypes.c_int32, ctypes.c_int32]);
+      try {
+        const fnAligned = ctypes.CFUNCTYPE(ctypes.c_int32, Aligned16Int, ctypes.c_int32, ctypes.c_int32)(cbAligned.pointer);
+        assert.strictEqual(fnAligned(alignedInst, 23, 45), 452319);
+      } finally {
+        cbAligned.release();
+      }
+
+      // 4. Structs with field named "__proto__" preserve Object.prototype and expose own "__proto__" field data.
+      const ProtoStruct = ctypes.struct({ ["__proto__"]: ctypes.c_int32, y: ctypes.c_int32 });
+      const makeProto = fixture.func("fixture_point_make", ProtoStruct, [ctypes.c_int32, ctypes.c_int32]);
+      const sumProto = fixture.func("fixture_point_sum", ctypes.c_int32, [ProtoStruct]);
+      const protoRes = makeProto(17, 37);
+      assert.strictEqual(Object.getPrototypeOf(protoRes), Object.prototype);
+      assert.strictEqual(Object.hasOwn(protoRes, "__proto__"), true);
+      assert.strictEqual(protoRes["__proto__"], 17);
+      assert.strictEqual(protoRes.y, 37);
+      assert.strictEqual(sumProto({ ["__proto__"]: 17, y: 37 }), 54);
+    });
+
+    it("compiles fixed multi-arg scalar signatures (3..26 args) with wrapped ints, 64-bit BigInt/Number, errcheck, use_errno, and throwing callback reentrancy", { skip: !fixtureAvailable && "native fixture not built" }, function () {
+      const f3 = fixture.func("fixture_inferred_mixed", ctypes.c_double, [ctypes.c_int32, ctypes.c_double, ctypes.c_int32]);
+      const f4 = fixture.func("fixture_exact_mixed", ctypes.c_double, [ctypes.c_int32, ctypes.c_double, ctypes.c_float, ctypes.c_int32]);
+      const f10 = fixture.func("fixture_abi_i32_stack", ctypes.c_int64, Array(10).fill(ctypes.c_int32));
+      const narrowTypes = Array.from({ length: 4 }, () => [ctypes.c_int8, ctypes.c_uint8, ctypes.c_int16, ctypes.c_uint16]).flat();
+      const f16 = fixture.func("fixture_abi_narrow_stack", ctypes.c_int64, narrowTypes);
+      const stack26Types = [...Array(8).fill(ctypes.c_int32), ...Array(8).fill(ctypes.c_double), ...narrowTypes.slice(0, 8), ctypes.c_float, ctypes.c_double];
+      const f26 = fixture.func("fixture_abi_narrow_mixed_stack", ctypes.c_double, stack26Types);
+
+      assert.strictEqual(f3.name, "fixture_inferred_mixed");
+      assert.strictEqual(f4.name, "fixture_exact_mixed");
+      assert.strictEqual(f3(7, 1.5, 3), 322);
+      assert.strictEqual(f4(-7, 1.5, 2.25, 8), 10.75);
+      // Fallback on boxed SimpleCData, boolean, BigInt, and errors
+      assert.strictEqual(f4(new ctypes.c_int32(-7), new ctypes.c_double(1.5), 2.25, 8), 10.75);
+      assert.strictEqual(f4(true, 1.5, 2.25, 8n), 18.75);
+      assert.throws(() => f4(1.25, 1.5, 2.25, 8), ctypes.ArgumentError);
+
+      const args10 = Array.from({ length: 10 }, (_, i) => i + 1);
+      assert.strictEqual(f10(...args10), 385n);
+      assert.strictEqual(f10(new ctypes.c_int32(1), ...args10.slice(1)), 385n);
+
+      // Dynamic errcheck transitions back and forth cleanly
+      f10.errcheck = (res) => res + 15n;
+      assert.strictEqual(f10(...args10), 400n);
+      f10.errcheck = null;
+      assert.strictEqual(f10(...args10), 385n);
+
+      // Narrow integer wrapping (255 -> -1 for int8, -1 -> 255 for uint8, 65535 -> -1 for int16, -1 -> 65535 for uint16)
+      const wrapped16 = [255, -1, 65535, -1, 127, 128, 32767, 32768, -128, 255, -32768, 65535, 127, 128, 32767, 32768];
+      const expectedWrapped16 = [-1, 255, -1, 65535, 127, 128, 32767, 32768, -128, 255, -32768, 65535, 127, 128, 32767, 32768].reduce((s, v, i) => BigInt(s) + BigInt(v) * BigInt(i + 1), 0n);
+      assert.strictEqual(f16(...wrapped16), expectedWrapped16);
+
+      const vals26 = [...Array.from({ length: 8 }, (_, i) => i - 4), ...Array.from({ length: 8 }, (_, i) => i + 0.25), ...[-128, 255, -32768, 65535, 127, 128, 32767, 32768], -1.5, 2.25];
+      assert.strictEqual(
+        f26(...vals26),
+        vals26.reduce((s, v, i) => s + v * (i + 1), 0),
+      );
+
+      // 64-bit integer & unsigned 32-bit mixed signature + reentrant & throwing C->JS callback via CFUNCTYPE
+      let outerFn;
+      let shouldReenter = false;
+      let shouldThrow = false;
+      const targetCb = ctypes.callback(
+        (a, b, c, d) => {
+          if (shouldThrow) {
+            shouldThrow = false;
+            throw new RangeError("boom inside multi-arg callback");
+          }
+          let inner = 0n;
+          if (shouldReenter) {
+            shouldReenter = false;
+            inner = outerFn(10, -1, 100n, -5);
+          }
+          return BigInt(a) + BigInt(b) + c + d + inner;
+        },
+        ctypes.c_int64,
+        [ctypes.c_int32, ctypes.c_uint32, ctypes.c_int64, ctypes.c_ssize_t],
+      );
+      try {
+        outerFn = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_int32, ctypes.c_uint32, ctypes.c_int64, ctypes.c_ssize_t)(targetCb.pointer);
+        // Fast path with small Number and BigInt on 64-bit slots, and negative wrapped value on uint32 (-1 -> 0xFFFFFFFF)
+        assert.strictEqual(outerFn(5, -1, 1000n, -20), 5n + 0xffffffffn + 1000n - 20n);
+        assert.strictEqual(outerFn(5, 0xffffffff, 20, -5n), 5n + 0xffffffffn + 20n - 5n);
+
+        // Reentrant call while outer call is active on the C stack
+        shouldReenter = true;
+        const innerExpected = 10n + 0xffffffffn + 100n - 5n;
+        assert.strictEqual(outerFn(1, 2, 3n, 4), 10n + innerExpected);
+
+        // Throwing inside C->JS callback emits CallbackError warning ( returns 0n ) and clears kInUse cleanly
+        const warnings = [];
+        const onWarn = (w) => warnings.push(w);
+        process.on("warning", onWarn);
+        try {
+          shouldThrow = true;
+          assert.strictEqual(outerFn(1, 2, 3n, 4), 0n);
+          assert.strictEqual(outerFn(7, 8, 9n, 10), 34n);
+        } finally {
+          process.off("warning", onWarn);
+        }
+      } finally {
+        targetCb.release();
+      }
+
+      // use_errno library with >= 3 scalar arguments
+      const errLib = new ctypes.CDLL(fixturePath, { use_errno: true });
+      try {
+        const f4Err = errLib.func("fixture_exact_mixed", ctypes.c_double, [ctypes.c_int32, ctypes.c_double, ctypes.c_float, ctypes.c_int32]);
+        assert.strictEqual(f4Err(-7, 1.5, 2.25, 8), 10.75);
+      } finally {
+        errLib.close();
+      }
+
+      // c_long / c_ulong returns BigInt across all platforms (including LLP64 Windows)
+      const longCb = ctypes.callback((a, b, c) => BigInt(a + b + c), ctypes.c_long, [ctypes.c_long, ctypes.c_long, ctypes.c_long]);
+      const ulongCb = ctypes.callback((a, b, c) => BigInt(a + b + c), ctypes.c_ulong, [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]);
+      try {
+        const fnLong = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long)(longCb.pointer);
+        const fnULong = ctypes.CFUNCTYPE(ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong)(ulongCb.pointer);
+        assert.strictEqual(fnLong(-10, 20, 30), 40n);
+        assert.strictEqual(fnULong(10, 20, 30), 60n);
+      } finally {
+        longCb.release();
+        ulongCb.release();
+      }
+
+      // Mixed [Struct, c_uint64, Struct]: detaching view passed to c_uint64 in later getter or during C->JS callback
+      const Pair = ctypes.struct({ x: ctypes.c_int32, y: ctypes.c_int32 });
+      let detachInCb = null;
+      let calledWithDetachedGetter = false;
+      const mixMemCb = ctypes.callback(
+        (p0, addr, p2) => {
+          calledWithDetachedGetter = true;
+          if (detachInCb !== null) {
+            const targetAb = detachInCb;
+            detachInCb = null;
+            targetAb.transfer();
+          }
+          return BigInt(p0.x + p0.y + p2.x + p2.y) + (addr !== 0n ? 1n : 0n);
+        },
+        ctypes.c_uint64,
+        [Pair, ctypes.c_uint64, Pair],
+      );
+      try {
+        const fnMixMem = ctypes.CFUNCTYPE(ctypes.c_uint64, Pair, ctypes.c_uint64, Pair)(mixMemCb.pointer);
+        const ab1 = new ArrayBuffer(16);
+        const view1 = new Uint8Array(ab1);
+        calledWithDetachedGetter = false;
+        assert.throws(
+          () =>
+            fnMixMem({ x: 1, y: 2 }, view1, {
+              get x() {
+                ab1.transfer();
+                return 3;
+              },
+              y: 4,
+            }),
+          (err) => err instanceof ctypes.ArgumentError && /argument 2:.*detached/.test(err.message),
+        );
+        assert.strictEqual(calledWithDetachedGetter, false);
+
+        const ab2 = new ArrayBuffer(16);
+        const view2 = new Uint8Array(ab2);
+        detachInCb = ab2;
+        assert.throws(
+          () => fnMixMem({ x: 1, y: 2 }, view2, { x: 3, y: 4 }),
+          (err) => err instanceof Error && !(err instanceof ctypes.ArgumentError) && /argument 2:.*memory was detached/.test(err.message),
+        );
+      } finally {
+        mixMemCb.release();
+      }
+    });
+
+    it("compiles ExtraPic polymorphic variants for variadic and inferred calls with full promotions, live coherence, and reentrancy safety", { skip: !fixtureAvailable && "native fixture not built" }, function () {
+      // 1) 4-way polymorphic PIC (multi-arity + same-arity different extra types) + 5th variant fallback
+      const vsum = fixture.func("fixture_variadic_sum", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32]);
+      const i16Box = new ctypes.c_int16(-15);
+      const u8Box = new ctypes.c_uint8(40);
+      const boolRaw = ctypes.c_bool.from_buffer(Buffer.from([5]));
+      const charBox = new ctypes.c_char("A");
+      const wcharBox = new ctypes.c_wchar("B");
+      const i8Box = new ctypes.c_int8(-7);
+      const u16Box = new ctypes.c_uint16(1000);
+
+      for (let round = 0; round < 4; round++) {
+        // Variant 0: arity 4, primitive ints
+        assert.strictEqual(vsum(null, 2, 10, 20), 30);
+        // Variant 1: arity 4 (same arity as V0!), boxed narrow ints
+        assert.strictEqual(vsum(null, 2, i16Box, u8Box), 25);
+        // Variant 2: arity 6, primitive booleans + non-0/1 c_bool (CPython passes raw storage byte 5) + c_char
+        assert.strictEqual(vsum(undefined, 4, true, false, boolRaw, charBox), 1 + 0 + 5 + 65);
+        // Variant 3: arity 5, c_int8 + c_uint16 + c_wchar
+        assert.strictEqual(vsum(0n, 3, i8Box, u16Box, wcharBox), -7 + 1000 + 66);
+        // 5th distinct variant (> kMaxPicVariants = 4): falls back cleanly to jsCall
+        assert.strictEqual(vsum(null, 5, 1, 2, 3, 4, 5), 15);
+      }
+
+      // Too-few-arguments TypeError preserved on wrapped arities 0, 1, 2, 3
+      assert.throws(() => vsum(null), /takes at least 2 arguments \(1 given\)/);
+
+      // 2) Variadic float->double promotion vs inferred unpromoted float & narrow stack
+      if (!(process.platform === "win32" && process.arch === "arm64")) {
+        const vdouble = fixture.func("fixture_variadic_double_sum", ctypes.c_double, [ctypes.c_int32]);
+        const fBox = new ctypes.c_float(1.25);
+        const dBox = new ctypes.c_double(2.75);
+        for (let i = 0; i < 4; i++) {
+          assert.strictEqual(vdouble(2, fBox, dBox), 4.0);
+        }
+        // Live mutation via .value and via raw Buffer / byref
+        fBox.value = -0.5;
+        dBox._buffer.writeDoubleLE(5.5, 0);
+        assert.strictEqual(vdouble(2, fBox, dBox), 5.0);
+
+        // Unaligned from_buffer offset (off & 3 !== 0) bypasses PIC cleanly
+        const rawUnaligned = Buffer.alloc(16);
+        rawUnaligned.writeDoubleLE(7.25, 1);
+        const dUnaligned = ctypes.c_double.from_buffer(rawUnaligned, 1);
+        assert.strictEqual(vdouble(2, dBox, dUnaligned), 12.75);
+
+        // Poisoned own byteLength getter on _buffer cannot run user JS or spoof PIC
+        let getterRan = 0;
+        const dPoison = new ctypes.c_double(3.5);
+        Object.defineProperty(dPoison._buffer, "byteLength", {
+          get() {
+            getterRan++;
+            throw new Error("poisoned byteLength must not run");
+          },
+          configurable: true,
+        });
+        assert.strictEqual(vdouble(2, dBox, dPoison), 9.0);
+        assert.strictEqual(getterRan, 0);
+
+        // ctypes.resize() invalidates cached #i32 cleanly
+        ctypes.resize(dBox, 16);
+        dBox.value = 11.25;
+        assert.strictEqual(vdouble(2, fBox, dBox), 10.75);
+
+        // Detaching ArrayBuffer after PIC compiled & cached #i32
+        const detAb = new ArrayBuffer(8);
+        const dDet = ctypes.c_double.from_buffer(new Uint8Array(detAb));
+        dDet.value = 4.5;
+        assert.strictEqual(vdouble(1, dDet), 4.5);
+        detAb.transfer();
+        assert.throws(() => vdouble(1, dDet), RangeError);
+
+        // Shrinking resizable ArrayBuffer after PIC compiled & cached #i32
+        const rab = new ArrayBuffer(16, { maxByteLength: 32 });
+        const dRab = ctypes.c_double.from_buffer(new Uint8Array(rab), 8);
+        dRab.value = 6.25;
+        assert.strictEqual(vdouble(1, dRab), 6.25);
+        rab.resize(12);
+        assert.throws(() => vdouble(1, dRab), RangeError);
+      }
+
+      // Inferred (argtypes = []): c_float stays 32-bit float (NOT promoted to double!), narrow ints stay narrow
+      const infExactMixed = fixture.func("fixture_exact_mixed", ctypes.c_double, []);
+      const fArg = new ctypes.c_float(2.25);
+      const dArg = new ctypes.c_double(1.5);
+      for (let i = 0; i < 4; i++) {
+        assert.strictEqual(infExactMixed(-7, dArg, fArg, 8), 10.75);
+      }
+
+      const infNarrow16 = fixture.func("fixture_abi_narrow_stack", ctypes.c_int64, []);
+      const narrowSpecs = [
+        [ctypes.c_int8, -128],
+        [ctypes.c_uint8, 255],
+        [ctypes.c_int16, -32768],
+        [ctypes.c_uint16, 65535],
+        [ctypes.c_int8, 127],
+        [ctypes.c_uint8, 128],
+        [ctypes.c_int16, 32767],
+        [ctypes.c_uint16, 32768],
+      ];
+      const narrowBoxes = [...narrowSpecs, ...narrowSpecs].map(([T, v]) => new T(v));
+      const narrowExpected = BigInt(narrowBoxes.reduce((acc, b, idx) => acc + b.value * (idx + 1), 0));
+      for (let i = 0; i < 4; i++) {
+        assert.strictEqual(infNarrow16(...narrowBoxes), narrowExpected);
+      }
+
+      // 3) 64-bit NaN-shaped bit patterns & all-ones int64 bit-exactness through inferred ExtraPic
+      const infEchoU64 = fixture.func("fixture_scalar_u64", ctypes.c_uint64, []);
+      const nanBitsU64 = new ctypes.c_uint64(0x7ff8000000001234n);
+      const minusOne64 = new ctypes.c_int64(-1n);
+      for (let i = 0; i < 4; i++) {
+        assert.strictEqual(infEchoU64(nanBitsU64), 0x7ff8000000001234n);
+        assert.strictEqual(infEchoU64(minusOne64), 0xffffffffffffffffn);
+      }
+      const infEchoDouble = fixture.func("fixture_scalar_double", ctypes.c_double, []);
+      const nanDouble = new ctypes.c_double(0);
+      nanDouble._buffer.writeBigUInt64LE(0x7ff8000000001234n, 0);
+      for (let i = 0; i < 4; i++) {
+        assert.ok(Number.isNaN(infEchoDouble(nanDouble)));
+      }
+
+      // 4) Reentrant C->JS callback calling the SAME variadic function with another signature while ExtraPic kInUse == 1
+      let reenteredResult = 0;
+      const reentrantCb = ctypes.callback(
+        () => {
+          reenteredResult = vsum(null, 3, 100, 200, 300);
+        },
+        ctypes.c_void,
+        [],
+      );
+      try {
+        assert.strictEqual(vsum(reentrantCb.pointer, 2, 10, 20), 30);
+        assert.strictEqual(reenteredResult, 600);
+        // kInUse bit cleared after reentrant call: PIC resumes cleanly
+        assert.strictEqual(vsum(null, 2, 10, 20), 30);
+      } finally {
+        reentrantCb.release();
+      }
+
+      // 5) errcheck toggle, use_errno, and lib.close() after ExtraPic compilation
+      let errHits = 0;
+      vsum.errcheck = (res) => {
+        errHits++;
+        return res + 1000;
+      };
+      try {
+        assert.strictEqual(vsum(null, 2, 10, 20), 1030);
+        assert.strictEqual(errHits, 1);
+      } finally {
+        vsum.errcheck = null;
+      }
+      assert.strictEqual(vsum(null, 2, 10, 20), 30);
+
+      const errLib = new ctypes.CDLL(fixturePath, { use_errno: true });
+      try {
+        const vsumErr = errLib.func("fixture_variadic_sum", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32]);
+        assert.strictEqual(vsumErr(null, 2, 7, 8), 15);
+        assert.strictEqual(vsumErr(null, 2, 7, 8), 15);
+        errLib.close();
+        assert.throws(() => vsumErr(null, 2, 7, 8), /Library is closed/);
+      } finally {
+        if (errLib.loaded) errLib.close();
+      }
+    });
+
+    it("collects library-less CFUNCTYPE and FFIFunction instances after ExtraPic and NumericCall compilation", { skip: !fixtureAvailable && "native fixture not built" }, async function () {
+      v8.setFlagsFromString("--expose-gc");
+      const gc = vm.runInNewContext("gc");
+      const vsumAddr = fixture.symbol("fixture_variadic_sum");
+      const mixedAddr = fixture.symbol("fixture_inferred_mixed");
+      const pointSumAddr = fixture.symbol("fixture_point_sum");
+
+      const refs = (() => {
+        // 1) ExtraPic on library-less CFUNCTYPE(addr) (2 fixed args + extra args)
+        const fnPic2 = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32)(vsumAddr);
+        assert.strictEqual(fnPic2(null, 2, 10, 20), 30);
+
+        // 2) NumericCall (struct-call.js) + ExtraPic on library-less CFUNCTYPE(addr) (>= 3 fixed args, plus extra-arg call)
+        const fnNum3 = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_int32, ctypes.c_double, ctypes.c_int32)(mixedAddr);
+        assert.strictEqual(fnNum3(7, 1.5, 3), 322);
+        assert.strictEqual(fnNum3(7, 1.5, 3, 99), 322);
+
+        // 3) MakeNumericCall (record-codec.js) on library-less raw FFIFunction(addr)
+        const rawPair = new ctypes.StructType().addField("x", ctypes.CType.INT32).addField("y", ctypes.CType.INT32);
+        const rawFn = new ctypes.FFIFunction(pointSumAddr, null, ctypes.CType.INT32, [rawPair]);
+        assert.strictEqual(rawFn.call({ x: 4, y: 9 }), 13);
+
+        return [new WeakRef(fnPic2), new WeakRef(fnNum3), new WeakRef(rawFn)];
+      })();
+
+      for (let i = 0; i < 12; i++) {
+        gc();
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      for (const ref of refs) {
+        assert.strictEqual(ref.deref(), undefined);
+      }
+    });
+
+    it("preserves ABI bit-exactness, reentrancy, and closure safety across Phase 4 aggregate and callback fast paths", { skip: !fixtureAvailable && "native fixture not built" }, function () {
+      const maxCb = ctypes.getCallbackPoolStats().capacity;
+      // 1) Bytes8, Bytes16, and Bytes40 (indirect) with plain objects and struct instances
+      const Point = ctypes.struct({ x: ctypes.c_int32, y: ctypes.c_int32 });
+      const MixedAgg = ctypes.struct({ first: ctypes.c_float, second: ctypes.c_int32, third: ctypes.c_double });
+      const Double5 = ctypes.struct({ a: ctypes.c_double, b: ctypes.c_double, c: ctypes.c_double, d: ctypes.c_double, e: ctypes.c_double });
+
+      const pointSum = fixture.func("fixture_point_sum", ctypes.c_int32, [Point]);
+      const pointMake = fixture.func("fixture_point_make", Point, [ctypes.c_int32, ctypes.c_int32]);
+      const echoMixed = fixture.func("fixture_mixed_aggregate_echo", MixedAgg, [MixedAgg]);
+      const makeD5 = fixture.func("fixture_hfa_f64_5_make", Double5, [ctypes.c_double]);
+      const sumD5 = fixture.func("fixture_hfa_f64_5_sum", ctypes.c_double, [Double5]);
+
+      assert.strictEqual(pointSum({ x: -2147483640, y: 2147483647 }), 7);
+      assert.strictEqual(pointSum(Point.create({ x: -123456, y: 654321 })), 530865);
+      assert.deepStrictEqual(pointMake(-99, 107), { x: -99, y: 107 });
+
+      const mixedPlain = { first: -1.5, second: -7, third: 2.25 };
+      assert.deepStrictEqual(echoMixed(mixedPlain), mixedPlain);
+      assert.deepStrictEqual(echoMixed(MixedAgg.create(mixedPlain)), mixedPlain);
+
+      const d5Plain = { a: 0.25, b: 1.25, c: 2.25, d: 3.25, e: 4.25 };
+      assert.strictEqual(sumD5(d5Plain), 43.75);
+      assert.strictEqual(sumD5(Double5.create(d5Plain)), 43.75);
+      assert.deepStrictEqual(makeD5(1.5), { a: 1.5, b: 1.75, c: 2.0, d: 2.25, e: 2.5 });
+
+      // 2) Reentrant scalar-arg plain-struct-return call (try/catch-free path: RawNumericInUseGuard)
+      let reenterPointFn;
+      let reenteredPoint = null;
+      let didReenter = false;
+      const pointRetCb = ctypes.callback(
+        (a, b) => {
+          if (!didReenter) {
+            didReenter = true;
+            reenteredPoint = reenterPointFn(300, 400);
+          }
+          return { x: a * 2, y: b * 3 };
+        },
+        Point,
+        [ctypes.c_int32, ctypes.c_int32],
+      );
+      try {
+        reenterPointFn = ctypes.CFUNCTYPE(Point, ctypes.c_int32, ctypes.c_int32)(pointRetCb.pointer);
+        assert.deepStrictEqual(reenterPointFn(5, 7), { x: 10, y: 21 });
+        assert.deepStrictEqual(reenteredPoint, { x: 600, y: 1200 });
+        assert.deepStrictEqual(reenterPointFn(8, 9), { x: 16, y: 27 });
+      } finally {
+        pointRetCb.release();
+      }
+
+      // 3) Fast callback carrier on arity 1/2/3 with reentrant release() and >2048 ScopelessCallbacks budget exhaustion
+      const run3 = fixture.func("fixture_callback_result_i32", ctypes.c_int32, [ctypes.c_void_p, ctypes.c_int32, ctypes.c_uint32]);
+      const BigRet = ctypes.struct({ a: ctypes.c_uint64, b: ctypes.c_uint64, c: ctypes.c_uint64, d: ctypes.c_uint64 });
+      let hits3 = 0;
+      let replacementCb = null;
+      let exhaustedOnSingleSlot = false;
+      const selfReleasingCb = ctypes.callback(
+        (v) => {
+          hits3++;
+          selfReleasingCb.release();
+          if (maxCb >= 2) {
+            replacementCb = ctypes.callback(() => ({ a: 1n, b: 2n, c: 3n, d: 4n }), BigRet, []);
+          } else {
+            assert.throws(() => ctypes.callback(() => 1, ctypes.c_int32, []), /Failed to allocate FFI closure/);
+            exhaustedOnSingleSlot = true;
+          }
+          return v + 1;
+        },
+        ctypes.c_int32,
+        [ctypes.c_int32],
+      );
+      const originalPtr = selfReleasingCb.pointer;
+      try {
+        // Iteration 1 runs and releases; iterations 2..4 see released flag and return 0 without slot corruption
+        assert.strictEqual(run3(selfReleasingCb, 41, 4), 0);
+        assert.strictEqual(hits3, 1);
+        if (maxCb >= 2) {
+          assert.notStrictEqual(replacementCb.pointer, originalPtr);
+        } else {
+          assert.strictEqual(exhaustedOnSingleSlot, true);
+        }
+        assert.throws(() => run3(selfReleasingCb, 41, 1), {
+          name: "ArgumentError",
+          message: /Callback has been released/,
+        });
+      } finally {
+        replacementCb?.release();
+      }
+
+      // Exhaust ScopelessCallbacks::kBudget (2048) inside a 2100-iteration C loop and release another callback at iter 2090
+      if (maxCb >= 3) {
+        const invokeLoop = fixture.func("fixture_callback_loop", ctypes.c_int64, [ctypes.c_void_p, ctypes.c_int32]);
+        const bystanderCb = ctypes.callback(() => 77, ctypes.c_int32, []);
+        const bystanderAddr = bystanderCb.pointer;
+        let afterExhaustReplacement = null;
+        const loopCb = ctypes.callback(
+          (i) => {
+            if (i === 2090) {
+              bystanderCb.release();
+              afterExhaustReplacement = ctypes.callback(() => 88, ctypes.c_int32, []);
+            }
+            return 1;
+          },
+          ctypes.c_int32,
+          [ctypes.c_int32],
+        );
+        try {
+          assert.strictEqual(invokeLoop(loopCb, 2100), 2100n);
+          assert.notStrictEqual(afterExhaustReplacement.pointer, bystanderAddr);
+        } finally {
+          loopCb.release();
+          afterExhaustReplacement?.release();
+        }
       }
     });
   });

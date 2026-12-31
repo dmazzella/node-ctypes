@@ -1086,7 +1086,8 @@ void Callback::ReleaseResources(bool from_js) {
     // se un altro thread l'ha invocato: può trovarsi ancora nel trampolino.
     if (from_js &&
         (data_->addon == nullptr ||
-         (data_->addon->running_callbacks == 0 && data_->addon->entry_conversion_depth == 0)) &&
+         (data_->addon->running_callbacks == 0 && data_->addon->entry_conversion_depth == 0 &&
+          !data_->addon->HasActiveSyncCall())) &&
         !data_->foreign_calls.load(std::memory_order_acquire)) {
       data_->ReleaseClosure();
     }

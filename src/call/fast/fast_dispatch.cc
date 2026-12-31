@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <new>
 
 #include "abi/call_fixed.h"
 #include "call/fast/entry_prologue.h"
@@ -61,6 +62,8 @@ napi_value FFIFunction::NumericCodecInvokeFixed(napi_env env, napi_callback_info
     return NumericCodecInvoke(env, info);
   }
   auto* const nc = self->numeric_call_.get();
+  RawNumericInUseGuard in_use_guard;
+  in_use_guard.Enter(nc->ctrl);
   RawFastCallGuard guard;
   guard.Enter(lib, self->addon_, self->call_depth_);
 #if defined(_WIN32) && defined(_MSC_VER)
@@ -72,14 +75,18 @@ napi_value FFIFunction::NumericCodecInvokeFixed(napi_env env, napi_callback_info
       _resetstkoflw();
     }
     guard.Leave();
+    in_use_guard.Leave();
     return RaiseForeignFault(env, fault);
   }
 #else
   self->native_plan_.plan.fixed(self->fn_ptr_, nc->arg_ptrs.data(), nc->return_ptr);
 #endif
   guard.Leave();
+  in_use_guard.Leave();
   if constexpr (std::same_as<R, StructReturn> || std::is_void_v<R>) {
     return napi_fast::RawUndefined(env);
+  } else if constexpr (std::same_as<R, bool>) {
+    return napi_fast::RawBool(env, LoadReturnValue<uint8_t>(nc->return_ptr) != 0);
   } else if constexpr (std::same_as<R, AnyScalarReturn>) {
     return RawReturnScalar(env, self->return_type_, nc->return_ptr);
   } else {
@@ -100,6 +107,8 @@ napi_value FFIFunction::NumericCodecInvokePrebaked(napi_env env, napi_callback_i
   }
   auto* const nc = self->numeric_call_.get();
   nc->copies[0].fn(nc->copies.data());
+  RawNumericInUseGuard in_use_guard;
+  in_use_guard.Enter(nc->ctrl);
   RawFastCallGuard guard;
   guard.Enter(lib, self->addon_, self->call_depth_);
 #if defined(_WIN32) && defined(_MSC_VER)
@@ -111,26 +120,46 @@ napi_value FFIFunction::NumericCodecInvokePrebaked(napi_env env, napi_callback_i
       _resetstkoflw();
     }
     guard.Leave();
+    in_use_guard.Leave();
     return RaiseForeignFault(env, fault);
   }
 #else
   aotffi_call(&nc->frame, self->fn_ptr_);
 #endif
   guard.Leave();
+  in_use_guard.Leave();
   if constexpr (NeedsExtract) {
     const aotffi::CallSignature& sig = self->native_plan_.plan.signature;
     aotffi::ExtractReturnValue(sig.ret, nc->frame, nc->return_ptr, sig.abi);
   }
   if constexpr (std::same_as<R, StructReturn> || std::is_void_v<R>) {
     return napi_fast::RawUndefined(env);
-  } else if constexpr (std::same_as<R, AnyScalarReturn>) {
-    return RawReturnScalar(env, self->return_type_, nc->return_ptr);
+  } else if constexpr (std::same_as<R, bool>) {
+    return napi_fast::RawBool(env, (nc->frame.ret_gp[0] & 0xFFu) != 0);
+  } else if constexpr (std::same_as<R, float>) {
+    return RawArithmeticToJS<float>(env, LoadAs<float>(nc->frame.ret_fp[0]));
+  } else if constexpr (std::same_as<R, double>) {
+    return RawArithmeticToJS<double>(env, LoadAs<double>(nc->frame.ret_fp[0]));
+  } else if constexpr (std::integral<R>) {
+    return RawArithmeticToJS<R>(env, static_cast<R>(nc->frame.ret_gp[0]));
   } else {
-    return RawArithmeticToJS<R>(env, LoadReturnValue<R>(nc->return_ptr));
+    return RawReturnScalar(env, self->return_type_, nc->return_ptr);
   }
 }
 
 #if (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)) && !defined(__ILP32__)
+
+namespace {
+
+template <typename Pod>
+inline constexpr bool kIsIndirectPtrArgPod =
+  (abi::direct::kAbi == abi::direct::Abi::AArch64 &&
+   (std::same_as<Pod, abi::direct::Bytes24> || std::same_as<Pod, abi::direct::Bytes32> ||
+    std::same_as<Pod, abi::direct::Bytes40> || std::same_as<Pod, abi::direct::Bytes48> ||
+    std::same_as<Pod, abi::direct::Bytes56> || std::same_as<Pod, abi::direct::Bytes64>)) ||
+  (abi::direct::kAbi == abi::direct::Abi::Win64 && sizeof(Pod) > 8);
+
+}  // namespace
 
 template <typename Pod, typename R>
 napi_value FFIFunction::NumericCodecUnaryPod(napi_env env, napi_callback_info info) noexcept {
@@ -143,14 +172,21 @@ napi_value FFIFunction::NumericCodecUnaryPod(napi_env env, napi_callback_info in
   if (lib != nullptr && !lib->IsLoaded()) [[unlikely]] {
     return NumericCodecInvoke(env, info);
   }
-  const Pod arg0 = LoadAs<Pod>(self->numeric_fast_args_[0]);
+  using CallArg = std::conditional_t<kIsIndirectPtrArgPod<Pod>, uintptr_t, Pod>;
+  const CallArg arg0 = [&]() noexcept -> CallArg {
+    if constexpr (kIsIndirectPtrArgPod<Pod>) {
+      return reinterpret_cast<uintptr_t>(self->numeric_fast_args_[0]);
+    } else {
+      return LoadAs<Pod>(self->numeric_fast_args_[0]);
+    }
+  }();
   RawFastCallGuard guard;
   guard.Enter(lib, self->addon_, self->call_depth_);
   if constexpr (std::is_void_v<R>) {
 #if defined(_WIN32) && defined(_MSC_VER)
     ForeignFault fault;
     __try {
-      abi::direct::CallDirectValue<void, Pod>(self->fn_ptr_, arg0);
+      abi::direct::CallDirectValue<void, CallArg>(self->fn_ptr_, arg0);
     } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
       if (fault.code == EXCEPTION_STACK_OVERFLOW) {
         _resetstkoflw();
@@ -159,7 +195,7 @@ napi_value FFIFunction::NumericCodecUnaryPod(napi_env env, napi_callback_info in
       return RaiseForeignFault(env, fault);
     }
 #else
-    abi::direct::CallDirectValue<void, Pod>(self->fn_ptr_, arg0);
+    abi::direct::CallDirectValue<void, CallArg>(self->fn_ptr_, arg0);
 #endif
     guard.Leave();
     return napi_fast::RawUndefined(env);
@@ -167,8 +203,7 @@ napi_value FFIFunction::NumericCodecUnaryPod(napi_env env, napi_callback_info in
 #if defined(_WIN32) && defined(_MSC_VER)
     ForeignFault fault;
     __try {
-      const Pod out = abi::direct::CallDirectValue<Pod, Pod>(self->fn_ptr_, arg0);
-      std::memcpy(self->numeric_return_ptr_, &out, sizeof(Pod));
+      ::new (self->numeric_return_ptr_) Pod(abi::direct::CallDirectValue<Pod, CallArg>(self->fn_ptr_, arg0));
     } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
       if (fault.code == EXCEPTION_STACK_OVERFLOW) {
         _resetstkoflw();
@@ -177,8 +212,7 @@ napi_value FFIFunction::NumericCodecUnaryPod(napi_env env, napi_callback_info in
       return RaiseForeignFault(env, fault);
     }
 #else
-    const Pod out = abi::direct::CallDirectValue<Pod, Pod>(self->fn_ptr_, arg0);
-    std::memcpy(self->numeric_return_ptr_, &out, sizeof(Pod));
+    ::new (self->numeric_return_ptr_) Pod(abi::direct::CallDirectValue<Pod, CallArg>(self->fn_ptr_, arg0));
 #endif
     guard.Leave();
     return napi_fast::RawUndefined(env);
@@ -188,7 +222,7 @@ napi_value FFIFunction::NumericCodecUnaryPod(napi_env env, napi_callback_info in
 #if defined(_WIN32) && defined(_MSC_VER)
     ForeignFault fault;
     __try {
-      out = abi::direct::CallDirectValue<CallR, Pod>(self->fn_ptr_, arg0);
+      out = abi::direct::CallDirectValue<CallR, CallArg>(self->fn_ptr_, arg0);
     } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
       if (fault.code == EXCEPTION_STACK_OVERFLOW) {
         _resetstkoflw();
@@ -197,7 +231,7 @@ napi_value FFIFunction::NumericCodecUnaryPod(napi_env env, napi_callback_info in
       return RaiseForeignFault(env, fault);
     }
 #else
-    out = abi::direct::CallDirectValue<CallR, Pod>(self->fn_ptr_, arg0);
+    out = abi::direct::CallDirectValue<CallR, CallArg>(self->fn_ptr_, arg0);
 #endif
     guard.Leave();
     return RawArithmeticToJS<R>(env, out);
@@ -216,25 +250,27 @@ napi_value FFIFunction::NumericCodecScalarToPod(napi_env env, napi_callback_info
     return NumericCodecInvoke(env, info);
   }
   const A0 arg0 = LoadAs<A0>(self->numeric_fast_args_[0]);
+  RawNumericInUseGuard in_use_guard;
+  in_use_guard.Enter(self->numeric_call_->ctrl);
   RawFastCallGuard guard;
   guard.Enter(lib, self->addon_, self->call_depth_);
 #if defined(_WIN32) && defined(_MSC_VER)
   ForeignFault fault;
   __try {
-    const Pod out = abi::direct::CallDirectValue<Pod, A0>(self->fn_ptr_, arg0);
-    std::memcpy(self->numeric_return_ptr_, &out, sizeof(Pod));
+    ::new (self->numeric_return_ptr_) Pod(abi::direct::CallDirectValue<Pod, A0>(self->fn_ptr_, arg0));
   } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
     if (fault.code == EXCEPTION_STACK_OVERFLOW) {
       _resetstkoflw();
     }
     guard.Leave();
+    in_use_guard.Leave();
     return RaiseForeignFault(env, fault);
   }
 #else
-  const Pod out = abi::direct::CallDirectValue<Pod, A0>(self->fn_ptr_, arg0);
-  std::memcpy(self->numeric_return_ptr_, &out, sizeof(Pod));
+  ::new (self->numeric_return_ptr_) Pod(abi::direct::CallDirectValue<Pod, A0>(self->fn_ptr_, arg0));
 #endif
   guard.Leave();
+  in_use_guard.Leave();
   return napi_fast::RawUndefined(env);
 }
 
@@ -251,25 +287,27 @@ napi_value FFIFunction::NumericCodecBinaryScalarToPod(napi_env env, napi_callbac
   }
   const A0 arg0 = LoadAs<A0>(self->numeric_fast_args_[0]);
   const A1 arg1 = LoadAs<A1>(self->numeric_fast_args_[1]);
+  RawNumericInUseGuard in_use_guard;
+  in_use_guard.Enter(self->numeric_call_->ctrl);
   RawFastCallGuard guard;
   guard.Enter(lib, self->addon_, self->call_depth_);
 #if defined(_WIN32) && defined(_MSC_VER)
   ForeignFault fault;
   __try {
-    const Pod out = abi::direct::CallDirectValue<Pod, A0, A1>(self->fn_ptr_, arg0, arg1);
-    std::memcpy(self->numeric_return_ptr_, &out, sizeof(Pod));
+    ::new (self->numeric_return_ptr_) Pod(abi::direct::CallDirectValue<Pod, A0, A1>(self->fn_ptr_, arg0, arg1));
   } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
     if (fault.code == EXCEPTION_STACK_OVERFLOW) {
       _resetstkoflw();
     }
     guard.Leave();
+    in_use_guard.Leave();
     return RaiseForeignFault(env, fault);
   }
 #else
-  const Pod out = abi::direct::CallDirectValue<Pod, A0, A1>(self->fn_ptr_, arg0, arg1);
-  std::memcpy(self->numeric_return_ptr_, &out, sizeof(Pod));
+  ::new (self->numeric_return_ptr_) Pod(abi::direct::CallDirectValue<Pod, A0, A1>(self->fn_ptr_, arg0, arg1));
 #endif
   guard.Leave();
+  in_use_guard.Leave();
   return napi_fast::RawUndefined(env);
 }
 
@@ -309,8 +347,7 @@ napi_value FFIFunction::NumericCodecBinaryPod(napi_env env, napi_callback_info i
 #if defined(_WIN32) && defined(_MSC_VER)
     ForeignFault fault;
     __try {
-      const Pod out = abi::direct::CallDirectValue<Pod, Pod, Pod>(self->fn_ptr_, arg0, arg1);
-      std::memcpy(self->numeric_return_ptr_, &out, sizeof(Pod));
+      ::new (self->numeric_return_ptr_) Pod(abi::direct::CallDirectValue<Pod, Pod, Pod>(self->fn_ptr_, arg0, arg1));
     } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
       if (fault.code == EXCEPTION_STACK_OVERFLOW) {
         _resetstkoflw();
@@ -319,8 +356,7 @@ napi_value FFIFunction::NumericCodecBinaryPod(napi_env env, napi_callback_info i
       return RaiseForeignFault(env, fault);
     }
 #else
-    const Pod out = abi::direct::CallDirectValue<Pod, Pod, Pod>(self->fn_ptr_, arg0, arg1);
-    std::memcpy(self->numeric_return_ptr_, &out, sizeof(Pod));
+    ::new (self->numeric_return_ptr_) Pod(abi::direct::CallDirectValue<Pod, Pod, Pod>(self->fn_ptr_, arg0, arg1));
 #endif
     guard.Leave();
     return napi_fast::RawUndefined(env);
@@ -361,8 +397,18 @@ template <typename Factory>
       return make.template operator()<abi::direct::Bytes12>();
     case AggregateShape::kBytes16:
       return make.template operator()<abi::direct::Bytes16>();
+    case AggregateShape::kBytes24:
+      return make.template operator()<abi::direct::Bytes24>();
     case AggregateShape::kBytes32:
       return make.template operator()<abi::direct::Bytes32>();
+    case AggregateShape::kBytes40:
+      return make.template operator()<abi::direct::Bytes40>();
+    case AggregateShape::kBytes48:
+      return make.template operator()<abi::direct::Bytes48>();
+    case AggregateShape::kBytes56:
+      return make.template operator()<abi::direct::Bytes56>();
+    case AggregateShape::kBytes64:
+      return make.template operator()<abi::direct::Bytes64>();
     case AggregateShape::kHfaF2:
       if constexpr (abi::direct::kAbi == Abi::AArch64) {
         return make.template operator()<abi::direct::HfaF2>();
@@ -444,6 +490,54 @@ template <typename Factory>
 
 #endif
 
+namespace {
+
+template <typename MakeTyped, typename MakeFallback>
+[[nodiscard]] constexpr napi_callback SelectCodecScalarReturn(CType return_type,
+                                                              MakeTyped&& make_typed,
+                                                              MakeFallback&& make_fallback) noexcept {
+  switch (return_type) {
+    case CType::CTYPES_BOOL:
+      return make_typed.template operator()<bool>();
+    case CType::CTYPES_INT8:
+      return make_typed.template operator()<int8_t>();
+    case CType::CTYPES_UINT8:
+      return make_typed.template operator()<uint8_t>();
+    case CType::CTYPES_INT16:
+      return make_typed.template operator()<int16_t>();
+    case CType::CTYPES_UINT16:
+      return make_typed.template operator()<uint16_t>();
+    case CType::CTYPES_INT32:
+      return make_typed.template operator()<int32_t>();
+    case CType::CTYPES_UINT32:
+      return make_typed.template operator()<uint32_t>();
+    case CType::CTYPES_INT64:
+    case CType::CTYPES_SSIZE_T:
+      return make_typed.template operator()<int64_t>();
+    case CType::CTYPES_UINT64:
+    case CType::CTYPES_SIZE_T:
+      return make_typed.template operator()<uint64_t>();
+    case CType::CTYPES_LONG:
+      if constexpr (sizeof(long) == sizeof(int64_t)) {
+        return make_typed.template operator()<int64_t>();
+      }
+      return make_fallback();
+    case CType::CTYPES_ULONG:
+      if constexpr (sizeof(unsigned long) == sizeof(uint64_t)) {
+        return make_typed.template operator()<uint64_t>();
+      }
+      return make_fallback();
+    case CType::CTYPES_FLOAT:
+      return make_typed.template operator()<float>();
+    case CType::CTYPES_DOUBLE:
+      return make_typed.template operator()<double>();
+    default:
+      return make_fallback();
+  }
+}
+
+}  // namespace
+
 napi_callback FFIFunction::SelectNumericCodecInvoker(const NumericCall& nc) const noexcept {
   if (capture_last_error_ || capture_errno_) {
     return &FFIFunction::NumericCodecInvoke;
@@ -456,20 +550,13 @@ napi_callback FFIFunction::SelectNumericCodecInvoker(const NumericCall& nc) cons
     if (ret.kind == aotffi::ReturnKind::kVoid || ret.IsIndirect()) {
       return &FFIFunction::NumericCodecInvokePrebaked<void, false>;
     }
-    switch (return_type_) {
-      case CType::CTYPES_STRUCT:
-        return &FFIFunction::NumericCodecInvokePrebaked<StructReturn, true>;
-      case CType::CTYPES_INT32:
-        return &FFIFunction::NumericCodecInvokePrebaked<int32_t, true>;
-      case CType::CTYPES_UINT32:
-        return &FFIFunction::NumericCodecInvokePrebaked<uint32_t, true>;
-      case CType::CTYPES_FLOAT:
-        return &FFIFunction::NumericCodecInvokePrebaked<float, true>;
-      case CType::CTYPES_DOUBLE:
-        return &FFIFunction::NumericCodecInvokePrebaked<double, true>;
-      default:
-        return &FFIFunction::NumericCodecInvokePrebaked<AnyScalarReturn, true>;
+    if (return_type_ == CType::CTYPES_STRUCT) {
+      return &FFIFunction::NumericCodecInvokePrebaked<StructReturn, true>;
     }
+    return SelectCodecScalarReturn(
+      return_type_,
+      []<typename R>() noexcept -> napi_callback { return &FFIFunction::NumericCodecInvokePrebaked<R, false>; },
+      []() noexcept -> napi_callback { return &FFIFunction::NumericCodecInvokePrebaked<AnyScalarReturn, true>; });
   }
 #if (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)) && !defined(__ILP32__)
   if (arg_types_.size() == 1) {
@@ -575,22 +662,168 @@ napi_callback FFIFunction::SelectNumericCodecInvoker(const NumericCall& nc) cons
     }
   }
 #endif
-  switch (return_type_) {
-    case CType::CTYPES_STRUCT:
-      return &FFIFunction::NumericCodecInvokeFixed<StructReturn>;
-    case CType::CTYPES_VOID:
-      return &FFIFunction::NumericCodecInvokeFixed<void>;
-    case CType::CTYPES_INT32:
-      return &FFIFunction::NumericCodecInvokeFixed<int32_t>;
-    case CType::CTYPES_UINT32:
-      return &FFIFunction::NumericCodecInvokeFixed<uint32_t>;
-    case CType::CTYPES_FLOAT:
-      return &FFIFunction::NumericCodecInvokeFixed<float>;
-    case CType::CTYPES_DOUBLE:
-      return &FFIFunction::NumericCodecInvokeFixed<double>;
-    default:
-      return &FFIFunction::NumericCodecInvokeFixed<AnyScalarReturn>;
+  if (return_type_ == CType::CTYPES_STRUCT) {
+    return &FFIFunction::NumericCodecInvokeFixed<StructReturn>;
   }
+  if (return_type_ == CType::CTYPES_VOID) {
+    return &FFIFunction::NumericCodecInvokeFixed<void>;
+  }
+  return SelectCodecScalarReturn(
+    return_type_, []<typename R>() noexcept -> napi_callback { return &FFIFunction::NumericCodecInvokeFixed<R>; },
+    []() noexcept -> napi_callback { return &FFIFunction::NumericCodecInvokeFixed<AnyScalarReturn>; });
+}
+
+napi_value FFIFunction::ExtraPicInvoke(napi_env env, napi_callback_info info) noexcept {
+  void* data = nullptr;
+  if (!napi_fast::TryGetData(env, info, data)) [[unlikely]] {
+    return napi_fast::RaiseNapiStatusError(env, napi_generic_failure);
+  }
+  auto* const var = static_cast<ExtraPicVariant*>(data);
+  FFIFunction* const self = var->owner;
+  ExtraPic* const ep = self->extra_pic_.get();
+  if (self->library_ != nullptr && !self->library_->IsLoaded()) [[unlikely]] {
+    return GuardNapiCall(env, [&]() -> napi_value { throw Napi::Error::New(env, "Library is closed"); });
+  }
+  const ActiveLibraryCallScope library_scope(self->library_);
+  const CountScope depth_scope(&self->call_depth_);
+  const CTypesAddon::ScopelessCallbacks scopeless(self->addon_);
+  RawNumericInUseGuard in_use_guard;
+  in_use_guard.Enter(ep->ctrl);
+  ForeignFault fault;
+  const SavedErrorState saved_errors = self->SwapInErrorState();
+  InvokeForeign(fault, [&] { var->plan.Invoke(self->fn_ptr_, ep->return_ptr, ep->arg_ptrs.data()); });
+  self->CaptureErrorState(saved_errors);
+  in_use_guard.Leave();
+  if constexpr (kGuardsForeignCalls) {
+    if (fault.code != 0) [[unlikely]] {
+      return RaiseForeignFault(env, fault);
+    }
+  }
+  return RawReturnScalar(env, self->return_type_, ep->return_ptr);
+}
+
+template <typename R>
+napi_value FFIFunction::ExtraPicInvokeFixed(napi_env env, napi_callback_info info) noexcept {
+  void* data = nullptr;
+  if (!napi_fast::TryGetData(env, info, data)) [[unlikely]] {
+    return napi_fast::RaiseNapiStatusError(env, napi_generic_failure);
+  }
+  auto* const var = static_cast<ExtraPicVariant*>(data);
+  FFIFunction* const self = var->owner;
+  Library* const lib = self->library_;
+  if (lib != nullptr && !lib->IsLoaded()) [[unlikely]] {
+    return ExtraPicInvoke(env, info);
+  }
+  ExtraPic* const ep = self->extra_pic_.get();
+  RawNumericInUseGuard in_use_guard;
+  in_use_guard.Enter(ep->ctrl);
+  RawFastCallGuard guard;
+  guard.Enter(lib, self->addon_, self->call_depth_);
+#if defined(_WIN32) && defined(_MSC_VER)
+  ForeignFault fault;
+  __try {
+    var->plan.fixed(self->fn_ptr_, ep->arg_ptrs.data(), ep->return_ptr);
+  } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+    if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+      _resetstkoflw();
+    }
+    guard.Leave();
+    in_use_guard.Leave();
+    return RaiseForeignFault(env, fault);
+  }
+#else
+  var->plan.fixed(self->fn_ptr_, ep->arg_ptrs.data(), ep->return_ptr);
+#endif
+  guard.Leave();
+  in_use_guard.Leave();
+  if constexpr (std::is_void_v<R>) {
+    return napi_fast::RawUndefined(env);
+  } else if constexpr (std::same_as<R, bool>) {
+    return napi_fast::RawBool(env, LoadReturnValue<uint8_t>(ep->return_ptr) != 0);
+  } else if constexpr (std::same_as<R, AnyScalarReturn>) {
+    return RawReturnScalar(env, self->return_type_, ep->return_ptr);
+  } else {
+    return RawArithmeticToJS<R>(env, LoadReturnValue<R>(ep->return_ptr));
+  }
+}
+
+template <typename R, bool NeedsExtract>
+napi_value FFIFunction::ExtraPicInvokePrebaked(napi_env env, napi_callback_info info) noexcept {
+  void* data = nullptr;
+  if (!napi_fast::TryGetData(env, info, data)) [[unlikely]] {
+    return napi_fast::RaiseNapiStatusError(env, napi_generic_failure);
+  }
+  auto* const var = static_cast<ExtraPicVariant*>(data);
+  FFIFunction* const self = var->owner;
+  Library* const lib = self->library_;
+  if (lib != nullptr && !lib->IsLoaded()) [[unlikely]] {
+    return ExtraPicInvoke(env, info);
+  }
+  ExtraPic* const ep = self->extra_pic_.get();
+  var->copies[0].fn(var->copies.data());
+  RawNumericInUseGuard in_use_guard;
+  in_use_guard.Enter(ep->ctrl);
+  RawFastCallGuard guard;
+  guard.Enter(lib, self->addon_, self->call_depth_);
+#if defined(_WIN32) && defined(_MSC_VER)
+  ForeignFault fault;
+  __try {
+    aotffi_call(&var->frame, self->fn_ptr_);
+  } __except (FilterForeignFault(GetExceptionInformation(), fault)) {
+    if (fault.code == EXCEPTION_STACK_OVERFLOW) {
+      _resetstkoflw();
+    }
+    guard.Leave();
+    in_use_guard.Leave();
+    return RaiseForeignFault(env, fault);
+  }
+#else
+  aotffi_call(&var->frame, self->fn_ptr_);
+#endif
+  guard.Leave();
+  in_use_guard.Leave();
+  if constexpr (NeedsExtract) {
+    const aotffi::CallSignature& sig = var->plan.signature;
+    aotffi::ExtractReturnValue(sig.ret, var->frame, ep->return_ptr, sig.abi);
+  }
+  if constexpr (std::is_void_v<R>) {
+    return napi_fast::RawUndefined(env);
+  } else if constexpr (std::same_as<R, bool>) {
+    return napi_fast::RawBool(env, (var->frame.ret_gp[0] & 0xFFu) != 0);
+  } else if constexpr (std::same_as<R, float>) {
+    return RawArithmeticToJS<float>(env, LoadAs<float>(var->frame.ret_fp[0]));
+  } else if constexpr (std::same_as<R, double>) {
+    return RawArithmeticToJS<double>(env, LoadAs<double>(var->frame.ret_fp[0]));
+  } else if constexpr (std::integral<R>) {
+    return RawArithmeticToJS<R>(env, static_cast<R>(var->frame.ret_gp[0]));
+  } else {
+    return RawReturnScalar(env, self->return_type_, ep->return_ptr);
+  }
+}
+
+napi_callback FFIFunction::SelectExtraPicInvoker(const ExtraPicVariant& var) const noexcept {
+  if (capture_last_error_ || capture_errno_) {
+    return &FFIFunction::ExtraPicInvoke;
+  }
+  if (var.plan.fixed == nullptr) {
+    if (!var.prebaked) {
+      return &FFIFunction::ExtraPicInvoke;
+    }
+    const aotffi::ReturnPlacement& ret = var.plan.signature.ret;
+    if (ret.kind == aotffi::ReturnKind::kVoid || ret.IsIndirect()) {
+      return &FFIFunction::ExtraPicInvokePrebaked<void, false>;
+    }
+    return SelectCodecScalarReturn(
+      return_type_,
+      []<typename R>() noexcept -> napi_callback { return &FFIFunction::ExtraPicInvokePrebaked<R, false>; },
+      []() noexcept -> napi_callback { return &FFIFunction::ExtraPicInvokePrebaked<AnyScalarReturn, true>; });
+  }
+  if (return_type_ == CType::CTYPES_VOID) {
+    return &FFIFunction::ExtraPicInvokeFixed<void>;
+  }
+  return SelectCodecScalarReturn(
+    return_type_, []<typename R>() noexcept -> napi_callback { return &FFIFunction::ExtraPicInvokeFixed<R>; },
+    []() noexcept -> napi_callback { return &FFIFunction::ExtraPicInvokeFixed<AnyScalarReturn>; });
 }
 
 Napi::Value FFIFunction::CallFromInfo(const Napi::CallbackInfo& info, TypedExtras typed) {

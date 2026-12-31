@@ -95,6 +95,7 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   const void* cloning_ffi_source = nullptr;
   const std::string* cloning_ffi_name = nullptr;
   bool cloning_ffi_has_name = false;
+  napi_value creating_ffi_library = nullptr;
 
   CTypesAddon(Napi::Env env, Napi::Object exports);
   ~CTypesAddon();
@@ -107,14 +108,19 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   // Solo questa classe tocca il contatore (scopeless_callbacks_).
   class ScopelessCallbacks {
    public:
+    // kExhausted (1) distingue una chiamata sincrona attiva a budget esaurito da
+    // nessuna chiamata sincrona attiva (0), così Callback::ReleaseResources rileva
+    // sempre un frame FFI sincrono attivo anche oltre kBudget callback.
+    static constexpr uint32_t kExhausted = 1;
     // 2048 callback x ~3 handle V8 ~= 48 KB temporanei liberati al ritorno della chiamata C:
     // copre cicli C come qsort(200) senza aprire HandleScope per invocazione, limitando loop infiniti.
     static constexpr uint32_t kBudget = 2048;
+    static constexpr uint32_t kInitial = kExhausted + kBudget;
     explicit ScopelessCallbacks(CTypesAddon* addon) noexcept
       : addon_(addon), saved_(addon != nullptr ? addon->EnterScopelessCallbacks() : 0) {}
     ~ScopelessCallbacks() {
       if (addon_ != nullptr) {
-        if (addon_->scopeless_callbacks_ != kBudget || saved_ != 0) [[unlikely]] {
+        if (addon_->scopeless_callbacks_ != kInitial || saved_ != 0) [[unlikely]] {
           addon_->ClearScopelessCache();
         }
         addon_->scopeless_callbacks_ = saved_;
@@ -126,10 +132,10 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
     // Dal thread JS, nel callback: true se può usare lo scope della chiamata
     // esterna (e ne consuma il budget), false se deve aprirne uno.
     [[nodiscard]] static bool Take(CTypesAddon* addon) noexcept {
-      if (addon == nullptr || addon->scopeless_callbacks_ == 0) {
+      if (addon == nullptr || addon->scopeless_callbacks_ <= kExhausted) {
         return false;
       }
-      if (addon->scopeless_callbacks_ == kBudget) [[unlikely]] {
+      if (addon->scopeless_callbacks_ == kInitial) [[unlikely]] {
         addon->ClearScopelessCache();
       }
       addon->scopeless_callbacks_--;
@@ -141,8 +147,9 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
     uint32_t saved_;
   };
 
+  [[nodiscard]] bool HasActiveSyncCall() const noexcept { return scopeless_callbacks_ != 0; }
   [[nodiscard]] uint32_t EnterScopelessCallbacks() noexcept {
-    return std::exchange(scopeless_callbacks_, ScopelessCallbacks::kBudget);
+    return std::exchange(scopeless_callbacks_, ScopelessCallbacks::kInitial);
   }
   void LeaveScopelessCallbacks(uint32_t saved) noexcept { scopeless_callbacks_ = saved; }
   void ClearScopelessCache() noexcept {
@@ -254,6 +261,8 @@ class CTypesAddon : public Napi::Addon<CTypesAddon> {
   Napi::Value SetFuncPtrFallbackResolver(const Napi::CallbackInfo& info);
   Napi::Value AttachScalarBox(const Napi::CallbackInfo& info);
   Napi::Value RebindScalarBox(const Napi::CallbackInfo& info);
+  Napi::Value InitNumericCall(const Napi::CallbackInfo& info);
+  Napi::Value CompileExtraPic(const Napi::CallbackInfo& info);
   // checkArgument(index, type, value): FFIFunction::CheckArgument.
   Napi::Value CheckArgument(const Napi::CallbackInfo& info);
   Napi::Value GetCallbackPoolStats(const Napi::CallbackInfo& info);

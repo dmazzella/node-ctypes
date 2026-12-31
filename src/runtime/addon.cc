@@ -225,6 +225,8 @@ CTypesAddon::CTypesAddon(Napi::Env env, Napi::Object exports) {
       InstanceMethod("setFuncPtrFallbackResolver", &CTypesAddon::SetFuncPtrFallbackResolver),
       InstanceMethod("attachScalarBox", &CTypesAddon::AttachScalarBox),
       InstanceMethod("rebindScalarBox", &CTypesAddon::RebindScalarBox),
+      InstanceMethod("initNumericCall", &CTypesAddon::InitNumericCall),
+      InstanceMethod("compileExtraPic", &CTypesAddon::CompileExtraPic),
       InstanceMethod("checkArgument", &CTypesAddon::CheckArgument),
       InstanceMethod("getCallbackPoolStats", &CTypesAddon::GetCallbackPoolStats),
 
@@ -344,6 +346,33 @@ Napi::Value CTypesAddon::RebindScalarBox(const Napi::CallbackInfo& info) {
   }
   const bool immutable = info[2].ToBoolean().Value();
   return Napi::Boolean::New(env, napi_fast::RebindScalarFastBox(env, *scalar_box_arena, info[0], info[1], immutable));
+}
+
+Napi::Value CTypesAddon::InitNumericCall(const Napi::CallbackInfo& info) {
+  const Napi::Env env = info.Env();
+  if (!FFIFunctionConstructor || info.Length() < 1 || !info[0].IsObject()) {
+    return env.Undefined();
+  }
+  const Napi::Object target = info[0].As<Napi::Object>();
+  if (!target.InstanceOf(FFIFunctionConstructor->Value())) {
+    return env.Undefined();
+  }
+  auto* const fn = Napi::ObjectWrap<FFIFunction>::Unwrap(target);
+  return fn->InitNumericCall(env);
+}
+
+Napi::Value CTypesAddon::CompileExtraPic(const Napi::CallbackInfo& info) {
+  const Napi::Env env = info.Env();
+  if (!FFIFunctionConstructor || info.Length() < 3 || !info[0].IsObject() || !info[1].IsArray() ||
+      !info[2].IsNumber()) {
+    return env.Undefined();
+  }
+  const Napi::Object target = info[0].As<Napi::Object>();
+  if (!target.InstanceOf(FFIFunctionConstructor->Value())) {
+    return env.Undefined();
+  }
+  auto* const fn = Napi::ObjectWrap<FFIFunction>::Unwrap(target);
+  return fn->CompileExtraPic(env, info[1].As<Napi::Array>(), info[2].As<Napi::Number>().Uint32Value());
 }
 
 Napi::Value CTypesAddon::CheckArgument(const Napi::CallbackInfo& info) {

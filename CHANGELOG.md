@@ -5,6 +5,108 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.21.0] - 2026-12-31
+
+Shared-memory polymorphic inline cache (`ExtraPic`) with prebaked `CallFrame`
+chains for variadic and inferred calls, lazy unexposed `SimpleCData` `#val`
+storage with zero-Node-API TurboFan unboxing, zero-copy indirect aggregate
+arguments and placement-new `sret` elision up to 64 bytes, private-brand
+`CallbackCarrier` fast callback argument dispatch, and hot-path codegen
+consolidation across C++20 and JavaScript.
+
+### Performance
+
+- **Shared-memory polymorphic inline cache (`ExtraPic`) for variadic and
+  `argtypes === null` inferred calls**
+  ([`lib/call/plan/extra-pic.js`](./lib/call/plan/extra-pic.js),
+  [`lib/call/invocation.js`](./lib/call/invocation.js),
+  [`lib/bootstrap.js`](./lib/bootstrap.js),
+  [`src/call/function.h`](./src/call/function.h),
+  [`src/call/function_marshal.h`](./src/call/function_marshal.h),
+  [`src/call/function_marshal.cc`](./src/call/function_marshal.cc),
+  [`src/call/fast/fast_dispatch.cc`](./src/call/fast/fast_dispatch.cc),
+  [`src/runtime/addon.h`](./src/runtime/addon.h),
+  [`src/runtime/addon.cc`](./src/runtime/addon.cc)):
+  compile up to 4 polymorphic arity/type variants per variadic or inferred
+  binding into a monomorphic V8 wrapper writing all fixed and extra scalar or
+  pointer slots into a pooled 4 KiB `SharedArrayBuffer` (`numeric_arena_`) and
+  dispatching through a 1-argument `NumericCodecInvokeExtraPic<R>` invoker with
+  per-variant prebaked `aotffi::CallFrame` metadata, threaded 128-bit
+  STLF-clean copy chains, and 32-bit word-pair loads (`wordPairMask`) on 64-bit
+  slots to eliminate store-to-load forwarding stalls after V8 32-bit store
+  splitting (**−53% to −66%** on native ARM64 across `variadic sum`
+  `123.6 -> 41.9 ns`, `variadic doubles (10)` `210.7 -> 76.2 ns`,
+  `inferred 4 ints` `40.4 -> 17.5 ns`, and `inferred mixed` `45.3 -> 21.1 ns`,
+  **32%–49% faster than Koffi 3.6.0** on variadic calls).
+- **Lazy unexposed `SimpleCData` `#val` storage and zero-Node-API scalar
+  unboxing**
+  ([`lib/cdata/scalars/SimpleCData.js`](./lib/cdata/scalars/SimpleCData.js),
+  [`lib/cdata/scalars/scalar-protocol.js`](./lib/cdata/scalars/scalar-protocol.js),
+  [`lib/call/arguments/scalar.js`](./lib/call/arguments/scalar.js),
+  [`lib/call/plan/codegen-utils.js`](./lib/call/plan/codegen-utils.js),
+  [`lib/call/plan/fast-binders.js`](./lib/call/plan/fast-binders.js),
+  [`lib/call/plan/struct-call.js`](./lib/call/plan/struct-call.js)):
+  keep `SimpleCData` `#buffer` unallocated (`null`) in private `#val` until
+  `_buffer`, `addressof()`, `byref()`, `pointer()`, or `resize()` materializes
+  backing storage, and unbox matching built-in `SimpleCData` instances directly
+  in V8 via `SimpleCData.tryReadUnexposed` / `ctypesScalarFastCondition`
+  without crossing Node-API (**−74%** on `scalar_construct_read`
+  `412 -> 108 ns`, **−51%** on `echo i32 (c_int32)` `29.1 -> 14.3 ns`, and
+  **−58%** on `struct + scalar boxes` `47.5 -> 19.8 ns`, **36% faster than
+  Koffi 3.6.0**).
+- **Zero-copy indirect aggregate arguments, placement-new `sret` elision, and
+  `try/catch`-free scalar-argument aggregate returns**
+  ([`src/call/fast/fast_dispatch.cc`](./src/call/fast/fast_dispatch.cc),
+  [`lib/call/plan/struct-call.js`](./lib/call/plan/struct-call.js),
+  [`lib/call/plan/record-codec.js`](./lib/call/plan/record-codec.js),
+  [`lib/call/plan/codegen-utils.js`](./lib/call/plan/codegen-utils.js)):
+  extend `VisitHotNumericPod` to `kBytes24` and `kBytes40..kBytes64`, pass
+  16-byte-aligned `SharedArrayBuffer` argument scratch addresses directly on
+  indirect-pointer ABIs (`kIsIndirectPtrArgPod<Pod>`: AArch64 `> 16 B`, Win64
+  `> 8 B`) without intermediate stack copies, construct aggregate returns
+  directly in `numeric_return_ptr_` via placement `::new` (`RawNumericInUseGuard`
+  with zero added bytes on `sizeof(FFIFunction)`), split plain-object vs
+  `Structure`/`struct()` branches with single-read field extraction and
+  word-pair `SharedArrayBuffer` encoding, and omit `try/catch` frames on
+  scalar-argument `directProps` aggregate return wrappers (**−19% to −40%**
+  across `struct argument {x,y}`, `HFA double4 argument`, `struct double5
+  argument`, `struct double5 return`, and `call_native_record_object`, beating
+  Koffi 3.6.0 across all five workloads).
+- **Private-brand `CallbackCarrier` fast callback pointer dispatch**
+  ([`lib/protocol/brands.js`](./lib/protocol/brands.js),
+  [`lib/call/callback/callback.js`](./lib/call/callback/callback.js),
+  [`lib/call/plan/fast-binders.js`](./lib/call/plan/fast-binders.js),
+  [`lib/call/invocation.js`](./lib/call/invocation.js),
+  [`src/runtime/addon.h`](./src/runtime/addon.h),
+  [`src/callback/callback.cc`](./src/callback/callback.cc)):
+  read `#fastPtr` via `CallbackCarrier.fastAddressOf` (ordered after
+  `ArrayBuffer.isView` to preserve zero negative-lookup overhead on `Buffer`
+  arguments, and cleared on `release()`) in `c_void_p` arities 1–4 without
+  `try/catch` or `activeOwnerStack` `try/finally` when trailing arguments are
+  primitives, paired with `CTypesAddon::HasActiveSyncCall()` (`kExhausted = 1`
+  sentinel in `ScopelessCallbacks`) so `Callback::ReleaseResources` never
+  recycles an active `aotffi` slot during a synchronous call (**−5 to −6 ns**
+  on synchronous `1x` callbacks and **11% faster than Koffi 3.6.0** on
+  `C -> JS callback (GP Point)`).
+
+### Changed
+
+- **Consolidate redundant C++20 scalar fast entries and JS binder templates**
+  ([`src/call/fast/fast_scalars.cc`](./src/call/fast/fast_scalars.cc),
+  [`src/call/fast/entry_prologue.h`](./src/call/fast/entry_prologue.h),
+  [`src/call/function.h`](./src/call/function.h),
+  [`src/call/function.cc`](./src/call/function.cc),
+  [`lib/call/plan/fast-binders.js`](./lib/call/plan/fast-binders.js),
+  [`lib/call/plan/codegen-utils.js`](./lib/call/plan/codegen-utils.js),
+  [`tests/node_specific/test_call_fast_path_runtime.js`](./tests/node_specific/test_call_fast_path_runtime.js)):
+  remove `UnarySameEntry<T>` / `BinarySameEntry<T>` and
+  `TryGetArityAndDataAndTwoArgs` in favor of `CoreDirectEntry<R, Arity>`,
+  `AllInt32Entry`, and `ScalarFrameEntry`, unify arity 1–4 fast binders onto a
+  single codegen template, share record/struct codegen utilities in
+  `codegen-utils.js`, and expand fast-path runtime coverage for `ExtraPic`,
+  unexposed `SimpleCData` mutation/exposure invariants, indirect aggregate PODs,
+  and reentrant `CallbackCarrier` release safety.
+
 ## [2.20.4] - 2026-12-29
 
 Worker-only callback addon image pinning (`PinAddonImageOnce` and Linux
@@ -4337,7 +4439,8 @@ It contains breaking changes: see [Migrating from 1.x](guides/python.md#migratin
 
 Initial releases.
 
-[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.20.4...HEAD
+[Unreleased]: https://github.com/dmazzella/node-ctypes/compare/v2.21.0...HEAD
+[2.21.0]: https://github.com/dmazzella/node-ctypes/compare/v2.20.4...v2.21.0
 [2.20.4]: https://github.com/dmazzella/node-ctypes/compare/v2.20.3...v2.20.4
 [2.20.3]: https://github.com/dmazzella/node-ctypes/compare/v2.20.2...v2.20.3
 [2.20.2]: https://github.com/dmazzella/node-ctypes/compare/v2.20.1...v2.20.2

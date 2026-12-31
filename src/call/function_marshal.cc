@@ -275,6 +275,23 @@ constexpr bool IsRecordCodecScalar(CType type) noexcept {
   }
 }
 
+constexpr bool IsNumericCallScalar(CType type) noexcept {
+  if (IsRecordCodecScalar(type)) {
+    return true;
+  }
+  switch (type) {
+    case CType::CTYPES_INT64:
+    case CType::CTYPES_UINT64:
+    case CType::CTYPES_LONG:
+    case CType::CTYPES_ULONG:
+    case CType::CTYPES_SIZE_T:
+    case CType::CTYPES_SSIZE_T:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // Valori non numerici e viste annidate: stessa conversione/diagnostica del percorso nativo.
 Napi::Value UnusualNumericField(const Napi::CallbackInfo& info) {
   const Napi::Env env = info.Env();
@@ -369,6 +386,33 @@ Napi::Array DescribeRecord(Napi::Env env, const StructInfo& root, bool input, si
   return describe(describe, root, base_offset);
 }
 
+[[nodiscard]] bool AllocateSharedNumericStorage(CTypesAddon* addon,
+                                                Napi::Env env,
+                                                size_t bytes,
+                                                Napi::Object& out_shared,
+                                                uint8_t*& out_data) {
+  if (bytes == 0 || addon == nullptr || addon->buffer_from.IsEmpty()) {
+    return false;
+  }
+  const Napi::Value shared = addon->shared_array_buffer_ctor.New({Napi::Number::New(env, static_cast<double>(bytes))});
+  if (!shared.IsObject()) {
+    return false;
+  }
+  const Napi::Value view = addon->buffer_from.Call(addon->buffer_ctor.Value(), {shared});
+  if (!view.IsBuffer()) {
+    return false;
+  }
+  auto buf = view.As<Napi::Buffer<uint8_t>>();
+  uint8_t* const raw = buf.Data();
+  if (buf.Length() < bytes || raw == nullptr || (reinterpret_cast<uintptr_t>(raw) & 7) != 0) {
+    return false;
+  }
+  std::memset(raw, 0, bytes);
+  out_shared = shared.As<Napi::Object>();
+  out_data = raw;
+  return true;
+}
+
 }  // namespace
 
 std::unique_ptr<FFIFunction::NumericRecord> FFIFunction::MakeNumericRecord(Napi::Env env,
@@ -384,9 +428,11 @@ std::unique_ptr<FFIFunction::NumericRecord> FFIFunction::MakeNumericRecord(Napi:
   auto record = std::make_unique<NumericRecord>();
   record->size = root.GetSize();
   const auto storage = Napi::ArrayBuffer::New(env, record->size);
+  const auto size_num = Napi::Number::New(env, static_cast<double>(record->size));
   const auto converter =
-    input ? addon_->numeric_record_factory.Call({shape, storage, Napi::Function::New(env, UnusualNumericField)})
-          : addon_->numeric_record_factory.Call({shape, storage});
+    input
+      ? addon_->numeric_record_factory.Call({shape, storage, size_num, Napi::Function::New(env, UnusualNumericField)})
+      : addon_->numeric_record_factory.Call({shape, storage, size_num});
   if (converter.IsUndefined()) {
     return {};  // L'host non consente la compilazione di codice JavaScript da stringhe.
   }
@@ -447,8 +493,9 @@ std::unique_ptr<FFIFunction::NumericGroup> FFIFunction::MakeNumericGroup(Napi::E
     shapes.DefineProperty(Napi::PropertyDescriptor::Value(std::to_string(j), entry));
   }
   const auto storage = Napi::ArrayBuffer::New(env, codec.size + 1);
+  const auto size_num = Napi::Number::New(env, static_cast<double>(codec.size + 1));
   const auto writer =
-    compile.As<Napi::Function>().Call({shapes, storage, Napi::Function::New(env, UnusualNumericField)});
+    compile.As<Napi::Function>().Call({shapes, storage, size_num, Napi::Function::New(env, UnusualNumericField)});
   if (writer.IsUndefined()) {
     return {};
   }
@@ -460,8 +507,34 @@ std::unique_ptr<FFIFunction::NumericGroup> FFIFunction::MakeNumericGroup(Napi::E
   return group;
 }
 
-void FFIFunction::PreparePrebakedNumericCall(NumericCall& nc) {
+void FFIFunction::PreparePrebakedFrame(const aotffi::CallSignature& sig,
+                                       std::span<const CType> all_types,
+                                       uint32_t word_pair_mask,
+                                       void* return_ptr,
+                                       std::span<void* const> arg_ptrs,
+                                       aotffi::CallFrame& frame,
+                                       std::span<PrebakedCopyOp, NumericCall::kMaxPrebakedCopies + 1> copies,
+                                       std::vector<uint8_t>& scratch_storage,
+                                       uint8_t& copy_count,
+                                       bool& prebaked) {
   static constexpr auto copy_done = +[](const PrebakedCopyOp*) noexcept {};
+  static constexpr auto load_u64_words = [](const uint8_t* src) noexcept -> uint64_t {
+    const auto* const words = reinterpret_cast<const volatile uint32_t*>(src);
+    const uint32_t lo = words[0];
+    const uint32_t hi = words[1];
+    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+  };
+  static constexpr auto copy_8_words = +[](const PrebakedCopyOp* op) noexcept {
+    const uint64_t v = load_u64_words(op->src);
+    std::memcpy(op->dst, &v, 8);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_fp8_words = +[](const PrebakedCopyOp* op) noexcept {
+    const uint64_t v = load_u64_words(op->src);
+    alignas(16) const uint64_t q[2] = {v, 0};
+    std::memcpy(op->dst, q, 16);
+    (op + 1)->fn(op + 1);
+  };
   static constexpr auto store_fp4 = [](uint8_t* dst, const uint8_t* src) noexcept {
     uint32_t v = 0;
     std::memcpy(&v, src, 4);
@@ -491,9 +564,7 @@ void FFIFunction::PreparePrebakedNumericCall(NumericCall& nc) {
     (op + 1)->fn(op + 1);
   };
   static constexpr auto copy_12 = +[](const PrebakedCopyOp* op) noexcept {
-    const uint8_t* const s = op->src;
-    uint8_t* const d = op->dst;
-    std::memcpy(d, s, 12);
+    std::memcpy(op->dst, op->src, 12);
     (op + 1)->fn(op + 1);
   };
   static constexpr auto copy_16 = +[](const PrebakedCopyOp* op) noexcept {
@@ -501,19 +572,71 @@ void FFIFunction::PreparePrebakedNumericCall(NumericCall& nc) {
     (op + 1)->fn(op + 1);
   };
   static constexpr auto copy_24 = +[](const PrebakedCopyOp* op) noexcept {
-    const uint8_t* const s = op->src;
-    uint8_t* const d = op->dst;
-    std::memcpy(d, s, 24);
+    std::memcpy(op->dst, op->src, 24);
     (op + 1)->fn(op + 1);
   };
   static constexpr auto copy_32 = +[](const PrebakedCopyOp* op) noexcept {
-    const uint8_t* const s = op->src;
-    uint8_t* const d = op->dst;
-    std::memcpy(d, s, 32);
+    std::memcpy(op->dst, op->src, 32);
     (op + 1)->fn(op + 1);
   };
   static constexpr auto copy_n = +[](const PrebakedCopyOp* op) noexcept {
     std::memcpy(op->dst, op->src, op->size);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_sext8 = +[](const PrebakedCopyOp* op) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, op->src, 4);
+    const auto ext = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(v)));
+    std::memcpy(op->dst, &ext, sizeof(ext));
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_zext8 = +[](const PrebakedCopyOp* op) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, op->src, 4);
+    const auto ext = static_cast<uint64_t>(static_cast<uint8_t>(v));
+    std::memcpy(op->dst, &ext, sizeof(ext));
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_sext16 = +[](const PrebakedCopyOp* op) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, op->src, 4);
+    const auto ext = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(v)));
+    std::memcpy(op->dst, &ext, sizeof(ext));
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_zext16 = +[](const PrebakedCopyOp* op) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, op->src, 4);
+    const auto ext = static_cast<uint64_t>(static_cast<uint16_t>(v));
+    std::memcpy(op->dst, &ext, sizeof(ext));
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_sext32 = +[](const PrebakedCopyOp* op) noexcept {
+    int32_t v = 0;
+    std::memcpy(&v, op->src, 4);
+    const auto ext = static_cast<uint64_t>(static_cast<int64_t>(v));
+    std::memcpy(op->dst, &ext, sizeof(ext));
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_zext32 = +[](const PrebakedCopyOp* op) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, op->src, 4);
+    const auto ext = static_cast<uint64_t>(v);
+    std::memcpy(op->dst, &ext, sizeof(ext));
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_pack1 = +[](const PrebakedCopyOp* op) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, op->src, 4);
+    const auto b = static_cast<uint8_t>(v);
+    std::memcpy(op->dst, &b, 1);
+    (op + 1)->fn(op + 1);
+  };
+  static constexpr auto copy_pack2 = +[](const PrebakedCopyOp* op) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, op->src, 4);
+    const auto w = static_cast<uint16_t>(v);
+    std::memcpy(op->dst, &w, 2);
     (op + 1)->fn(op + 1);
   };
   static constexpr auto copy_fp4 = +[](const PrebakedCopyOp* op) noexcept {
@@ -615,43 +738,52 @@ void FFIFunction::PreparePrebakedNumericCall(NumericCall& nc) {
     (op + 1)->fn(op + 1);
   };
 
-  if (native_plan_.plan.fixed != nullptr) {
-    return;
-  }
-  const aotffi::CallSignature& sig = native_plan_.plan.signature;
-  if (!sig.IsHostExecutable() || (sig.frame_flags & aotffi::kFlagRetX87) != 0 || sig.args.size() != arg_types_.size()) {
+  if (!sig.IsHostExecutable() || (sig.frame_flags & aotffi::kFlagRetX87) != 0 || sig.args.size() != all_types.size() ||
+      sig.args.size() > arg_ptrs.size()) {
     return;
   }
 
-  nc.frame = aotffi::CallFrame{};
-  nc.frame.stack_align = sig.stack_align;
-  nc.frame.flags = sig.frame_flags;
-  nc.frame.sse_count = sig.sse_count;
+  frame = aotffi::CallFrame{};
+  frame.stack_align = sig.stack_align;
+  frame.flags = sig.frame_flags;
+  frame.sse_count = sig.sse_count;
   if (sig.ret.kind == aotffi::ReturnKind::kSretGp0) {
-    nc.frame.gp[0] = reinterpret_cast<uint64_t>(nc.return_ptr);
+    frame.gp[0] = reinterpret_cast<uint64_t>(return_ptr);
   } else if (sig.ret.kind == aotffi::ReturnKind::kSretX8) {
-    nc.frame.indirect_ret = reinterpret_cast<uint64_t>(nc.return_ptr);
+    frame.indirect_ret = reinterpret_cast<uint64_t>(return_ptr);
   }
 
-  const aotffi::CallScratchRequirement req = aotffi::GetCallScratchRequirement(sig, nc.return_ptr);
   uint8_t* stack_buf = nullptr;
   void* indirect_cursor = nullptr;
-  size_t indirect_rem = sig.indirect_copy_bytes;
-  if (req.bytes > 0) {
-    nc.scratch_storage.assign(req.bytes + req.alignment, uint8_t{0});
-    void* p = nc.scratch_storage.data();
-    size_t space = nc.scratch_storage.size();
-    auto* const aligned_base = static_cast<uint8_t*>(std::align(req.alignment, req.bytes, p, space));
+  size_t indirect_rem = 0;
+  size_t needed_indirect_bytes = 0;
+  size_t max_indirect_align = 16;
+  for (size_t i = 0; i < sig.args.size(); ++i) {
+    const aotffi::ArgPlacement& op = sig.args[i];
+    if ((op.kind == aotffi::ArgKind::kIndirectReg || op.kind == aotffi::ArgKind::kIndirectStack) &&
+        (op.align > 16 || (reinterpret_cast<uintptr_t>(arg_ptrs[i]) & 15) != 0)) {
+      max_indirect_align = std::max<size_t>(max_indirect_align, op.align);
+      needed_indirect_bytes += op.size + std::max<size_t>(op.align, 16);
+    }
+  }
+  const size_t scratch_align = std::max<size_t>(sig.stack_align, max_indirect_align);
+  const size_t scratch_bytes = sig.stack_size + needed_indirect_bytes;
+  if (scratch_bytes > 0) {
+    scratch_storage.assign(scratch_bytes + scratch_align, uint8_t{0});
+    void* p = scratch_storage.data();
+    size_t space = scratch_storage.size();
+    auto* const aligned_base = static_cast<uint8_t*>(std::align(scratch_align, scratch_bytes, p, space));
     if (aligned_base == nullptr) {
-      nc.scratch_storage.clear();
+      scratch_storage.clear();
       return;
     }
     if (sig.stack_size > 0) {
       stack_buf = aligned_base;
-      nc.frame.stack_data = stack_buf;
-      nc.frame.stack_size = sig.stack_size;
+      frame.stack_data = stack_buf;
+      frame.stack_size = sig.stack_size;
     }
     indirect_cursor = aligned_base + sig.stack_size;
+    indirect_rem = needed_indirect_bytes;
   }
 
   const auto select_copy_fn = [](size_t size) noexcept -> PrebakedCopyOp::Fn {
@@ -677,8 +809,38 @@ void FFIFunction::PreparePrebakedNumericCall(NumericCall& nc) {
     }
   };
 
-  const auto select_fp_slot_fn = [&](size_t size) noexcept -> PrebakedCopyOp::Fn {
-    return size == 4 ? copy_fp4 : size == 8 ? copy_fp8 : select_copy_fn(size);
+  const auto select_fp_slot_fn = [&](size_t size, bool word_pair = false) noexcept -> PrebakedCopyOp::Fn {
+    return size == 4 ? copy_fp4 : size == 8 ? (word_pair ? copy_fp8_words : copy_fp8) : select_copy_fn(size);
+  };
+
+  const auto select_gp_ext_fn = [&](aotffi::TypeKind scalar_type,
+                                    bool word_pair = false) noexcept -> PrebakedCopyOp::Fn {
+    const PrebakedCopyOp::Fn copy64 = word_pair ? copy_8_words : copy_8;
+    switch (scalar_type) {
+      case aotffi::TypeKind::kInt8:
+        return copy_sext8;
+      case aotffi::TypeKind::kUint8:
+      case aotffi::TypeKind::kBool:
+        return copy_zext8;
+      case aotffi::TypeKind::kChar:
+        return aotffi::IsCharSigned(sig.abi) ? copy_sext8 : copy_zext8;
+      case aotffi::TypeKind::kInt16:
+        return copy_sext16;
+      case aotffi::TypeKind::kUint16:
+        return copy_zext16;
+      case aotffi::TypeKind::kWChar:
+        return aotffi::IsWindowsAbi(sig.abi) ? copy_zext16 : aotffi::IsWCharSigned(sig.abi) ? copy_sext32 : copy_zext32;
+      case aotffi::TypeKind::kInt32:
+        return copy_sext32;
+      case aotffi::TypeKind::kUint32:
+        return copy_zext32;
+      case aotffi::TypeKind::kLong:
+        return aotffi::IsWindowsAbi(sig.abi) ? copy_sext32 : copy64;
+      case aotffi::TypeKind::kULong:
+        return aotffi::IsWindowsAbi(sig.abi) ? copy_zext32 : copy64;
+      default:
+        return copy64;
+    }
   };
 
   const auto add_copy = [&](const uint8_t* src, uint8_t* dst, size_t size,
@@ -686,10 +848,10 @@ void FFIFunction::PreparePrebakedNumericCall(NumericCall& nc) {
     if (size == 0) {
       return true;
     }
-    if (nc.copy_count >= NumericCall::kMaxPrebakedCopies) {
+    if (copy_count >= NumericCall::kMaxPrebakedCopies) {
       return false;
     }
-    nc.copies[nc.copy_count++] = PrebakedCopyOp{
+    copies[copy_count++] = PrebakedCopyOp{
       .fn = explicit_fn != nullptr ? explicit_fn : select_copy_fn(size),
       .src = src,
       .dst = dst,
@@ -699,43 +861,60 @@ void FFIFunction::PreparePrebakedNumericCall(NumericCall& nc) {
   };
 
   const auto fail = [&]() noexcept {
-    nc.copy_count = 0;
-    nc.prebaked = false;
-    nc.scratch_storage.clear();
+    copy_count = 0;
+    prebaked = false;
+    scratch_storage.clear();
   };
 
   for (size_t i = 0; i < sig.args.size(); ++i) {
     const aotffi::ArgPlacement& op = sig.args[i];
-    const auto* const src = static_cast<const uint8_t*>(nc.arg_ptrs[i]);
+    const auto* const src = static_cast<const uint8_t*>(arg_ptrs[i]);
+    const bool word_pair = i < 32 && (word_pair_mask & (uint32_t{1} << i)) != 0;
     switch (op.kind) {
       case aotffi::ArgKind::kIgnore:
         break;
       case aotffi::ArgKind::kScalarGp:
-        if (!add_copy(src, reinterpret_cast<uint8_t*>(&nc.frame.gp[op.reg0]), sizeof(uint64_t))) {
+        if (!add_copy(src, reinterpret_cast<uint8_t*>(&frame.gp[op.reg0]), sizeof(uint64_t),
+                      select_gp_ext_fn(op.scalar_type, word_pair))) {
           return fail();
         }
         break;
       case aotffi::ArgKind::kScalarFp:
-        if (!add_copy(src, nc.frame.fp[op.reg0], op.size, select_fp_slot_fn(op.size))) {
+        if (!add_copy(src, frame.fp[op.reg0], op.size, select_fp_slot_fn(op.size, word_pair))) {
           return fail();
         }
-        if (op.dual_win64_gp != 0 &&
-            !add_copy(src, reinterpret_cast<uint8_t*>(&nc.frame.gp[op.reg0]), sizeof(uint64_t))) {
+        if (op.dual_win64_gp != 0 && !add_copy(src, reinterpret_cast<uint8_t*>(&frame.gp[op.reg0]), sizeof(uint64_t),
+                                               op.size == 4 ? copy_zext32 : (word_pair ? copy_8_words : copy_8))) {
           return fail();
         }
         break;
       case aotffi::ArgKind::kStackScalarExt:
-        if (!add_copy(src, stack_buf + op.stack_offset, sizeof(uint64_t))) {
+        if (!add_copy(src, stack_buf + op.stack_offset, sizeof(uint64_t),
+                      select_gp_ext_fn(op.scalar_type, word_pair))) {
           return fail();
         }
         break;
-      case aotffi::ArgKind::kStackBytes:
-        if (!add_copy(src, stack_buf + op.stack_offset, op.size)) {
+      case aotffi::ArgKind::kStackBytes: {
+        const PrebakedCopyOp::Fn stack_fn = all_types[i] != CType::CTYPES_STRUCT && op.size == 1   ? copy_pack1
+                                            : all_types[i] != CType::CTYPES_STRUCT && op.size == 2 ? copy_pack2
+                                            : word_pair && op.size == 8                            ? copy_8_words
+                                                                                                   : nullptr;
+        if (!add_copy(src, stack_buf + op.stack_offset, op.size, stack_fn)) {
           return fail();
         }
         break;
+      }
       case aotffi::ArgKind::kIndirectReg:
       case aotffi::ArgKind::kIndirectStack: {
+        if (op.align <= 16 && (reinterpret_cast<uintptr_t>(src) & 15) == 0) {
+          const auto ptr_val = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src));
+          if (op.kind == aotffi::ArgKind::kIndirectReg) {
+            frame.gp[op.reg0] = ptr_val;
+          } else {
+            std::memcpy(stack_buf + op.stack_offset, &ptr_val, sizeof(ptr_val));
+          }
+          break;
+        }
         const size_t copy_align = std::max<size_t>(op.align, 16);
         void* const aligned_dst = std::align(copy_align, op.size, indirect_cursor, indirect_rem);
         if (aligned_dst == nullptr) {
@@ -745,7 +924,7 @@ void FFIFunction::PreparePrebakedNumericCall(NumericCall& nc) {
         indirect_rem -= op.size;
         const auto ptr_val = reinterpret_cast<uint64_t>(aligned_dst);
         if (op.kind == aotffi::ArgKind::kIndirectReg) {
-          nc.frame.gp[op.reg0] = ptr_val;
+          frame.gp[op.reg0] = ptr_val;
         } else {
           std::memcpy(stack_buf + op.stack_offset, &ptr_val, sizeof(ptr_val));
         }
@@ -755,12 +934,12 @@ void FFIFunction::PreparePrebakedNumericCall(NumericCall& nc) {
         break;
       }
       case aotffi::ArgKind::kSmallStructGp:
-        if (!add_copy(src, reinterpret_cast<uint8_t*>(&nc.frame.gp[op.reg0]), op.size)) {
+        if (!add_copy(src, reinterpret_cast<uint8_t*>(&frame.gp[op.reg0]), op.size)) {
           return fail();
         }
         break;
       case aotffi::ArgKind::kSplitGpStack:
-        if (!add_copy(src, reinterpret_cast<uint8_t*>(&nc.frame.gp[op.reg0]), sizeof(aotffi::AbiWord)) ||
+        if (!add_copy(src, reinterpret_cast<uint8_t*>(&frame.gp[op.reg0]), sizeof(aotffi::AbiWord)) ||
             !add_copy(src + sizeof(aotffi::AbiWord), stack_buf + op.stack_offset, op.size - sizeof(aotffi::AbiWord))) {
           return fail();
         }
@@ -768,22 +947,22 @@ void FFIFunction::PreparePrebakedNumericCall(NumericCall& nc) {
       case aotffi::ArgKind::kSysvMixedReg: {
         const size_t len0 = std::min<size_t>(op.size, 8);
         if (op.eb0 == aotffi::EightbyteMode::kSse) {
-          if (!add_copy(src, nc.frame.fp[op.reg0], len0, select_fp_slot_fn(len0))) {
+          if (!add_copy(src, frame.fp[op.reg0], len0, select_fp_slot_fn(len0))) {
             return fail();
           }
         } else if (op.eb0 == aotffi::EightbyteMode::kGp) {
-          if (!add_copy(src, reinterpret_cast<uint8_t*>(&nc.frame.gp[op.reg0]), len0)) {
+          if (!add_copy(src, reinterpret_cast<uint8_t*>(&frame.gp[op.reg0]), len0)) {
             return fail();
           }
         }
         if (op.size > 8 && op.eb1 != aotffi::EightbyteMode::kNone) {
           const size_t len1 = op.size - 8;
           if (op.eb1 == aotffi::EightbyteMode::kSse) {
-            if (!add_copy(src + 8, nc.frame.fp[op.reg1], len1, select_fp_slot_fn(len1))) {
+            if (!add_copy(src + 8, frame.fp[op.reg1], len1, select_fp_slot_fn(len1))) {
               return fail();
             }
           } else if (op.eb1 == aotffi::EightbyteMode::kGp) {
-            if (!add_copy(src + 8, reinterpret_cast<uint8_t*>(&nc.frame.gp[op.reg1]), len1)) {
+            if (!add_copy(src + 8, reinterpret_cast<uint8_t*>(&frame.gp[op.reg1]), len1)) {
               return fail();
             }
           }
@@ -795,20 +974,20 @@ void FFIFunction::PreparePrebakedNumericCall(NumericCall& nc) {
           const PrebakedCopyOp::Fn hfa_fn = op.hfa_count == 2   ? copy_hfa_f2
                                             : op.hfa_count == 3 ? copy_hfa_f3
                                                                 : copy_hfa_f4;
-          if (!add_copy(src, nc.frame.fp[op.reg0], static_cast<size_t>(op.hfa_count) * 4, hfa_fn)) {
+          if (!add_copy(src, frame.fp[op.reg0], static_cast<size_t>(op.hfa_count) * 4, hfa_fn)) {
             return fail();
           }
         } else if (op.hfa_in_gp == 0 && op.hfa_elem_size == 8 && op.hfa_count >= 2 && op.hfa_count <= 4) {
           const PrebakedCopyOp::Fn hfa_fn = op.hfa_count == 2   ? copy_hfa_d2
                                             : op.hfa_count == 3 ? copy_hfa_d3
                                                                 : copy_hfa_d4;
-          if (!add_copy(src, nc.frame.fp[op.reg0], static_cast<size_t>(op.hfa_count) * 8, hfa_fn)) {
+          if (!add_copy(src, frame.fp[op.reg0], static_cast<size_t>(op.hfa_count) * 8, hfa_fn)) {
             return fail();
           }
         } else {
           for (uint8_t e = 0; e < op.hfa_count; ++e) {
             uint8_t* const dst =
-              op.hfa_in_gp != 0 ? reinterpret_cast<uint8_t*>(&nc.frame.gp[op.reg0 + e]) : nc.frame.fp[op.reg0 + e];
+              op.hfa_in_gp != 0 ? reinterpret_cast<uint8_t*>(&frame.gp[op.reg0 + e]) : frame.fp[op.reg0 + e];
             const PrebakedCopyOp::Fn fn = op.hfa_in_gp != 0 ? nullptr : select_fp_slot_fn(op.hfa_elem_size);
             if (!add_copy(src + static_cast<size_t>(e) * op.hfa_elem_size, dst, op.hfa_elem_size, fn)) {
               return fail();
@@ -818,16 +997,25 @@ void FFIFunction::PreparePrebakedNumericCall(NumericCall& nc) {
         break;
     }
   }
-  nc.copies[nc.copy_count].fn = copy_done;
-  nc.prebaked = true;
+  copies[copy_count].fn = copy_done;
+  prebaked = true;
+}
+
+void FFIFunction::PreparePrebakedNumericCall(NumericCall& nc) {
+  if (native_plan_.plan.fixed != nullptr) {
+    return;
+  }
+  PreparePrebakedFrame(native_plan_.plan.signature, arg_types_, 0, nc.return_ptr, nc.arg_ptrs, nc.frame, nc.copies,
+                       nc.scratch_storage, nc.copy_count, nc.prebaked);
 }
 
 std::unique_ptr<FFIFunction::NumericCall> FFIFunction::PrepareNumericCallStorage(Napi::Env env,
                                                                                  bool allow_empty_return_struct,
-                                                                                 Napi::ArrayBuffer& out_storage,
+                                                                                 bool allow_pure_scalar,
+                                                                                 Napi::Object& out_storage,
                                                                                  size_t& out_base) {
-  if (!addon_ || fn_ptr_ == nullptr || scalar_as_buffer_ || needs_large_scratch_ ||
-      arg_types_.size() > MAX_INLINE_ARGS) {
+  const size_t max_args = allow_pure_scalar ? NumericCall::kMaxArgs : MAX_INLINE_ARGS;
+  if (!addon_ || fn_ptr_ == nullptr || scalar_as_buffer_ || needs_large_scratch_ || arg_types_.size() > max_args) {
     return nullptr;
   }
   bool has_struct = return_type_ == CType::CTYPES_STRUCT;
@@ -841,7 +1029,7 @@ std::unique_ptr<FFIFunction::NumericCall> FFIFunction::PrepareNumericCallStorage
     return nullptr;
   }
 
-  std::array<size_t, MAX_INLINE_ARGS> capacities{};
+  std::array<size_t, NumericCall::kMaxArgs> capacities{};
   size_t data_bytes = kMaxSimpleStructReturn;
   for (size_t i = 0; i < arg_types_.size(); ++i) {
     const CType type = arg_types_[i];
@@ -855,26 +1043,28 @@ std::unique_ptr<FFIFunction::NumericCall> FFIFunction::PrepareNumericCallStorage
         return nullptr;
       }
       capacities[i] = std::max(ARG_SLOT_SIZE, (layout.GetSize() + 15) & ~size_t{15});
-    } else if (IsRecordCodecScalar(type)) {
+    } else if (allow_pure_scalar ? IsNumericCallScalar(type) : IsRecordCodecScalar(type)) {
       capacities[i] = ARG_SLOT_SIZE;
     } else {
       return nullptr;
     }
     data_bytes += capacities[i];
   }
-  if (!has_struct) {
+  if (!has_struct && (!allow_pure_scalar || arg_types_.size() < 3)) {
     return nullptr;
   }
 
-  out_storage = Napi::ArrayBuffer::New(env, 32 + data_bytes);
-  auto* const raw = static_cast<uint8_t*>(out_storage.Data());
-  if (raw == nullptr || (reinterpret_cast<uintptr_t>(raw) & 7) != 0) {
+  const size_t total_bytes = 32 + data_bytes;
+  uint8_t* raw = nullptr;
+  if (!AllocateSharedNumericStorage(addon_, env, total_bytes, out_storage, raw)) {
     return nullptr;
   }
   const size_t rem = reinterpret_cast<uintptr_t>(raw + 16) & 15;
   out_base = rem == 0 ? 16 : 32 - rem;
 
   auto nc = std::make_unique<NumericCall>();
+  nc->storage_data = raw;
+  nc->storage_size = total_bytes;
   nc->ctrl = reinterpret_cast<uint32_t*>(raw);
   nc->return_ptr = raw + out_base;
 
@@ -918,9 +1108,9 @@ Napi::Function FFIFunction::MakeNumericCall(Napi::Env env, Napi::Function raw_ca
     throw Napi::TypeError::New(env, "Expected a numeric call compiler");
   }
 
-  Napi::ArrayBuffer storage;
+  Napi::Object storage;
   size_t base = 0;
-  auto nc = PrepareNumericCallStorage(env, true, storage, base);
+  auto nc = PrepareNumericCallStorage(env, true, false, storage, base);
   if (!nc) {
     return {};
   }
@@ -934,7 +1124,7 @@ Napi::Function FFIFunction::MakeNumericCall(Napi::Env env, Napi::Function raw_ca
     ret_shape = described;
   }
 
-  auto* const raw = static_cast<uint8_t*>(storage.Data());
+  uint8_t* const raw = nc->storage_data;
   const auto args_shapes = Napi::Array::New(env, arg_types_.size());
   for (size_t i = 0; i < arg_types_.size(); ++i) {
     const size_t cursor = static_cast<size_t>(static_cast<uint8_t*>(nc->arg_ptrs[i]) - raw);
@@ -961,43 +1151,34 @@ Napi::Function FFIFunction::MakeNumericCall(Napi::Env env, Napi::Function raw_ca
   const Napi::Function wrap_error = Napi::Function::New<&FFIFunction::NumericCodecWrapError>(env, "wrapError", this);
   const Napi::Function read_return = Napi::Function::New<&FFIFunction::NumericCodecReadReturn>(env, "readReturn", this);
   const Napi::Value initial_scope = library_ != nullptr ? Napi::Value(library_->ResultScope(env)) : env.Null();
+  const Napi::Value total_bytes = Napi::Number::New(env, static_cast<double>(nc->storage_size));
 
   const Napi::Value compiled = compile.As<Napi::Function>().Call(
-    {spec, storage, invoke, raw_call, slow_arg, slow_field, wrap_error, read_return, initial_scope});
+    {spec, storage, total_bytes, invoke, raw_call, slow_arg, slow_field, wrap_error, read_return, initial_scope});
   if (compiled.IsUndefined()) {
     return {};
   }
-  if (!compiled.IsObject()) {
-    throw Napi::TypeError::New(env, "Numeric call compiler must return an object");
-  }
-  const auto bundle = compiled.As<Napi::Object>();
-  const Napi::Value call_val = bundle.Get("call");
-  const Napi::Value bind_val = bundle.Get("bindScope");
-  if (!call_val.IsFunction() || !bind_val.IsFunction()) {
-    throw Napi::TypeError::New(env, "Numeric call compiler returned invalid handlers");
+  if (!compiled.IsFunction()) {
+    throw Napi::TypeError::New(env, "Numeric call compiler must return a function");
   }
 
   nc->storage = Napi::Persistent(storage);
-  if (library_ == nullptr) {
-    nc->bind_scope = Napi::Persistent(bind_val.As<Napi::Function>());
-  }
   CommitNumericCall(std::move(nc));
-  return call_val.As<Napi::Function>();
+  return compiled.As<Napi::Function>();
 }
 
-Napi::Value FFIFunction::InitNumericCall(const Napi::CallbackInfo& info) {
-  const Napi::Env env = info.Env();
+Napi::Value FFIFunction::InitNumericCall(Napi::Env env) {
   if (numeric_call_ != nullptr) {
     return env.Undefined();
   }
-  Napi::ArrayBuffer storage;
+  Napi::Object storage;
   size_t base = 0;
-  auto nc = PrepareNumericCallStorage(env, false, storage, base);
+  auto nc = PrepareNumericCallStorage(env, false, true, storage, base);
   if (!nc) {
     return env.Undefined();
   }
 
-  auto* const raw = static_cast<uint8_t*>(storage.Data());
+  uint8_t* const raw = nc->storage_data;
   const auto arg_offsets = Napi::Array::New(env, arg_types_.size());
   for (size_t i = 0; i < arg_types_.size(); ++i) {
     const size_t cursor = static_cast<size_t>(static_cast<uint8_t*>(nc->arg_ptrs[i]) - raw);
@@ -1013,18 +1194,133 @@ Napi::Value FFIFunction::InitNumericCall(const Napi::CallbackInfo& info) {
   const Napi::Function slow_arg = Napi::Function::New<&FFIFunction::NumericCodecSlowArg>(env, "slowArg", this);
   napi_fast::DefineProperties(env, slow_arg, std::span(&owner_prop, 1));
 
+  const size_t total_bytes = nc->storage_size;
   nc->storage = Napi::Persistent(storage);
-  if (library_ == nullptr && info.Length() >= 1 && info[0].IsFunction()) {
-    nc->bind_scope = Napi::Persistent(info[0].As<Napi::Function>());
-  }
   CommitNumericCall(std::move(nc));
 
   const auto out = Napi::Object::New(env);
   out.DefineProperty(Napi::PropertyDescriptor::Value("storage", storage));
+  out.DefineProperty(
+    Napi::PropertyDescriptor::Value("totalBytes", Napi::Number::New(env, static_cast<double>(total_bytes))));
   out.DefineProperty(Napi::PropertyDescriptor::Value("invoke", invoke));
   out.DefineProperty(Napi::PropertyDescriptor::Value("slowArg", slow_arg));
   out.DefineProperty(Napi::PropertyDescriptor::Value("retOffset", Napi::Number::New(env, static_cast<double>(base))));
   out.DefineProperty(Napi::PropertyDescriptor::Value("argOffsets", arg_offsets));
+  out.DefineProperty(Napi::PropertyDescriptor::Value(
+    "scope", library_ != nullptr ? Napi::Value(library_->ResultScope(env)) : env.Null()));
+  return out;
+}
+
+Napi::Value FFIFunction::CompileExtraPic(Napi::Env env, const Napi::Array& extra_types_arr, uint32_t word_pair_mask) {
+  if constexpr (std::endian::native != std::endian::little) {
+    return env.Undefined();
+  }
+  const size_t fixed_args = arg_types_.size();
+  const size_t num_extra = extra_types_arr.Length();
+  if (!addon_ || fn_ptr_ == nullptr || scalar_as_buffer_ || !IsDirectScalarReturn(return_type_) || num_extra == 0 ||
+      fixed_args >= kMaxSimpleArgs || fixed_args + num_extra > kMaxSimpleArgs) {
+    return env.Undefined();
+  }
+  for (size_t i = 0; i < fixed_args; ++i) {
+    if (!IsNumericCallScalar(arg_types_[i]) && arg_types_[i] != CType::CTYPES_POINTER) {
+      return env.Undefined();
+    }
+  }
+  if (extra_pic_ != nullptr && extra_pic_->variant_count >= ExtraPic::kMaxVariants) {
+    return env.Undefined();
+  }
+
+  const size_t total_args = fixed_args + num_extra;
+  std::array<CType, kMaxSimpleArgs> all_types{};
+  std::array<aotffi::TypeDesc, kMaxSimpleArgs> descs{};
+  for (size_t i = 0; i < fixed_args; ++i) {
+    all_types[i] = arg_types_[i];
+    descs[i] = DescribeValue(arg_types_[i], nullptr, nullptr);
+  }
+  for (size_t j = 0; j < num_extra; ++j) {
+    const Napi::Value item = extra_types_arr.Get(static_cast<uint32_t>(j));
+    if (!item.IsNumber()) {
+      return env.Undefined();
+    }
+    const auto maybe_type = ToCType(item.As<Napi::Number>().DoubleValue());
+    if (!maybe_type) {
+      return env.Undefined();
+    }
+    const CType t = *maybe_type;
+    if (!IsNumericCallScalar(t) && t != CType::CTYPES_POINTER && t != CType::CTYPES_CHAR && t != CType::CTYPES_WCHAR) {
+      return env.Undefined();
+    }
+    all_types[fixed_args + j] = t;
+    descs[fixed_args + j] = DescribeValue(t, nullptr, nullptr);
+  }
+
+  if (extra_pic_ == nullptr) {
+    constexpr size_t kTotalBytes = 32 + ARG_SLOT_SIZE + kMaxSimpleArgs * ARG_SLOT_SIZE;
+    Napi::Object shared;
+    uint8_t* raw = nullptr;
+    if (!AllocateSharedNumericStorage(addon_, env, kTotalBytes, shared, raw)) {
+      return env.Undefined();
+    }
+    const size_t rem = reinterpret_cast<uintptr_t>(raw + 16) & 15;
+    const size_t base = rem == 0 ? 16 : 32 - rem;
+
+    auto ep = std::make_unique<ExtraPic>();
+    ep->storage = Napi::Persistent(shared);
+    ep->storage_data = raw;
+    ep->storage_size = kTotalBytes;
+    ep->base_offset = base;
+    ep->ctrl = reinterpret_cast<uint32_t*>(raw);
+    ep->return_ptr = raw + base;
+    for (size_t i = 0; i < kMaxSimpleArgs; ++i) {
+      ep->arg_ptrs[i] = raw + base + ARG_SLOT_SIZE + i * ARG_SLOT_SIZE;
+    }
+    uint32_t flags = 0;
+    if (!errcheck_callback_.IsEmpty()) {
+      flags |= NumericCall::kHasErrcheck;
+    }
+    if (pending_extras_argc_ != kAnyExtrasArgc || pending_typed_extras_ != 0 || pending_struct_extras_ != nullptr ||
+        pending_struct_set_ != nullptr) {
+      flags |= NumericCall::kHasPendingExtras;
+    }
+    *ep->ctrl = flags;
+    extra_pic_ = std::move(ep);
+  }
+
+  ExtraPic& ep = *extra_pic_;
+  ExtraPicVariant& var = ep.variants[ep.variant_count];
+  var.owner = this;
+  var.plan.ResetKeepingCapacity();
+  var.copy_count = 0;
+  var.prebaked = false;
+  var.scratch_storage.clear();
+
+  const bool allow_fixed = word_pair_mask == 0 && (fixed_args == 0 || !kVariadicExtras);
+  const auto ret_desc = DescribeValue(return_type_, nullptr, nullptr);
+  if (!var.plan.Prepare(ret_desc, std::span(descs).first(total_args), allow_fixed ? total_args : fixed_args)) {
+    return env.Undefined();
+  }
+  if (var.plan.fixed == nullptr) {
+    PreparePrebakedFrame(var.plan.signature, std::span(all_types).first(total_args), word_pair_mask, ep.return_ptr,
+                         ep.arg_ptrs, var.frame, var.copies, var.scratch_storage, var.copy_count, var.prebaked);
+    if (!var.prebaked && var.plan.NeedsExternalScratch(ep.return_ptr)) {
+      return env.Undefined();
+    }
+  }
+
+  const Napi::Object self = Value();
+  const napi_property_descriptor owner_prop = {"_ffiFunction", nullptr, nullptr,      nullptr,
+                                               nullptr,        self,    napi_default, nullptr};
+  const Napi::Function invoke = napi_fast::NewFunction(env, "invokeExtra", SelectExtraPicInvoker(var), &var);
+  napi_fast::DefineProperties(env, invoke, std::span(&owner_prop, 1));
+  ep.variant_count++;
+
+  const auto out = Napi::Object::New(env);
+  out.DefineProperty(Napi::PropertyDescriptor::Value("storage", ep.storage.Value()));
+  out.DefineProperty(
+    Napi::PropertyDescriptor::Value("totalBytes", Napi::Number::New(env, static_cast<double>(ep.storage_size))));
+  out.DefineProperty(
+    Napi::PropertyDescriptor::Value("baseOffset", Napi::Number::New(env, static_cast<double>(ep.base_offset))));
+  out.DefineProperty(Napi::PropertyDescriptor::Value("invoke", invoke));
   out.DefineProperty(Napi::PropertyDescriptor::Value(
     "scope", library_ != nullptr ? Napi::Value(library_->ResultScope(env)) : env.Null()));
   return out;
@@ -1043,10 +1339,13 @@ napi_value FFIFunction::NumericCodecInvoke(napi_env env, napi_callback_info info
   const ActiveLibraryCallScope library_scope(self->library_);
   const CountScope depth_scope(&self->call_depth_);
   const CTypesAddon::ScopelessCallbacks scopeless(self->addon_);
+  RawNumericInUseGuard in_use_guard;
+  in_use_guard.Enter(nc->ctrl);
   ForeignFault fault;
   const SavedErrorState saved_errors = self->SwapInErrorState();
   InvokeForeign(fault, [&] { self->native_plan_.plan.Invoke(self->fn_ptr_, nc->return_ptr, nc->arg_ptrs.data()); });
   self->CaptureErrorState(saved_errors);
+  in_use_guard.Leave();
   if constexpr (kGuardsForeignCalls) {
     if (fault.code != 0) [[unlikely]] {
       return RaiseForeignFault(env, fault);
@@ -1066,11 +1365,18 @@ Napi::Value FFIFunction::NumericCodecSlowArg(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "Invalid numeric slow argument call");
   }
   const size_t index = info[0].As<Napi::Number>().Uint32Value();
-  if (index >= self->arg_types_.size() || napi_fast::IsArrayBufferDetached(env, nc->storage.Value())) {
+  if (index >= self->arg_types_.size() || nc->storage_data == nullptr) {
     throw Napi::TypeError::New(env, "Numeric call storage is unavailable");
   }
   const Napi::Value val = info[1];
   const CType type = self->arg_types_[index];
+  if (type != CType::CTYPES_STRUCT && info.Length() == 3 && info[2].IsBoolean() &&
+      info[2].As<Napi::Boolean>().Value()) {
+    if (IsDetachedView(val)) {
+      throw Napi::Error::New(env, std::format("argument {}: {}", index + 1, kDetachedArgumentMessage));
+    }
+    return env.Undefined();
+  }
   auto* const slot = static_cast<uint8_t*>(nc->arg_ptrs[index]);
   if (type == CType::CTYPES_STRUCT) {
     auto& struct_info = *self->arg_struct_infos_[index];
@@ -1109,10 +1415,13 @@ Napi::Value FFIFunction::NumericCodecSlowArg(const Napi::CallbackInfo& info) {
       throw Napi::TypeError::New(env, std::format("expected {} instance instead of {}",
                                                   struct_info.IsUnion() ? "union" : "structure", PythonTypeName(val)));
     }
-  } else if (!MarshalPrimitive(val, type, slot)) {
+    return env.Undefined();
+  }
+  bool memory = false;
+  if (!MarshalPrimitive(val, type, slot, &memory)) {
     MarshalOther(val, type, slot);
   }
-  return env.Undefined();
+  return Napi::Boolean::New(env, memory);
 }
 
 Napi::Value FFIFunction::NumericCodecWrapError(const Napi::CallbackInfo& info) {
@@ -1163,7 +1472,7 @@ Napi::Value FFIFunction::NumericCodecReadReturn(const Napi::CallbackInfo& info) 
   const Napi::Env env = info.Env();
   auto* const self = static_cast<FFIFunction*>(info.Data());
   auto* const nc = self != nullptr ? self->numeric_call_.get() : nullptr;
-  if (nc == nullptr || !self->return_struct_info_ || napi_fast::IsArrayBufferDetached(env, nc->storage.Value())) {
+  if (nc == nullptr || !self->return_struct_info_ || nc->storage_data == nullptr) {
     throw Napi::TypeError::New(env, "Numeric call return storage is unavailable");
   }
   return self->return_struct_info_->StructToJS(env, nc->return_ptr);
